@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from .excel_io import API_FIELDS, UI_FIELDS, build_workbook, parse_workbook, template_workbook
+from .excel_io import API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook, parse_workbook, template_workbook
 from .models import ApiCase, Environment, Project, Run, RunResult, UiCase, UiStep, get_db, init_db, SessionLocal
 from .runner import run_api_case
 
@@ -202,6 +202,36 @@ def create_env(body: EnvIn, db: Session = Depends(get_db)):
         if k == "db_password" and v == "******": continue
         setattr(e, k, v)
     db.add(e); db.commit(); db.refresh(e); return env_out(e)
+
+@app.post("/api/environments/{env_id}/db-test")
+def db_test(env_id: int, db: Session = Depends(get_db)):
+    """尝试连接该环境的 MySQL，返回成功/失败原因；密码不回显、不写日志。"""
+    e = db.get(Environment, env_id)
+    if not e: raise HTTPException(404, "环境不存在")
+    if not e.db_host:
+        return {"ok": False, "message": "未配置数据库主机"}
+    try:
+        import pymysql
+        conn = pymysql.connect(host=e.db_host, port=e.db_port or 3306,
+                               user=e.db_user or "", password=e.db_password or "",
+                               database=e.db_name or None, connect_timeout=5)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT VERSION()")
+                version = cur.fetchone()[0]
+        finally:
+            conn.close()
+        return {"ok": True, "message": f"连接成功，MySQL {version}"}
+    except Exception as exc:  # 连接失败如实报错，不抛 500
+        return {"ok": False, "message": f"连接失败：{exc}"}
+
+@app.get("/api/tools/keywords")
+def tools_keywords():
+    groups: dict[str, list] = {}
+    for name, (group, desc) in KEYWORD_INFO.items():
+        groups.setdefault(group, []).append({"name": name, "description": desc})
+    return {"total": len(KEYWORD_INFO),
+            "groups": [{"group": g, "keywords": groups[g]} for g in ("基础", "断言", "业务") if g in groups]}
 
 def run_out(r):
     if not r: return None

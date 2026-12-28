@@ -104,3 +104,27 @@ def test_execution_against_mock(client):
         assert "提取 token" in run["log"]
     finally:
         server.shutdown()
+
+def test_db_test_failure_and_keywords(client):
+    r = client.post("/api/environments", json={
+        "name": "bad-db", "base_url": "", "mock_url": "",
+        "db_host": "nonexistent.invalid", "db_port": 3306,
+        "db_name": "example_db", "db_user": "your-db-user", "db_password": "your-db-password"})
+    assert r.status_code == 200, r.text
+    env_id = r.json()["id"]
+    assert r.json()["db_password"] == "******"
+    r = client.post(f"/api/environments/{env_id}/db-test")
+    assert r.status_code == 200, r.text  # 连接失败返回失败信息，不是 500
+    body = r.json()
+    assert body["ok"] is False and "连接失败" in body["message"]
+    assert "your-db-password" not in body["message"]
+    assert client.post("/api/environments/99999/db-test").status_code == 404
+
+    r = client.get("/api/tools/keywords")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["total"] == 33
+    groups = {g["group"]: [k["name"] for k in g["keywords"]] for g in data["groups"]}
+    assert set(groups) == {"基础", "断言", "业务"}
+    assert "assert_text" in groups["断言"] and "login" in groups["业务"]
+    assert "find" in groups["基础"] and "locate" in groups["基础"]

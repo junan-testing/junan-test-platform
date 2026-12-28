@@ -19,7 +19,11 @@ const editingUi = ref<AnyObj | null>(null)
 const showImport = ref(false)
 const importResult = ref<AnyObj | null>(null)
 const message = ref('')
-const KEYWORDS = ['open','click','input','clear','wait','shot','refresh','forward','back','switch_to_window','select_by_text','select_by_value','accept_alert','dismiss_alert','scroll_to','execute_js','double_click','right_click','move_to_element','drag_and_drop','enter','upload','switch_to_frame','switch_to_default_content','assert_url','assert_title','assert_text','assert_alert_text','assert_element_exist','login','get_attribute']
+const keywordGroups = ref<AnyObj[]>([])
+const keywordTotal = ref(0)
+const keywordNames = computed(() => keywordGroups.value.flatMap(g => g.keywords.map((k: AnyObj) => k.name)))
+const dbEdit = ref<AnyObj | null>(null)
+const dbTestResult = ref<Record<number, AnyObj>>({})
 const BY_OPTIONS = ['xpath', 'css selector', 'id', 'name', 'class name', 'tag name', 'link text', 'partial link text']
 
 async function api(path: string, opts?: RequestInit) {
@@ -28,6 +32,8 @@ async function api(path: string, opts?: RequestInit) {
   return r.json()
 }
 async function loadAll() {
+  const kw = await api('/api/tools/keywords')
+  keywordGroups.value = kw.groups; keywordTotal.value = kw.total
   ;[dash.value, apiCases.value, uiCases.value, envs.value, runs.value] = await Promise.all([
     api('/api/dashboard'), api('/api/cases/api'), api('/api/cases/ui'),
     api('/api/environments'), api('/api/runs')])
@@ -87,6 +93,23 @@ async function runApi(ids: number[] = []) {
   }, 800)
 }
 async function openRun(r: AnyObj) { currentRun.value = await api(`/api/runs/${r.id}`); page.value = 'run' }
+function assertSummary(c: AnyObj) {
+  const check = String(c.fields.check || '').trim()
+  const kind = !check ? '无断言' : check.startsWith('{') ? '多重断言' : `单字段：${check}`
+  return { kind, sql: !!String(c.fields.sql_check || '').trim() }
+}
+function editDb(e: AnyObj) { dbEdit.value = { ...e, db_password: e.db_password ? '******' : '' } }
+async function saveDb() {
+  const e = dbEdit.value!
+  await api('/api/environments', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(e) })
+  message.value = `环境 ${e.name} 数据库配置已保存`; dbEdit.value = null; await loadAll()
+}
+async function testDb(e: AnyObj) {
+  dbTestResult.value[e.id] = { ok: null, message: '连接中…' }
+  try { dbTestResult.value[e.id] = await api(`/api/environments/${e.id}/db-test`, { method: 'POST' }) }
+  catch (err) { dbTestResult.value[e.id] = { ok: false, message: String(err) } }
+}
 const envForm = ref<AnyObj>({ name: '', base_url: '', mock_url: '', db_host: '', db_port: 3306, db_name: '', db_user: '', db_password: '' })
 async function saveEnv() {
   await api('/api/environments', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -99,6 +122,8 @@ const nav = [
   { key: 'ui', label: 'UI 用例', icon: 'M3 5h18v13H3zM3 9h18M8 21h8' },
   { key: 'run', label: '执行记录', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z' },
   { key: 'env', label: '环境', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3M12 19v3M2 12h3M19 12h3' },
+  { key: 'db', label: '数据库', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' },
+  { key: 'tools', label: '工具', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z' },
 ]
 </script>
 
@@ -152,35 +177,61 @@ const nav = [
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>启用</th><th></th></tr>
+        <tr><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
         <tr v-for="c in filteredApi" :key="c.id" class="clickable" @click="editApi(c)">
           <td class="mono">{{ c.fields.id }}</td><td>{{ c.fields.title }}</td>
           <td class="mut">{{ c.fields.feature }}</td><td class="mut">{{ c.fields.story }}</td>
           <td><span class="tag" :class="String(c.fields.method).toLowerCase()">{{ String(c.fields.method || '').toUpperCase() }}</span>
               <span class="mono"> {{ c.fields.path }}</span></td>
+          <td><span class="tag" :class="assertSummary(c).kind === '无断言' ? 'warn' : 'ok'">{{ assertSummary(c).kind }}</span>
+              <span v-if="assertSummary(c).sql" class="tag warn" title="SQL 断言执行为 P1，当前未执行">SQL 断言</span></td>
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
           <td><button class="chip" @click.stop="runApi([c.id])">执行</button></td></tr>
       </table></div>
       <div class="card" v-if="editingApi">
         <div class="sect">{{ editingApi.id ? '编辑用例' : '新建用例' }} · {{ editingApi.fields.title || '未命名' }}</div>
+        <div class="sect">基本信息</div>
         <div class="form">
-          <div class="field"><label>标题 title</label><input v-model="editingApi.fields.title"></div>
           <div class="field"><label>编号 id</label><input v-model="editingApi.fields.id"></div>
+          <div class="field"><label>标题 title</label><input v-model="editingApi.fields.title"></div>
           <div class="field"><label>模块 feature</label><input v-model="editingApi.fields.feature"></div>
           <div class="field"><label>场景 story</label><input v-model="editingApi.fields.story"></div>
+          <div class="field"><label>执行顺序 order</label><input type="number" v-model.number="editingApi.fields.order"></div>
           <div class="field"><label>请求方式 method</label>
             <select v-model="editingApi.fields.method"><option>get</option><option>post</option><option>put</option><option>delete</option><option>patch</option></select></div>
-          <div class="field"><label>路径 path</label><input class="mono" v-model="editingApi.fields.path"></div>
+          <div class="field full"><label>路径 path</label><input class="mono" v-model="editingApi.fields.path"></div>
+        </div>
+        <div class="sect" style="margin-top:18px">请求</div>
+        <div class="form">
           <div class="field full"><label>请求头 headers</label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
           <div class="field full"><label>URL 参数 params</label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
           <div class="field full"><label>表单参数 data（原样保存）</label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
           <div class="field full"><label>JSON 参数 json</label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
-          <div class="field"><label>校验 check</label><input class="mono" v-model="editingApi.fields.check"></div>
-          <div class="field"><label>预期 expected</label><input class="mono" v-model="editingApi.fields.expected"></div>
+          <div class="field full"><label>文件参数 files</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
+        </div>
+        <div class="sect" style="margin-top:18px">断言</div>
+        <div class="form">
+          <div class="field full"><label>校验 check（多重断言填 {"status_code":200,"code":200,"str":(...),"type":(...)}，单字段填字段名）</label>
+            <textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
+          <div class="field full"><label>预期 expected（单字段校验的预期值）</label>
+            <textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea></div>
+          <div class="field full"><label>数据库校验 sql_check（执行为 P1，当前只保存不执行）</label>
+            <textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
+          <div class="field full"><label>数据库预期 sql_expected</label>
+            <textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
+        </div>
+        <div class="sect" style="margin-top:18px">提取</div>
+        <div class="form">
           <div class="field"><label>JSON 提取 jsonExData</label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
+          <div class="field"><label>SQL 提取 sqlExData（执行为 P1，当前只保存）</label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
           <div class="field"><label>正则提取 reExData</label><input class="mono" v-model="editingApi.fields.reExData"></div>
+        </div>
+        <div class="sect" style="margin-top:18px">执行</div>
+        <div class="form">
           <div class="field"><label>重试 reruns</label><input type="number" v-model.number="editingApi.fields.reruns"></div>
-          <div class="field"><label>启用 is_true / Mock is_mock</label>
+          <div class="field"><label>Mock is_mock</label>
+            <select v-model="editingApi.fields.is_mock"><option :value="true">是（走 mock_url）</option><option :value="false">否</option></select></div>
+          <div class="field"><label>启用 is_true</label>
             <select v-model="editingApi.fields.is_true"><option :value="true">启用</option><option :value="false">停用</option></select></div>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px">
@@ -224,7 +275,7 @@ const nav = [
           <tr v-for="(s, i) in editingUi.steps" :key="i">
             <td><input class="mono" style="width:56px" v-model="s.fields.step_num"></td>
             <td><input v-model="s.fields.step_name"></td>
-            <td><select v-model="s.fields.keyword"><option v-for="k in KEYWORDS" :key="k">{{ k }}</option></select></td>
+            <td><select v-model="s.fields.keyword"><option v-for="k in keywordNames" :key="k">{{ k }}</option></select></td>
             <td><select v-model="s.fields.by"><option value="">—</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></td>
             <td><input class="mono" v-model="s.fields.value"></td>
             <td><input class="mono" v-model="s.fields.data"></td></tr>
@@ -274,6 +325,61 @@ const nav = [
         </div>
         <div style="margin-top:14px"><button class="btn" @click="saveEnv">保存环境</button></div>
       </div>
+    </section>
+
+    <section v-if="page === 'db'">
+      <div class="top"><h1>数据库</h1>
+        <div class="sub">各环境 MySQL 配置，密码脱敏显示；「测试连接」由后端实际连接验证（超时 5 秒），失败如实报错。SQL 断言/提取执行为 P1。</div></div>
+      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+        <tr><th>环境</th><th>主机 host</th><th>端口</th><th>库名</th><th>用户</th><th>密码</th><th>连接测试</th><th></th></tr>
+        <tr v-for="e in envs" :key="e.id"><td><b>{{ e.name }}</b></td>
+          <td class="mono mut">{{ e.db_host || '未配置' }}</td><td class="mono mut">{{ e.db_port }}</td>
+          <td class="mono mut">{{ e.db_name || '—' }}</td><td class="mono mut">{{ e.db_user || '—' }}</td>
+          <td class="mono mut">{{ e.db_password || '未配置' }}</td>
+          <td><span v-if="dbTestResult[e.id]" class="tag" :class="dbTestResult[e.id].ok === null ? 'warn' : dbTestResult[e.id].ok ? 'ok' : 'bad'">
+            {{ dbTestResult[e.id].message }}</span><span v-else class="mut">未测试</span></td>
+          <td style="white-space:nowrap"><button class="chip" @click="testDb(e)">测试连接</button>
+            <button class="chip" @click="editDb(e)">编辑</button></td></tr>
+      </table><p class="mut" v-if="!envs.length" style="padding:12px">暂无环境，先到「环境」页新增。</p></div>
+      <div class="card" v-if="dbEdit">
+        <div class="sect">编辑数据库配置 · {{ dbEdit.name }} 环境</div>
+        <div class="form">
+          <div class="field"><label>主机 db_host</label><input class="mono" v-model="dbEdit.db_host"></div>
+          <div class="field"><label>端口 db_port</label><input type="number" v-model.number="dbEdit.db_port"></div>
+          <div class="field"><label>库名 db_name</label><input v-model="dbEdit.db_name"></div>
+          <div class="field"><label>用户 db_user</label><input v-model="dbEdit.db_user"></div>
+          <div class="field"><label>密码 db_password（****** 表示不修改）</label>
+            <input type="password" v-model="dbEdit.db_password"></div>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:8px">
+          <button class="btn" @click="saveDb">保存</button>
+          <button class="btn ghost" @click="dbEdit = null">取消</button></div>
+      </div>
+    </section>
+
+    <section v-if="page === 'tools'">
+      <div class="top"><h1>工具</h1>
+        <div class="sub">UI 关键字、Excel 模板与平台工具状态；未实现的能力如实标注 P1。</div></div>
+      <div class="card"><div class="sect">Excel 模板下载</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <a class="btn ghost" href="/api/template/api">接口用例模板（22 列）</a>
+          <a class="btn ghost" href="/api/template/ui">UI 用例模板（12 列）</a></div>
+        <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入 Excel」即可。</p></div>
+      <div class="card"><div class="sect">UI 关键字清单（共 {{ keywordTotal }} 个）</div>
+        <div v-for="g in keywordGroups" :key="g.group" style="margin-bottom:14px">
+          <div class="sect" style="font-size:13.5px">{{ g.group }}（{{ g.keywords.length }}）</div>
+          <table><tr v-for="k in g.keywords" :key="k.name">
+            <td class="mono" style="width:240px">{{ k.name }}</td><td class="mut">{{ k.description }}</td></tr></table>
+        </div></div>
+      <div class="card"><div class="sect">其他工具</div>
+        <table>
+          <tr><td>Mock 服务</td><td><span class="tag warn">P1 未实现</span>
+            <span class="mut"> 当前 is_mock 用例走环境 mock_url，平台内建 Mock 服务待 P1</span></td></tr>
+          <tr><td>通知（钉钉 / 企业微信 / 邮件）</td><td><span class="tag warn">P1 未实现</span>
+            <span class="mut"> 执行结果通知待 P1</span></td></tr>
+          <tr><td>定时任务</td><td><span class="tag warn">P1 未实现</span>
+            <span class="mut"> 定时执行待 P1</span></td></tr>
+        </table></div>
     </section>
   </div>
 

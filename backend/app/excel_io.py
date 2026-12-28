@@ -12,7 +12,27 @@ API_FIELDS = ["id","feature","story","order","title","method","path","headers","
 API_HEADERS = ["编号","模块","场景","执行顺序","标题","请求方式","路径","请求头","url参数","data参数","json参数","文件参数","校验字段","预期结果","数据库校验内容","数据库预期结果","json提取","sql提取","正则提取","重试次数","是否是mock接口","是否执行"]
 UI_FIELDS = ["id","feature","story","title","step_num","step_name","keyword","by","value","data","index","is_true"]
 UI_HEADERS = ["编号","模块","场景","标题","步骤序号","步骤名称","关键动作","定位方式","元素信息","数据","组元素索引","是否执行"]
-KEYWORDS = {"open","click","input","clear","wait","shot","refresh","forward","back","switch_to_window","select_by_text","select_by_value","accept_alert","dismiss_alert","scroll_to","execute_js","double_click","right_click","move_to_element","drag_and_drop","enter","upload","switch_to_frame","switch_to_default_content","assert_url","assert_title","assert_text","assert_alert_text","assert_element_exist","login","get_attribute","find","locate"}
+# UI 关键字清单（与 kdt-ui-auto-framework 对应）：名称 -> (分组, 用途说明)
+KEYWORD_INFO = {
+    "open": ("基础", "打开 URL"), "click": ("基础", "点击元素"),
+    "input": ("基础", "向输入框输入文本"), "clear": ("基础", "清空输入框"),
+    "wait": ("基础", "等待指定秒数"), "shot": ("基础", "截图"),
+    "refresh": ("基础", "刷新页面"), "forward": ("基础", "浏览器前进"),
+    "back": ("基础", "浏览器后退"), "switch_to_window": ("基础", "切换窗口"),
+    "select_by_text": ("基础", "下拉框按文本选择"), "select_by_value": ("基础", "下拉框按 value 选择"),
+    "accept_alert": ("基础", "接受弹窗"), "dismiss_alert": ("基础", "取消弹窗"),
+    "scroll_to": ("基础", "滚动到元素"), "execute_js": ("基础", "执行 JavaScript"),
+    "double_click": ("基础", "双击元素"), "right_click": ("基础", "右键点击元素"),
+    "move_to_element": ("基础", "鼠标移动到元素"), "drag_and_drop": ("基础", "拖拽元素"),
+    "enter": ("基础", "回车"), "upload": ("基础", "文件上传"),
+    "switch_to_frame": ("基础", "切入 iframe"), "switch_to_default_content": ("基础", "切回主文档"),
+    "find": ("基础", "查找元素"), "locate": ("基础", "定位元素"),
+    "assert_url": ("断言", "断言当前 URL"), "assert_title": ("断言", "断言页面标题"),
+    "assert_text": ("断言", "断言元素文本"), "assert_alert_text": ("断言", "断言弹窗文本"),
+    "assert_element_exist": ("断言", "断言元素存在"),
+    "login": ("业务", "登录系统"), "get_attribute": ("业务", "获取元素属性值"),
+}
+KEYWORDS = set(KEYWORD_INFO)
 
 def encode(v):
     if v is None: return {"t": "none", "v": None}
