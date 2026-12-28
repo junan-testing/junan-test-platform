@@ -1,0 +1,140 @@
+"""Excel import/export with lossless round-trip.
+
+Dual-layer: raw cell (value+type) is kept verbatim; structured fields hold
+current values. Export writes raw unless the field was edited in platform.
+"""
+import io
+from datetime import datetime
+import openpyxl
+from openpyxl import Workbook
+
+API_FIELDS = ["id","feature","story","order","title","method","path","headers","params","data","json","files","check","expected","sql_check","sql_expected","jsonExData","sqlExData","reExData","reruns","is_mock","is_true"]
+API_HEADERS = ["编号","模块","场景","执行顺序","标题","请求方式","路径","请求头","url参数","data参数","json参数","文件参数","校验字段","预期结果","数据库校验内容","数据库预期结果","json提取","sql提取","正则提取","重试次数","是否是mock接口","是否执行"]
+UI_FIELDS = ["id","feature","story","title","step_num","step_name","keyword","by","value","data","index","is_true"]
+UI_HEADERS = ["编号","模块","场景","标题","步骤序号","步骤名称","关键动作","定位方式","元素信息","数据","组元素索引","是否执行"]
+KEYWORDS = {"open","click","input","clear","wait","shot","refresh","forward","back","switch_to_window","select_by_text","select_by_value","accept_alert","dismiss_alert","scroll_to","execute_js","double_click","right_click","move_to_element","drag_and_drop","enter","upload","switch_to_frame","switch_to_default_content","assert_url","assert_title","assert_text","assert_alert_text","assert_element_exist","login","get_attribute","find","locate"}
+
+def encode(v):
+    if v is None: return {"t": "none", "v": None}
+    if isinstance(v, bool): return {"t": "bool", "v": v}
+    if isinstance(v, int): return {"t": "int", "v": v}
+    if isinstance(v, float): return {"t": "float", "v": v}
+    if isinstance(v, datetime): return {"t": "datetime", "v": v.isoformat()}
+    return {"t": "str", "v": str(v)}
+
+def decode(e):
+    if not e or e["t"] == "none": return None
+    if e["t"] == "datetime": return datetime.fromisoformat(e["v"])
+    return e["v"]
+
+def parse_workbook(data: bytes):
+    """Return dict(kind, sheets, api_cases, ui_cases, extra_sheets, errors)."""
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
+    result = {"api_cases": [], "ui_cases": [], "extra_sheets": [], "errors": [], "sheet_order": []}
+    seen_api, seen_ui = set(), set()
+    for st in wb.worksheets:
+        result["sheet_order"].append(st.title)
+        rows = list(st.iter_rows(values_only=True))
+        keys = list(rows[1]) if len(rows) > 1 else []
+        keys = [k for k in keys if k is not None]
+        if set(API_FIELDS) <= set(keys):
+            kind, fields = "api", API_FIELDS
+        elif set(UI_FIELDS) <= set(keys):
+            kind, fields = "ui", UI_FIELDS
+        else:
+            # explanatory sheet (e.g. 断言模版): keep raw rows for export
+            result["extra_sheets"].append({"name": st.title, "rows": [[encode(c) for c in r] for r in rows]})
+            continue
+        header_row = [encode(c) for c in rows[0][:len(fields)]]
+        current_ui = None
+        for ri, row in enumerate(rows[2:], start=3):
+            cells = {f: encode(row[i] if i < len(row) else None) for i, f in enumerate(fields)}
+            vals = {f: decode(cells[f]) for f in fields}
+            if all(v is None for v in vals.values()):
+                continue
+            def err(col, msg):
+                result["errors"].append({"sheet": st.title, "row": ri, "col": col, "message": msg})
+            if vals.get("is_true") is not None and not isinstance(vals["is_true"], bool):
+                err("is_true", f"is_true 应为布尔值，实际为 {type(vals['is_true']).__name__}")
+                continue
+            if kind == "api":
+                uid = str(vals["id"]) if vals["id"] is not None else ""
+                if not uid:
+                    err("id", "id 为空"); continue
+                if uid in seen_api:
+                    err("id", f"id 重复: {uid}"); continue
+                seen_api.add(uid)
+                result["api_cases"].append({"case_uid": uid, "sheet": st.title, "row_order": ri,
+                    "fields": vals, "raw": {"cells": cells, "header_row": header_row}})
+            else:
+                kw = vals.get("keyword")
+                if kw is not None and kw not in KEYWORDS:
+                    err("keyword", f"未知关键字: {kw}"); continue
+                if vals["id"] is not None:
+                    uid = str(vals["id"])
+                    if uid in seen_ui:
+                        err("id", f"id 重复: {uid}"); current_ui = None; continue
+                    seen_ui.add(uid)
+                    current_ui = {"case_uid": uid, "sheet": st.title, "row_order": ri,
+                        "fields": {k: vals[k] for k in ("id","feature","story","title","is_true")},
+                        "raw": {"cells": cells, "header_row": header_row}, "steps": []}
+                    result["ui_cases"].append(current_ui)
+                if current_ui is None:
+                    err("id", "步骤行之前没有用例首行"); continue
+                step_fields = {k: vals[k] for k in ("step_num","step_name","keyword","by","value","data","index")}
+                current_ui["steps"].append({"row_order": ri, "fields": step_fields,
+                    "raw": {"cells": cells, "header_row": header_row}})
+    wb.close()
+    result["kind"] = "api" if result["api_cases"] and not result["ui_cases"] else ("ui" if result["ui_cases"] else "unknown")
+    return result
+
+def _cell_value(fields, raw_cells, edited, field):
+    if field in (edited or []):
+        return fields.get(field)
+    return decode(raw_cells.get(field)) if raw_cells else fields.get(field)
+
+def build_workbook(kind, cases, extra_sheets=None, sheet_order=None):
+    """cases: list of objects/dicts with sheet,row_order,fields,raw,edited (+steps for ui)."""
+    fields, headers = (API_FIELDS, API_HEADERS) if kind == "api" else (UI_FIELDS, UI_HEADERS)
+    wb = Workbook(); wb.remove(wb.active)
+    by_sheet = {}
+    for c in cases:
+        by_sheet.setdefault(c["sheet"], []).append(c)
+    extra = {e["name"]: e for e in (extra_sheets or [])}
+    order = sheet_order or list(by_sheet.keys()) + [n for n in extra if n not in by_sheet]
+    for name in order:
+        if name in extra and name not in by_sheet:
+            ws = wb.create_sheet(name)
+            for r in extra[name]["rows"]:
+                ws.append([decode(c) for c in r])
+            continue
+        if name not in by_sheet:
+            continue
+        ws = wb.create_sheet(name)
+        first = sorted(by_sheet[name], key=lambda c: c["row_order"])[0]
+        header = [decode(c) for c in first["raw"].get("header_row", [])] or headers
+        ws.append((header + [None] * len(fields))[:len(fields)])
+        ws.append(fields)
+        for c in sorted(by_sheet[name], key=lambda c: c["row_order"]):
+            if kind == "api":
+                ws.append([_cell_value(c["fields"], c["raw"].get("cells", {}), c.get("edited"), f) for f in fields])
+            else:
+                for i, s in enumerate(sorted(c["steps"], key=lambda s: s["row_order"])):
+                    merged_fields = dict(s["fields"])
+                    merged_raw = dict(s["raw"].get("cells", {}))
+                    edited = list(s.get("edited") or [])
+                    if i == 0:
+                        for k in ("id","feature","story","title","is_true"):
+                            merged_fields[k] = c["fields"].get(k)
+                            if k in (c.get("edited") or []) and k not in edited:
+                                edited.append(k)
+                    ws.append([_cell_value(merged_fields, merged_raw, edited, f) for f in fields])
+    if not wb.sheetnames:
+        ws = wb.create_sheet("Sheet1"); ws.append(headers); ws.append(fields)
+    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+
+def template_workbook(kind):
+    fields, headers = (API_FIELDS, API_HEADERS) if kind == "api" else (UI_FIELDS, UI_HEADERS)
+    wb = Workbook(); ws = wb.active; ws.title = "Sheet1"
+    ws.append(headers); ws.append(fields)
+    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
