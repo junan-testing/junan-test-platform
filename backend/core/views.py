@@ -1,0 +1,2349 @@
+"""API views（纯 Django JsonResponse，不引 DRF：响应结构沿用 FastAPI 版自定义
+dict，DRF serializer 反而要多维护一层；少一个依赖、行为完全可控）。
+
+路径与响应结构与 FastAPI 版兼容 /api/...；新增登录/用户/项目成员接口。
+权限：全局角色 admin/editor/readonly + 项目成员角色；非全局管理员只能访问
+自己加入的项目。只读可查看与导出，编辑者可维护与执行，管理员管用户与平台配置。
+"""
+import copy
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+
+from django.conf import settings
+from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.db import close_old_connections
+from django.db.models import Q
+from django.http import HttpResponse, JsonResponse
+from django.utils import timezone as dj_timezone
+from django.views.decorators.csrf import csrf_exempt
+
+from app.excel_io import (API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook,
+                          parse_workbook, template_workbook)
+from app.field_guide import FIELD_GUIDE
+from app.notify import MASK, make_summary, mask_webhook, send_notifications
+from app.report import build_html_report, run_stats
+from app.runner import _jsonable, run_api_case, run_api_case_detailed
+from app.scheduler import next_run as cron_next_run
+from app.ui_runner import run_ui_case
+
+from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase,
+                     ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
+                     OperationLog, PlatformConfig, Project, ProjectMember, Run,
+                     RunResult, Schedule, Suite, UiCase, UiStep, UserProfile)
+
+User = get_user_model()
+SCREENSHOT_DIR = settings.SCREENSHOT_DIR
+PLATFORM_BASE_URL = settings.PLATFORM_BASE_URL
+
+
+def err(message, status=400):
+    return JsonResponse({"detail": message}, status=status)
+
+
+def body_of(request):
+    if not request.body:
+        return {}
+    try:
+        data = json.loads(request.body.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def int_param(request, name):
+    raw = request.GET.get(name)
+    if raw in (None, ""):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+# --- 权限 -----------------------------------------------------------------------
+def global_role(user):
+    if not user or not user.is_authenticated:
+        return None
+    if user.is_superuser:
+        return ROLE_ADMIN
+    profile = getattr(user, "profile", None)
+    return profile.role if profile else ROLE_EDITOR
+
+
+def effective_level(user, project):
+    """0 无权 / 1 只读 / 2 编辑 / 3 管理。全局管理员全项目管理；
+    其余以项目成员角色为准，全局只读封顶只读。"""
+    role = global_role(user)
+    if role == ROLE_ADMIN:
+        return 3
+    if role is None or project is None:
+        return 0
+    member = ProjectMember.objects.filter(project=project, user=user).first()
+    if not member:
+        return 0
+    level = ROLE_LEVEL.get(member.role, 1)
+    if role == ROLE_READONLY:
+        level = min(level, 1)
+    return level
+
+
+def default_project():
+    p, _ = Project.objects.get_or_create(name="默认项目")
+    return p
+
+
+def resolve_project(request, project_id, level=1):
+    """返回 (project, error_response)。project_id 为空取默认项目（兼容旧调用）。"""
+    if project_id:
+        p = Project.objects.filter(id=project_id).first()
+        if not p:
+            return None, err("项目不存在", 404)
+    else:
+        p = default_project()
+    if effective_level(request.user, p) < level:
+        return None, err("无权访问该项目（请联系管理员把你加入项目成员）", 403)
+    return p, None
+
+
+def require_global_admin(request):
+    if global_role(request.user) != ROLE_ADMIN:
+        return err("仅管理员可操作", 403)
+    return None
+
+
+def op_log(project_id, entity_type, entity_id, entity_name, action, detail="", actor=""):
+    OperationLog.objects.create(
+        project_id=project_id, entity_type=entity_type,
+        entity_id=str(entity_id or ""), entity_name=str(entity_name or "")[:300],
+        action=action, detail=str(detail or "")[:1000], actor=actor or "")
+
+
+def actor_of(request):
+    user = getattr(request, "user", None)
+    return user.username if user and user.is_authenticated else ""
+
+
+def project_out(p, user=None):
+    my_role = None
+    if user is not None:
+        level = effective_level(user, p)
+        my_role = {3: ROLE_ADMIN, 2: ROLE_EDITOR, 1: ROLE_READONLY}.get(level)
+    return {"id": p.id, "name": p.name, "description": p.description or "",
+            "my_role": my_role,
+            "created_at": p.created_at.isoformat() if p.created_at else None}
+
+
+def api_out(c):
+    return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
+            "sheet": c.sheet, "fields": c.fields}
+
+
+def ui_out(c):
+    return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
+            "sheet": c.sheet, "fields": c.fields,
+            "steps": [{"id": s.id, "fields": s.fields} for s in c.steps.all()]}
+
+
+def env_out(e):
+    return {"id": e.id, "project_id": e.project_id, "name": e.name,
+            "base_url": e.base_url, "mock_url": e.mock_url,
+            "db_host": e.db_host, "db_port": e.db_port, "db_name": e.db_name,
+            "db_user": e.db_user, "db_password": "******" if e.db_password else ""}
+
+
+def in_project_qs(model, p):
+    """项目过滤；默认项目同时包含 project 为空的存量行（迁移前旧数据）。"""
+    if p.name == "默认项目":
+        return model.objects.filter(Q(project=p) | Q(project__isnull=True))
+    return model.objects.filter(project=p)
+
+
+# --- 认证与用户管理 ---------------------------------------------------------------
+def user_out(user):
+    return {"id": user.id, "username": user.username, "email": user.email or "",
+            "role": global_role(user), "is_active": user.is_active,
+            "is_superuser": user.is_superuser,
+            "date_joined": user.date_joined.isoformat() if user.date_joined else None}
+
+
+def _issue_token(user):
+    token = secrets.token_urlsafe(32)
+    ApiToken.objects.create(user=user,
+                            key_hash=hashlib.sha256(token.encode()).hexdigest())
+    return token
+
+
+@csrf_exempt
+def auth_status(request):
+    return JsonResponse({"has_users": User.objects.exists()})
+
+
+@csrf_exempt
+def auth_bootstrap(request):
+    """首个管理员创建：仅当系统无任何用户时可用（之后走用户管理）。"""
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    if User.objects.exists():
+        return err("系统已有用户，请直接登录；新用户由管理员在用户管理中创建", 409)
+    data = body_of(request)
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    if not username or not password:
+        return err("用户名与密码不能为空", 422)
+    try:
+        validate_password(password)
+    except ValidationError as exc:
+        return err("；".join(exc.messages), 422)
+    user = User.objects.create_superuser(username=username, password=password)
+    UserProfile.objects.create(user=user, role=ROLE_ADMIN)
+    p = default_project()
+    ProjectMember.objects.get_or_create(project=p, user=user,
+                                        defaults={"role": ROLE_ADMIN})
+    return JsonResponse({"token": _issue_token(user), "user": user_out(user)})
+
+
+@csrf_exempt
+def auth_login(request):
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    data = body_of(request)
+    user = authenticate(username=str(data.get("username") or ""),
+                        password=str(data.get("password") or ""))
+    if user is None or not user.is_active:
+        return err("用户名或密码不正确", 401)
+    return JsonResponse({"token": _issue_token(user), "user": user_out(user)})
+
+
+@csrf_exempt
+def auth_logout(request):
+    token_row = getattr(request, "api_token", None)
+    if token_row:
+        token_row.delete()
+    return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+def auth_me(request):
+    return JsonResponse({"user": user_out(request.user)})
+
+
+@csrf_exempt
+def auth_change_password(request):
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    data = body_of(request)
+    user = request.user
+    if not user.check_password(str(data.get("old_password") or "")):
+        return err("原密码不正确", 422)
+    new_password = str(data.get("new_password") or "")
+    try:
+        validate_password(new_password, user)
+    except ValidationError as exc:
+        return err("；".join(exc.messages), 422)
+    user.set_password(new_password)
+    user.save()
+    ApiToken.objects.filter(user=user).delete()  # 改密后旧 token 全部失效
+    return JsonResponse({"token": _issue_token(user), "user": user_out(user)})
+
+
+@csrf_exempt
+def users_view(request):
+    """用户管理（管理员）：列表 / 创建。"""
+    denied = require_global_admin(request)
+    if denied:
+        return denied
+    if request.method == "GET":
+        return JsonResponse([user_out(u) for u in User.objects.order_by("id")],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "")
+        role = data.get("role") or ROLE_EDITOR
+        if role not in ROLE_LEVEL:
+            return err("role 只能是 admin/editor/readonly", 422)
+        if not username or not password:
+            return err("用户名与密码不能为空", 422)
+        if User.objects.filter(username=username).exists():
+            return err(f"用户 {username} 已存在", 409)
+        try:
+            validate_password(password)
+        except ValidationError as exc:
+            return err("；".join(exc.messages), 422)
+        user = User.objects.create_user(username=username, password=password,
+                                        email=str(data.get("email") or ""))
+        UserProfile.objects.create(user=user, role=role)
+        return JsonResponse(user_out(user))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def user_detail(request, user_id):
+    denied = require_global_admin(request)
+    if denied:
+        return denied
+    user = User.objects.filter(id=user_id).first()
+    if not user:
+        return err("用户不存在", 404)
+    if request.method == "PUT":
+        data = body_of(request)
+        role = data.get("role")
+        if role is not None:
+            if role not in ROLE_LEVEL:
+                return err("role 只能是 admin/editor/readonly", 422)
+            if user.id == request.user.id and role != ROLE_ADMIN:
+                return err("不能把自己的管理员角色降级", 422)
+            UserProfile.objects.update_or_create(user=user, defaults={"role": role})
+        if "is_active" in data:
+            if user.id == request.user.id and not data["is_active"]:
+                return err("不能停用自己", 422)
+            user.is_active = bool(data["is_active"])
+        if data.get("password"):
+            try:
+                validate_password(str(data["password"]), user)
+            except ValidationError as exc:
+                return err("；".join(exc.messages), 422)
+            user.set_password(str(data["password"]))
+            ApiToken.objects.filter(user=user).delete()
+        if "email" in data:
+            user.email = str(data.get("email") or "")
+        user.save()
+        return JsonResponse(user_out(user))
+    if request.method == "DELETE":
+        if user.id == request.user.id:
+            return err("不能删除自己", 422)
+        user.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+# --- 项目与成员 -------------------------------------------------------------------
+@csrf_exempt
+def projects_view(request):
+    if request.method == "GET":
+        default_project()
+        if global_role(request.user) == ROLE_ADMIN:
+            projects = Project.objects.order_by("id")
+        else:
+            projects = Project.objects.filter(
+                members__user=request.user).distinct().order_by("id")
+        return JsonResponse([project_out(p, request.user) for p in projects],
+                            safe=False)
+    if request.method == "POST":
+        if global_role(request.user) == ROLE_READONLY:
+            return err("只读用户不能创建项目", 403)
+        data = body_of(request)
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return err("项目名不能为空", 422)
+        if Project.objects.filter(name=name).exists():
+            return err(f"项目「{name}」已存在", 409)
+        p = Project.objects.create(name=name,
+                                   description=str(data.get("description") or ""))
+        ProjectMember.objects.create(project=p, user=request.user, role=ROLE_ADMIN)
+        op_log(p.id, "project", p.id, p.name, "create", actor=actor_of(request))
+        return JsonResponse(project_out(p, request.user))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def project_detail(request, project_id):
+    p, denied = resolve_project(request, project_id, level=3)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return err("项目名不能为空", 422)
+        if Project.objects.filter(name=name).exclude(id=project_id).exists():
+            return err(f"项目「{name}」已存在", 409)
+        p.name = name
+        p.description = str(data.get("description") or "")
+        p.save()
+        op_log(p.id, "project", p.id, p.name, "update", actor=actor_of(request))
+        return JsonResponse(project_out(p, request.user))
+    if request.method == "DELETE":
+        if p.name == "默认项目":
+            return err("默认项目不可删除", 409)
+        counts = {"接口用例": ApiCase.objects.filter(project=p).count(),
+                  "UI用例": UiCase.objects.filter(project=p).count(),
+                  "环境": Environment.objects.filter(project=p).count(),
+                  "套件": Suite.objects.filter(project=p).count(),
+                  "变量": GlobalVariable.objects.filter(project=p).count(),
+                  "Mock规则": MockRule.objects.filter(project=p).count()}
+        nonempty = {k: v for k, v in counts.items() if v}
+        if nonempty:
+            return err("项目下还有数据，不能删除："
+                       + "、".join(f"{k} {v} 条" for k, v in nonempty.items())
+                       + "。请先清空或导出备份。", 409)
+        op_log(None, "project", p.id, p.name, "delete", actor=actor_of(request))
+        p.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def project_members(request, project_id):
+    """项目成员：查看需项目只读以上；增删改需项目管理员（或全局管理员）。"""
+    if request.method == "GET":
+        p, denied = resolve_project(request, project_id, level=1)
+        if denied:
+            return denied
+        rows = ProjectMember.objects.filter(project=p).select_related("user")
+        return JsonResponse([{"id": m.id, "user_id": m.user_id,
+                              "username": m.user.username, "role": m.role,
+                              "global_role": global_role(m.user)} for m in rows],
+                            safe=False)
+    p, denied = resolve_project(request, project_id, level=3)
+    if denied:
+        return denied
+    if request.method == "POST":
+        data = body_of(request)
+        user = User.objects.filter(id=data.get("user_id")).first()
+        if not user:
+            return err("用户不存在", 404)
+        role = data.get("role") or ROLE_EDITOR
+        if role not in ROLE_LEVEL:
+            return err("role 只能是 admin/editor/readonly", 422)
+        member, created = ProjectMember.objects.update_or_create(
+            project=p, user=user, defaults={"role": role})
+        op_log(p.id, "project_member", member.id, user.username,
+               "create" if created else "update", f"role={role}",
+               actor=actor_of(request))
+        return JsonResponse({"id": member.id, "user_id": user.id,
+                             "username": user.username, "role": member.role})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def project_member_detail(request, project_id, member_id):
+    p, denied = resolve_project(request, project_id, level=3)
+    if denied:
+        return denied
+    member = ProjectMember.objects.filter(id=member_id, project=p).first()
+    if not member:
+        return err("成员不存在", 404)
+    if request.method == "DELETE":
+        op_log(p.id, "project_member", member.id, member.user.username, "delete",
+               actor=actor_of(request))
+        member.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+# --- 工作台 / 趋势 ------------------------------------------------------------------
+@csrf_exempt
+def health(request):
+    return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+def dashboard(request):
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    runs_qs = in_project_qs(Run, p)
+    runs = list(runs_qs.order_by("-id")[:7])
+    slow = (RunResult.objects.filter(run__in=runs_qs, duration_ms__gt=0)
+            .order_by("-duration_ms")[:10])
+    finished = list(runs_qs.filter(status="finished").order_by("-id")[:20])
+    trend = [{"run_id": r.id, "kind": r.kind,
+              "pass_rate": run_stats(r)["pass_rate"],
+              "duration_ms": run_stats(r)["duration_ms"],
+              "passed": r.passed, "failed": r.failed, "skipped": r.skipped,
+              "created_at": r.created_at.isoformat() if r.created_at else None}
+             for r in reversed(finished)]
+    return JsonResponse({
+        "project_id": p.id,
+        "api_cases": in_project_qs(ApiCase, p).count(),
+        "ui_cases": in_project_qs(UiCase, p).count(),
+        "ui_steps": UiStep.objects.filter(
+            case__in=in_project_qs(UiCase, p)).count(),
+        "latest_run": run_out(runs[0]) if runs else None,
+        "recent_runs": [run_out(r) for r in runs],
+        "trend": trend,
+        "slow_cases": [{"case_uid": x.case_uid, "title": x.title, "status": x.status,
+                        "duration_ms": x.duration_ms, "run_id": x.run_id}
+                       for x in slow]})
+
+
+# --- 用例 CRUD ----------------------------------------------------------------------
+@csrf_exempt
+def list_api_cases(request):
+    if request.method == "POST":
+        return create_api_case(request)
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    q = request.GET.get("q", "")
+    feature = request.GET.get("feature", "")
+    out = []
+    for c in in_project_qs(ApiCase, p).order_by("sheet", "row_order", "id"):
+        f = c.fields or {}
+        if feature and f.get("feature") != feature:
+            continue
+        if q and q not in str(f.get("title", "")) + str(f.get("path", "")) + str(f.get("feature", "")):
+            continue
+        out.append(api_out(c))
+    return JsonResponse(out, safe=False)
+
+
+@csrf_exempt
+def list_ui_cases(request):
+    if request.method == "POST":
+        return create_ui_case(request)
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    q = request.GET.get("q", "")
+    sheet = request.GET.get("sheet", "")
+    out = []
+    for c in in_project_qs(UiCase, p).order_by("sheet", "row_order", "id"):
+        if sheet and c.sheet != sheet:
+            continue
+        if q and q not in str((c.fields or {}).get("title", "")):
+            continue
+        out.append(ui_out(c))
+    return JsonResponse(out, safe=False)
+
+
+@csrf_exempt
+def create_api_case(request):
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    fields_in = data.get("fields") or {}
+    uid = str(fields_in.get("id") or "")
+    if uid and ApiCase.objects.filter(project=p, case_uid=uid).exists():
+        return err(f"编号 {uid} 在本项目已存在", 409)
+    fields = {f: fields_in.get(f) for f in API_FIELDS}
+    c = ApiCase.objects.create(
+        project=p, case_uid=uid, sheet="Sheet1",
+        row_order=10000 + ApiCase.objects.filter(project=p).count(),
+        fields=fields, raw={"cells": {}, "header_row": []},
+        edited=[f for f in API_FIELDS if fields.get(f) is not None])
+    op_log(p.id, "api_case", c.id, fields.get("title") or uid, "create",
+           actor=actor_of(request))
+    return JsonResponse(api_out(c))
+
+
+@csrf_exempt
+def update_api_case(request, case_id):
+    if request.method == "DELETE":
+        return delete_case(request, "api", case_id)
+    c = ApiCase.objects.filter(id=case_id).first()
+    if not c:
+        return err("用例不存在", 404)
+    _, denied = resolve_project(request, c.project_id, level=2)
+    if denied:
+        return denied
+    fields_in = body_of(request).get("fields") or {}
+    if "id" in fields_in and str(fields_in["id"]) != c.case_uid:
+        if ApiCase.objects.filter(project_id=c.project_id,
+                                  case_uid=str(fields_in["id"])).exists():
+            return err(f"编号 {fields_in['id']} 在本项目已存在", 409)
+    edited = set(c.edited or [])
+    new_fields = dict(c.fields or {})
+    for k, v in fields_in.items():
+        if k in API_FIELDS and new_fields.get(k) != v:
+            new_fields[k] = v
+            edited.add(k)
+    c.fields = new_fields
+    c.edited = sorted(edited)
+    if "id" in fields_in:
+        c.case_uid = str(fields_in["id"])
+    c.save()
+    op_log(c.project_id, "api_case", c.id, new_fields.get("title") or c.case_uid,
+           "update", actor=actor_of(request))
+    return JsonResponse(api_out(c))
+
+
+@csrf_exempt
+def create_ui_case(request):
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    f = data.get("fields") or {}
+    uid = str(f.get("id") or "")
+    if uid and UiCase.objects.filter(project=p, case_uid=uid).exists():
+        return err(f"编号 {uid} 在本项目已存在", 409)
+    c = UiCase.objects.create(
+        project=p, case_uid=uid, sheet=f.get("sheet") or "Sheet1",
+        row_order=10000 + UiCase.objects.filter(project=p).count(),
+        fields={k: f.get(k) for k in ("id", "feature", "story", "title", "is_true")},
+        raw={"cells": {}, "header_row": []},
+        edited=["id", "feature", "story", "title", "is_true"])
+    for i, s in enumerate(f.get("steps") or []):
+        sf = {k: s.get(k) for k in
+              ("step_num", "step_name", "keyword", "by", "value", "data", "index")}
+        UiStep.objects.create(case=c, row_order=10000 + i, fields=sf,
+                              raw={"cells": {}}, edited=list(sf.keys()))
+    op_log(p.id, "ui_case", c.id, c.fields.get("title") or uid, "create",
+           actor=actor_of(request))
+    return JsonResponse(ui_out(c))
+
+
+@csrf_exempt
+def update_ui_case(request, case_id):
+    if request.method == "DELETE":
+        return delete_case(request, "ui", case_id)
+    c = UiCase.objects.filter(id=case_id).first()
+    if not c:
+        return err("用例不存在", 404)
+    _, denied = resolve_project(request, c.project_id, level=2)
+    if denied:
+        return denied
+    fields_in = body_of(request).get("fields") or {}
+    if "id" in fields_in and str(fields_in["id"]) != c.case_uid:
+        if UiCase.objects.filter(project_id=c.project_id,
+                                 case_uid=str(fields_in["id"])).exists():
+            return err(f"编号 {fields_in['id']} 在本项目已存在", 409)
+        c.case_uid = str(fields_in["id"])
+    edited = set(c.edited or [])
+    new_fields = dict(c.fields or {})
+    for k in ("id", "feature", "story", "title", "is_true"):
+        if k in fields_in and new_fields.get(k) != fields_in[k]:
+            new_fields[k] = fields_in[k]
+            edited.add(k)
+    c.fields = new_fields
+    c.edited = sorted(edited)
+    c.save()
+    for step_data in fields_in.get("steps") or []:
+        s = UiStep.objects.filter(id=step_data.get("id"), case=c).first() \
+            if step_data.get("id") else None
+        if s:
+            se = set(s.edited or [])
+            sf = dict(s.fields or {})
+            for k, v in (step_data.get("fields") or {}).items():
+                if sf.get(k) != v:
+                    sf[k] = v
+                    se.add(k)
+            s.fields = sf
+            s.edited = sorted(se)
+            s.save()
+    op_log(c.project_id, "ui_case", c.id, new_fields.get("title") or c.case_uid,
+           "update", actor=actor_of(request))
+    return JsonResponse(ui_out(c))
+
+
+# --- 批量操作：复制 / 批量删除 / 批量启停 ---------------------------------------------
+def _case_model(kind):
+    return ApiCase if kind == "api" else UiCase if kind == "ui" else None
+
+
+@csrf_exempt
+def copy_case(request, kind, case_id):
+    model = _case_model(kind)
+    if model is None:
+        return err("kind 只能是 api/ui", 404)
+    c = model.objects.filter(id=case_id).first()
+    if not c:
+        return err("用例不存在", 404)
+    _, denied = resolve_project(request, c.project_id, level=2)
+    if denied:
+        return denied
+    base = c.case_uid or "case"
+    candidate, n = f"{base}_copy", 2
+    while model.objects.filter(project_id=c.project_id, case_uid=candidate).exists():
+        candidate = f"{base}_copy{n}"
+        n += 1
+    fields = copy.deepcopy(c.fields or {})
+    fields["id"] = candidate
+    edited = sorted(set(c.edited or []) | {"id"})
+    if kind == "api":
+        clone = ApiCase.objects.create(
+            project_id=c.project_id, case_uid=candidate, sheet=c.sheet,
+            row_order=(c.row_order or 0) + 1, fields=fields,
+            raw=copy.deepcopy(c.raw), edited=edited)
+        out = api_out(clone)
+    else:
+        clone = UiCase.objects.create(
+            project_id=c.project_id, case_uid=candidate, sheet=c.sheet,
+            row_order=(c.row_order or 0) + 1, fields=fields,
+            raw=copy.deepcopy(c.raw), edited=edited)
+        for st in c.steps.all():
+            UiStep.objects.create(case=clone, row_order=st.row_order,
+                                  fields=copy.deepcopy(st.fields),
+                                  raw=copy.deepcopy(st.raw),
+                                  edited=list(st.edited or []))
+        out = ui_out(clone)
+    op_log(c.project_id, f"{kind}_case", clone.id,
+           fields.get("title") or candidate, "copy", f"复制自 {c.case_uid}",
+           actor=actor_of(request))
+    return JsonResponse(out)
+
+
+@csrf_exempt
+def batch_cases(request, kind):
+    model = _case_model(kind)
+    if model is None:
+        return err("kind 只能是 api/ui", 404)
+    data = body_of(request)
+    action = data.get("action")
+    if action not in ("delete", "enable", "disable"):
+        return err("action 只能是 delete/enable/disable", 422)
+    cases = list(model.objects.filter(id__in=data.get("ids") or []))
+    if not cases:
+        return err("未选中任何用例", 422)
+    _, denied = resolve_project(request, cases[0].project_id, level=2)
+    if denied:
+        return denied
+    names = "、".join(str((c.fields or {}).get("title") or c.case_uid)
+                      for c in cases[:5])
+    for c in cases:
+        if action == "delete":
+            c.delete()
+        else:
+            fields = dict(c.fields or {})
+            fields["is_true"] = action == "enable"
+            c.fields = fields
+            c.edited = sorted(set(c.edited or []) | {"is_true"})
+            c.save(update_fields=["fields", "edited"])
+    op_log(cases[0].project_id, f"{kind}_case", "", names, f"batch_{action}",
+           f"{len(cases)} 条", actor=actor_of(request))
+    return JsonResponse({"action": action, "count": len(cases)})
+
+
+@csrf_exempt
+def delete_case(request, kind, case_id):
+    model = _case_model(kind)
+    if model is None:
+        return err("kind 只能是 api/ui", 404)
+    c = model.objects.filter(id=case_id).first()
+    if not c:
+        return err("用例不存在", 404)
+    _, denied = resolve_project(request, c.project_id, level=2)
+    if denied:
+        return denied
+    op_log(c.project_id, f"{kind}_case", c.id,
+           (c.fields or {}).get("title") or c.case_uid, "delete",
+           actor=actor_of(request))
+    c.delete()
+    return JsonResponse({"ok": True})
+
+
+# --- Excel 导入导出 -------------------------------------------------------------------
+@csrf_exempt
+def import_excel(request):
+    """conflict: error（默认，整批不导入返回 409）/ overwrite / skip。"""
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    conflict = request.GET.get("conflict", "error")
+    if conflict not in ("error", "overwrite", "skip"):
+        return err("conflict 只能是 error/overwrite/skip", 422)
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=2)
+    if denied:
+        return denied
+    upload = request.FILES.get("file")
+    if not upload:
+        return err("未上传文件", 422)
+    parsed = parse_workbook(upload.read())
+    conflicts = []
+    for item in parsed["api_cases"]:
+        if ApiCase.objects.filter(project=p, case_uid=item["case_uid"]).exists():
+            conflicts.append({"kind": "api", "case_uid": item["case_uid"],
+                              "sheet": item["sheet"]})
+    for item in parsed["ui_cases"]:
+        if UiCase.objects.filter(project=p, case_uid=item["case_uid"]).exists():
+            conflicts.append({"kind": "ui", "case_uid": item["case_uid"],
+                              "sheet": item["sheet"]})
+    if conflicts and conflict == "error":
+        return JsonResponse({
+            "detail": f"{len(conflicts)} 条用例编号已存在，未导入任何数据；"
+                      "可选择覆盖或跳过冲突后重试",
+            "conflicts": conflicts, "kind": parsed["kind"],
+            "imported": {"api": 0, "ui": 0}, "skipped": 0, "overwritten": 0,
+            "errors": parsed["errors"], "sheets": parsed["sheet_order"]}, status=409)
+    if parsed["sheet_order"]:
+        merged = list(p.sheet_order or [])
+        for sh in parsed["sheet_order"]:
+            if sh not in merged:
+                merged.append(sh)
+        p.sheet_order = merged
+    if parsed["extra_sheets"]:
+        extra = {e["name"]: e for e in (p.extra_sheets or [])}
+        for e in parsed["extra_sheets"]:
+            extra[e["name"]] = e
+        p.extra_sheets = list(extra.values())
+    p.save()
+    imported = {"api": 0, "ui": 0}
+    skipped = overwritten = 0
+    for item in parsed["api_cases"]:
+        existing = ApiCase.objects.filter(project=p, case_uid=item["case_uid"]).first()
+        if existing and conflict == "skip":
+            skipped += 1
+            continue
+        if existing:
+            existing.fields, existing.raw, existing.edited = \
+                item["fields"], item["raw"], []
+            existing.sheet, existing.row_order = item["sheet"], item["row_order"]
+            existing.save()
+            overwritten += 1
+        else:
+            ApiCase.objects.create(project=p, **item)
+        imported["api"] += 1
+    for item in parsed["ui_cases"]:
+        steps = item.pop("steps")
+        existing = UiCase.objects.filter(project=p, case_uid=item["case_uid"]).first()
+        if existing and conflict == "skip":
+            skipped += 1
+            continue
+        if existing:
+            existing.fields, existing.raw, existing.edited = \
+                item["fields"], item["raw"], []
+            existing.sheet, existing.row_order = item["sheet"], item["row_order"]
+            existing.save()
+            existing.steps.all().delete()
+            target = existing
+            overwritten += 1
+        else:
+            target = UiCase.objects.create(project=p, **item)
+        for st in steps:
+            UiStep.objects.create(case=target, **st)
+        imported["ui"] += 1
+    op_log(p.id, "api_case" if parsed["kind"] == "api" else "ui_case", "",
+           upload.name, "import",
+           f"导入接口 {imported['api']} / UI {imported['ui']}，跳过 {skipped}，覆盖 {overwritten}",
+           actor=actor_of(request))
+    return JsonResponse({"kind": parsed["kind"], "imported": imported,
+                         "skipped": skipped, "overwritten": overwritten,
+                         "conflicts": conflicts, "errors": parsed["errors"],
+                         "sheets": parsed["sheet_order"]})
+
+
+@csrf_exempt
+def export_excel(request, kind):
+    if kind not in ("api", "ui"):
+        return err("kind 只能是 api/ui", 404)
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    if kind == "api":
+        cases = [{"sheet": c.sheet, "row_order": c.row_order, "fields": c.fields,
+                  "raw": c.raw, "edited": c.edited}
+                 for c in in_project_qs(ApiCase, p)]
+    else:
+        cases = [{"sheet": c.sheet, "row_order": c.row_order, "fields": c.fields,
+                  "raw": c.raw, "edited": c.edited,
+                  "steps": [{"row_order": s.row_order, "fields": s.fields,
+                             "raw": s.raw, "edited": s.edited}
+                            for s in c.steps.all()]}
+                 for c in in_project_qs(UiCase, p)]
+    data = build_workbook(kind, cases, p.extra_sheets, p.sheet_order)
+    response = HttpResponse(
+        data, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response["Content-Disposition"] = f'attachment; filename="{kind}_cases.xlsx"'
+    return response
+
+
+@csrf_exempt
+def template_excel(request, kind):
+    if kind not in ("api", "ui"):
+        return err("kind 只能是 api/ui", 404)
+    response = HttpResponse(
+        template_workbook(kind),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response["Content-Disposition"] = f'attachment; filename="{kind}_template.xlsx"'
+    return response
+
+
+# --- 环境 ---------------------------------------------------------------------------
+ENV_FIELDS = ("name", "base_url", "mock_url", "db_host", "db_port", "db_name",
+              "db_user", "db_password")
+
+
+def _apply_env(e, data):
+    for k in ENV_FIELDS:
+        if k not in data:
+            continue
+        if k == "db_password" and data[k] == "******":
+            continue
+        setattr(e, k, data[k])
+
+
+@csrf_exempt
+def environments_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+        if denied:
+            return denied
+        return JsonResponse([env_out(e) for e in
+                             in_project_qs(Environment, p).order_by("id")],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        e = Environment.objects.filter(project=p, name=data.get("name")).first()
+        created = e is None
+        if created:
+            e = Environment(project=p, name=data.get("name") or "")
+        _apply_env(e, data)
+        e.save()
+        op_log(p.id, "environment", e.id, e.name,
+               "create" if created else "update", actor=actor_of(request))
+        return JsonResponse(env_out(e))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def environment_detail(request, env_id):
+    e = Environment.objects.filter(id=env_id).first()
+    if not e:
+        return err("环境不存在", 404)
+    _, denied = resolve_project(request, e.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        if Environment.objects.filter(project_id=e.project_id,
+                                      name=data.get("name")).exclude(id=env_id).exists():
+            return err(f"环境名 {data.get('name')} 在本项目已存在", 409)
+        _apply_env(e, data)
+        e.save()
+        op_log(e.project_id, "environment", e.id, e.name, "update",
+               actor=actor_of(request))
+        return JsonResponse(env_out(e))
+    if request.method == "DELETE":
+        op_log(e.project_id, "environment", e.id, e.name, "delete",
+               actor=actor_of(request))
+        e.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def environment_db_test(request, env_id):
+    e = Environment.objects.filter(id=env_id).first()
+    if not e:
+        return err("环境不存在", 404)
+    _, denied = resolve_project(request, e.project_id, level=1)
+    if denied:
+        return denied
+    if not e.db_host:
+        return JsonResponse({"ok": False, "message": "未配置数据库主机"})
+    try:
+        import pymysql
+        conn = pymysql.connect(host=e.db_host, port=e.db_port or 3306,
+                               user=e.db_user or "", password=e.db_password or "",
+                               database=e.db_name or None, connect_timeout=5)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT VERSION()")
+                version = cur.fetchone()[0]
+        finally:
+            conn.close()
+        return JsonResponse({"ok": True, "message": f"连接成功，MySQL {version}"})
+    except Exception as exc:
+        message = str(exc).replace(e.db_password, "******") if e.db_password else str(exc)
+        return JsonResponse({"ok": False, "message": f"连接失败：{message}"})
+
+
+# --- 工具：关键字 / 填写说明 / 通知 -----------------------------------------------------
+@csrf_exempt
+def tools_keywords(request):
+    groups = {}
+    for name, (group, desc) in KEYWORD_INFO.items():
+        groups.setdefault(group, []).append({"name": name, "description": desc})
+    return JsonResponse({"total": len(KEYWORD_INFO),
+                         "groups": [{"group": g, "keywords": groups[g]}
+                                    for g in ("基础", "断言", "业务") if g in groups]})
+
+
+@csrf_exempt
+def tools_field_guide(request):
+    return JsonResponse(FIELD_GUIDE)
+
+
+def notify_config():
+    config, _ = NotifyConfig.objects.get_or_create(id=1)
+    return config
+
+
+def notify_out(c):
+    return {"dingtalk_enabled": bool(c.dingtalk_enabled),
+            "dingtalk_webhook": mask_webhook(c.dingtalk_webhook),
+            "dingtalk_secret": MASK if c.dingtalk_secret else "",
+            "wechat_enabled": bool(c.wechat_enabled),
+            "wechat_webhook": mask_webhook(c.wechat_webhook),
+            "email_enabled": bool(c.email_enabled),
+            "smtp_host": c.smtp_host, "smtp_port": c.smtp_port,
+            "smtp_user": c.smtp_user,
+            "smtp_password": MASK if c.smtp_password else "",
+            "smtp_use_ssl": bool(c.smtp_use_ssl), "smtp_use_tls": bool(c.smtp_use_tls),
+            "email_from": c.email_from, "email_recipients": c.email_recipients,
+            "report_link": c.report_link}
+
+
+NOTIFY_FIELDS = ("dingtalk_enabled", "dingtalk_webhook", "dingtalk_secret",
+                 "wechat_enabled", "wechat_webhook", "email_enabled", "smtp_host",
+                 "smtp_port", "smtp_user", "smtp_password", "smtp_use_ssl",
+                 "smtp_use_tls", "email_from", "email_recipients", "report_link")
+
+
+@csrf_exempt
+def notify_config_view(request):
+    config = notify_config()
+    if request.method == "GET":
+        return JsonResponse(notify_out(config))
+    if request.method == "PUT":
+        denied = require_global_admin(request)
+        if denied:
+            return denied
+        data = body_of(request)
+        for key in NOTIFY_FIELDS:
+            if key not in data:
+                continue
+            value = data[key]
+            if key in ("dingtalk_secret", "smtp_password") and value == MASK:
+                continue
+            if key in ("dingtalk_webhook", "wechat_webhook") and MASK in str(value):
+                continue
+            setattr(config, key, value)
+        config.save()
+        return JsonResponse(notify_out(config))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def notify_config_test(request):
+    denied = require_global_admin(request)
+    if denied:
+        return denied
+    config = notify_config()
+    if not (config.dingtalk_enabled or config.wechat_enabled or config.email_enabled):
+        return JsonResponse({"ok": False, "results": [],
+                             "message": "未启用任何通知渠道，请先勾选启用并保存配置，再发送测试消息"})
+    probe = Run(kind="api", env_name="通知测试", total=1, passed=1, failed=0, skipped=0)
+    summary = make_summary(probe, config.report_link)
+    summary["env_name"] = "通知测试（测试消息）"
+    channel = body_of(request).get("channel") or ""
+    results = send_notifications(config, summary,
+                                 channels=[channel] if channel else None)
+    return JsonResponse({"ok": bool(results) and all(r["ok"] for r in results),
+                         "results": results,
+                         "message": "；".join(r["message"] for r in results)})
+
+
+# --- 执行引擎 -------------------------------------------------------------------------
+def _screenshot_url(run_id, filename):
+    return f"/api/runs/{run_id}/screenshots/{filename}" if filename else None
+
+
+def run_out(r):
+    if not r:
+        return None
+    stats = run_stats(r)
+    results = sorted(r.results.all(), key=lambda x: (x.seq or 0, x.id))
+    return {"id": r.id, "kind": r.kind, "env_name": r.env_name, "status": r.status,
+            "project_id": r.project_id, "suite_id": r.suite_id,
+            "trigger": r.trigger or "manual",
+            "extracted_vars": r.extracted_vars or {},
+            "total": r.total, "passed": r.passed, "failed": r.failed,
+            "skipped": r.skipped, "pass_rate": stats["pass_rate"],
+            "duration_ms": stats["duration_ms"],
+            "concurrency": r.concurrency or 1, "warning": r.warning or "",
+            "notification_log": r.notification_log or "", "log": r.log,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            "results": [{"id": x.id, "case_uid": x.case_uid, "title": x.title,
+                         "status": x.status, "duration_ms": x.duration_ms,
+                         "detail": x.detail,
+                         "steps": [{**step,
+                                    "screenshot_url": _screenshot_url(
+                                        r.id, step.get("screenshot"))}
+                                   for step in (x.steps or [])],
+                         "screenshot": x.screenshot or None,
+                         "screenshot_url": _screenshot_url(r.id, x.screenshot)}
+                        for x in results]}
+
+
+def _global_vars(project_id):
+    return {v.name: v.value for v in
+            GlobalVariable.objects.filter(project_id=project_id)}
+
+
+def _resolve_env(env, project_id):
+    """mock_url 填 builtin//mock 时指向平台内置 Mock 服务（按项目隔离规则）。"""
+    if (getattr(env, "mock_url", "") or "").strip() in ("builtin", "/mock"):
+        clone = copy.copy(env)
+        clone.mock_url = f"{PLATFORM_BASE_URL}/mock/p/{project_id}"
+        return clone
+    return env
+
+
+def _find_env(project_id, env_name):
+    env = (Environment.objects.filter(project_id=project_id, name=env_name).first()
+           or Environment(name=env_name, project_id=project_id))
+    return _resolve_env(env, project_id)
+
+
+@csrf_exempt
+def debug_api_case(request):
+    """单条试运行：直接执行编辑表单当前内容，不建执行记录、不落库，只执行一次。"""
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    env_name = data.get("env_name") or "test"
+    env = Environment.objects.filter(project=p, name=env_name).first()
+    if not env:
+        return err(f"环境「{env_name}」不存在，请先在环境页创建", 404)
+    env = _resolve_env(env, p.id)
+    fields_in = data.get("fields") or {}
+    fields = {f: fields_in.get(f) for f in API_FIELDS}
+    variables = {**_global_vars(p.id), **dict(data.get("variables") or {})}
+    result = run_api_case_detailed(fields, env, variables, force=True, retries=0)
+    if fields.get("reruns"):
+        result["log"] = [f"试运行只执行一次，忽略 reruns={fields['reruns']}"] + result["log"]
+    return JsonResponse(result)
+
+
+def dependency_warning(cases):
+    extractors, referrers = [], []
+    for c in cases:
+        f = c.fields or {}
+        if any(str(f.get(k) or "").strip()
+               for k in ("jsonExData", "sqlExData", "reExData")):
+            extractors.append(str(f.get("title") or c.case_uid))
+        if "{{" in " ".join(str(v) for v in f.values() if v is not None):
+            referrers.append(str(f.get("title") or c.case_uid))
+    if not extractors and not referrers:
+        return ""
+    parts = []
+    if extractors:
+        parts.append("含变量提取：" + "、".join(extractors[:5]))
+    if referrers:
+        parts.append("含变量引用 {{...}}：" + "、".join(referrers[:5]))
+    return ("并行执行时变量不跨用例传递、顺序不保证；本次用例存在顺序依赖（"
+            + "；".join(parts) + "），引用变量的用例可能因变量未提取而失败，建议串行执行。")
+
+
+def _record_result(run, seq, case_uid, title, status, ms, detail_lines,
+                   steps=None, screenshot=""):
+    status = status if status in ("passed", "failed", "skipped") else "failed"
+    run.total += 1
+    setattr(run, status, getattr(run, status) + 1)
+    RunResult.objects.create(
+        run=run, case_uid=case_uid, title=title, status=status, duration_ms=ms,
+        detail="\n".join(detail_lines), seq=seq, steps=steps or [],
+        screenshot=screenshot or "")
+    return status
+
+
+def _finish_run(run, lines, extracted=None):
+    if extracted is not None:
+        run.extracted_vars = _jsonable(extracted)
+    run.status = "finished"
+    run.finished_at = dj_timezone.now()
+    run.log = "\n".join(lines)
+    run.save()
+    try:
+        config = notify_config()
+        if config.dingtalk_enabled or config.wechat_enabled or config.email_enabled:
+            summary = make_summary(run, config.report_link)
+            results = send_notifications(config, summary)
+            notes = [r["message"] for r in results] or ["无已启用通知渠道，未发送"]
+        else:
+            notes = ["通知未启用（工具页可配置钉钉/企业微信/邮件），未发送"]
+    except Exception as exc:
+        notes = [f"通知发送异常：{exc}"]
+    run.notification_log = "\n".join(notes)
+    lines.extend("通知：" + n for n in notes)
+    run.log = "\n".join(lines)
+    run.save()
+
+
+def _extracted_diff(initial, variables):
+    return {k: v for k, v in variables.items()
+            if k not in initial or initial[k] != v}
+
+
+def _execute_api(run_id, case_ids, env_name, concurrency=1, variables=None,
+                 initial_lines=None, finish=True):
+    close_old_connections()
+    try:
+        run = Run.objects.get(id=run_id)
+        env = _find_env(run.project_id, env_name)
+        query = ApiCase.objects.filter(project_id=run.project_id)
+        cases = list(query.filter(id__in=case_ids)) if case_ids else list(query)
+        if case_ids:
+            order = {cid: i for i, cid in enumerate(case_ids)}
+            cases.sort(key=lambda c: order.get(c.id, 0))
+        else:
+            cases.sort(key=lambda c: (str((c.fields or {}).get("order") or 0),
+                                      c.row_order))
+        variables = dict(variables or {})
+        initial = dict(variables)
+        lines = list(initial_lines or [])
+        if run.warning and not initial_lines:
+            lines.append("⚠ " + run.warning)
+        seq_base = run.total
+        if concurrency > 1:
+            lines.append(f"并行执行：并发数 {concurrency}（变量不跨用例传递，全局变量每条注入）")
+            snapshots = [(i, c.case_uid,
+                          str((c.fields or {}).get("title") or c.case_uid),
+                          str((c.fields or {}).get("feature", "")),
+                          dict(c.fields or {}))
+                         for i, c in enumerate(cases)]
+
+            def work(item):
+                seq, uid, title, feature, fields = item
+                case_vars = dict(initial)
+                try:
+                    result = run_api_case_detailed(fields, env, case_vars)
+                    return (seq, uid, title, feature, result["status"],
+                            result["duration_ms"], result["log"],
+                            result["extracted"])
+                except Exception as exc:
+                    return seq, uid, title, feature, "failed", 0, \
+                        [f"执行异常: {exc}"], {}
+
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(work, item) for item in snapshots]
+                for future in as_completed(futures):
+                    seq, uid, title, feature, status, ms, detail, extracted = \
+                        future.result()
+                    variables.update(extracted)
+                    _record_result(run, seq_base + seq, uid, title, status, ms, detail)
+                    lines.append(f"[{status}] {feature} / {title}")
+                    lines.extend("  " + d for d in detail)
+                    run.log = "\n".join(lines)
+                    run.save()
+        else:
+            for seq, c in enumerate(cases):
+                try:
+                    status, ms, detail = run_api_case(c.fields or {}, env, variables)
+                except Exception as exc:
+                    status, ms, detail = "failed", 0, [f"执行异常: {exc}"]
+                title = str((c.fields or {}).get("title") or c.case_uid)
+                _record_result(run, seq_base + seq, c.case_uid, title, status, ms,
+                               detail)
+                lines.append(f"[{status}] {(c.fields or {}).get('feature','')} / {title}")
+                lines.extend("  " + d for d in detail)
+                run.log = "\n".join(lines)
+                run.save()
+        extracted = _extracted_diff(initial, variables)
+        if finish:
+            _finish_run(run, lines, extracted)
+        return variables, lines, extracted
+    finally:
+        close_old_connections()
+
+
+def _execute_ui(run_id, case_ids, env_name, variables=None,
+                initial_lines=None, finish=True, extracted_before=None):
+    close_old_connections()
+    try:
+        run = Run.objects.get(id=run_id)
+        env = _find_env(run.project_id, env_name)
+        query = UiCase.objects.filter(project_id=run.project_id)
+        cases = list(query.filter(id__in=case_ids)) if case_ids else list(query)
+        if case_ids:
+            order = {cid: i for i, cid in enumerate(case_ids)}
+            cases.sort(key=lambda c: order.get(c.id, 0))
+        else:
+            cases.sort(key=lambda c: (c.sheet, c.row_order))
+        shot_dir = SCREENSHOT_DIR / f"run_{run_id}"
+        variables = dict(variables or {})
+        initial = dict(variables)
+        lines = list(initial_lines or [])
+        if run.warning and not initial_lines:
+            lines.append("⚠ " + run.warning)
+        seq_base = run.total
+        for seq, c in enumerate(cases):
+            steps = [{"row_order": st.row_order, **(st.fields or {})}
+                     for st in c.steps.all()]
+            try:
+                result = run_ui_case(c.fields or {}, steps, env, variables,
+                                     screenshot_dir=shot_dir)
+            except Exception as exc:
+                result = {"status": "failed", "duration_ms": 0,
+                          "log": [f"执行异常: {exc}"], "steps": [],
+                          "screenshot": None}
+            title = str((c.fields or {}).get("title") or c.case_uid)
+            _record_result(run, seq_base + seq, c.case_uid, title, result["status"],
+                           result["duration_ms"], result["log"],
+                           steps=result["steps"],
+                           screenshot=result["screenshot"] or "")
+            lines.append(f"[{result['status']}] {(c.fields or {}).get('feature','')} / {title}")
+            lines.extend("  " + d for d in result["log"])
+            run.log = "\n".join(lines)
+            run.save()
+        extracted = {**(extracted_before or {}),
+                     **_extracted_diff(initial, variables)}
+        if finish:
+            _finish_run(run, lines, extracted)
+        return variables, lines, extracted
+    finally:
+        close_old_connections()
+
+
+def _execute_suite(run_id, api_ids, ui_ids, env_name, concurrency, variables):
+    variables, lines, extracted = {}, [], {}
+    if api_ids:
+        variables, lines, extracted = _execute_api(
+            run_id, api_ids, env_name, concurrency, variables=variables,
+            finish=not ui_ids)
+    if ui_ids:
+        _execute_ui(run_id, ui_ids, env_name, variables=variables,
+                    initial_lines=lines, finish=True,
+                    extracted_before=extracted)
+
+
+def _start_run(*, project_id, kind, api_ids, ui_ids, env_name, concurrency=1,
+               suite_id=None, trigger="manual"):
+    warning = ""
+    if concurrency > 1 and kind in ("api", "mixed"):
+        query = ApiCase.objects.filter(project_id=project_id)
+        cases = list(query.filter(id__in=api_ids)) if api_ids else list(query)
+        warning = dependency_warning(cases)
+    if ui_ids and concurrency > 1 and not api_ids:
+        warning = "UI 用例固定串行执行（每条用例独立浏览器），已忽略并发数设置。"
+        concurrency = 1
+    run = Run.objects.create(kind=kind, env_name=env_name, concurrency=concurrency,
+                             warning=warning, project_id=project_id,
+                             suite_id=suite_id, trigger=trigger)
+    variables = _global_vars(project_id)
+    if kind == "ui":
+        threading.Thread(target=_execute_ui, args=(run.id, ui_ids, env_name),
+                         kwargs={"variables": variables}, daemon=True).start()
+    elif kind == "api":
+        threading.Thread(target=_execute_api,
+                         args=(run.id, api_ids, env_name, concurrency),
+                         kwargs={"variables": variables}, daemon=True).start()
+    else:
+        threading.Thread(target=_execute_suite,
+                         args=(run.id, api_ids, ui_ids, env_name, concurrency,
+                               variables), daemon=True).start()
+    return run
+
+
+@csrf_exempt
+def runs_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        return JsonResponse([run_out(r) for r in
+                             in_project_qs(Run, p).order_by("-id")[:50]],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        kind = data.get("kind") or "api"
+        concurrency = data.get("concurrency") or 1
+        if kind not in ("api", "ui"):
+            return err("kind 只能是 api/ui", 422)
+        if not 1 <= concurrency <= 16:
+            return err("并发数 concurrency 应在 1~16 之间（1 为串行）", 422)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        model = ApiCase if kind == "api" else UiCase
+        case_ids = data.get("case_ids") or []
+        if case_ids:
+            ids = [c.id for c in model.objects.filter(project=p, id__in=case_ids)]
+            ids.sort(key=lambda cid: case_ids.index(cid))
+        else:
+            ids = []  # 空 = 本项目全部（执行器按 order/行序排序）
+        run = _start_run(project_id=p.id, kind=kind,
+                         api_ids=ids if kind == "api" else [],
+                         ui_ids=ids if kind == "ui" else [],
+                         env_name=data.get("env_name") or "test",
+                         concurrency=concurrency)
+        return JsonResponse(run_out(run))
+    return err("方法不允许", 405)
+
+
+def _run_for_read(request, run_id):
+    run = Run.objects.filter(id=run_id).first()
+    if not run:
+        return None, err("执行记录不存在", 404)
+    _, denied = resolve_project(request, run.project_id, level=1)
+    if denied:
+        return None, denied
+    return run, None
+
+
+@csrf_exempt
+def run_detail(request, run_id):
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    return JsonResponse(run_out(run))
+
+
+@csrf_exempt
+def run_report(request, run_id):
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    results = sorted(run.results.all(), key=lambda x: (x.seq or 0, x.id))
+    shot_dir = SCREENSHOT_DIR / f"run_{run_id}"
+
+    def read_shot(filename):
+        path = shot_dir / Path(filename).name
+        return path.read_bytes() if path.is_file() else None
+
+    response = HttpResponse(build_html_report(run, results, read_shot),
+                            content_type="text/html; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="run_{run_id}_report.html"'
+    return response
+
+
+@csrf_exempt
+def run_screenshot(request, run_id, filename):
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    if not re.fullmatch(r"[0-9A-Za-z_.-]+\.png", filename):
+        return err("截图不存在", 404)
+    path = SCREENSHOT_DIR / f"run_{run_id}" / filename
+    if not path.is_file():
+        return err("截图不存在", 404)
+    return HttpResponse(path.read_bytes(), content_type="image/png")
+
+
+# --- 执行计划/套件 ----------------------------------------------------------------------
+def resolve_suite_cases(suite):
+    api_ids, ui_ids = [], []
+    if suite.kind in ("api", "mixed"):
+        picked = set(suite.api_case_ids or [])
+        cases = sorted(ApiCase.objects.filter(project_id=suite.project_id),
+                       key=lambda c: (str((c.fields or {}).get("order") or 0),
+                                      c.row_order))
+        for c in cases:
+            f = c.fields or {}
+            if (c.id in picked or f.get("feature") in (suite.features or [])
+                    or f.get("story") in (suite.stories or [])):
+                api_ids.append(c.id)
+    if suite.kind in ("ui", "mixed"):
+        picked = set(suite.ui_case_ids or [])
+        cases = sorted(UiCase.objects.filter(project_id=suite.project_id),
+                       key=lambda c: (c.sheet, c.row_order))
+        for c in cases:
+            f = c.fields or {}
+            if (c.id in picked or f.get("feature") in (suite.features or [])
+                    or f.get("story") in (suite.stories or [])):
+                ui_ids.append(c.id)
+    return api_ids, ui_ids
+
+
+def suite_out(suite):
+    api_ids, ui_ids = resolve_suite_cases(suite)
+    return {"id": suite.id, "project_id": suite.project_id, "name": suite.name,
+            "description": suite.description or "", "kind": suite.kind,
+            "env_name": suite.env_name, "concurrency": suite.concurrency or 1,
+            "features": suite.features or [], "stories": suite.stories or [],
+            "api_case_ids": suite.api_case_ids or [],
+            "ui_case_ids": suite.ui_case_ids or [],
+            "resolved_api_count": len(api_ids), "resolved_ui_count": len(ui_ids),
+            "created_at": suite.created_at.isoformat() if suite.created_at else None,
+            "updated_at": suite.updated_at.isoformat() if suite.updated_at else None}
+
+
+def _validate_suite(data, project_id):
+    if not str(data.get("name") or "").strip():
+        return err("套件名不能为空", 422)
+    if (data.get("kind") or "api") not in ("api", "ui", "mixed"):
+        return err("kind 只能是 api/ui/mixed", 422)
+    if not 1 <= (data.get("concurrency") or 1) <= 16:
+        return err("并发数 concurrency 应在 1~16 之间", 422)
+    for model, ids, label in ((ApiCase, data.get("api_case_ids") or [], "接口"),
+                              (UiCase, data.get("ui_case_ids") or [], "UI")):
+        if ids:
+            found = set(model.objects.filter(project_id=project_id, id__in=ids)
+                        .values_list("id", flat=True))
+            missing = [i for i in ids if i not in found]
+            if missing:
+                return err(f"{label}用例 id {missing} 不在本项目中", 422)
+    return None
+
+
+def _apply_suite(suite, data):
+    suite.name = str(data.get("name") or "").strip()
+    suite.description = data.get("description") or ""
+    suite.kind = data.get("kind") or "api"
+    suite.env_name = data.get("env_name") or "test"
+    suite.concurrency = data.get("concurrency") or 1
+    suite.features = [f for f in data.get("features") or [] if str(f).strip()]
+    suite.stories = [s for s in data.get("stories") or [] if str(s).strip()]
+    suite.api_case_ids = data.get("api_case_ids") or []
+    suite.ui_case_ids = data.get("ui_case_ids") or []
+
+
+@csrf_exempt
+def suites_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        return JsonResponse([suite_out(s) for s in
+                             Suite.objects.filter(project=p).order_by("id")],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        invalid = _validate_suite(data, p.id)
+        if invalid:
+            return invalid
+        suite = Suite(project=p, name=str(data.get("name")).strip())
+        _apply_suite(suite, data)
+        suite.save()
+        op_log(p.id, "suite", suite.id, suite.name, "create", actor=actor_of(request))
+        return JsonResponse(suite_out(suite))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def suite_detail(request, suite_id):
+    suite = Suite.objects.filter(id=suite_id).first()
+    if not suite:
+        return err("套件不存在", 404)
+    _, denied = resolve_project(request, suite.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        invalid = _validate_suite(data, suite.project_id)
+        if invalid:
+            return invalid
+        _apply_suite(suite, data)
+        suite.save()
+        op_log(suite.project_id, "suite", suite.id, suite.name, "update",
+               actor=actor_of(request))
+        return JsonResponse(suite_out(suite))
+    if request.method == "DELETE":
+        op_log(suite.project_id, "suite", suite.id, suite.name, "delete",
+               actor=actor_of(request))
+        suite.delete()  # 定时任务级联删除
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+def _run_suite(suite, env_name="", concurrency=0, trigger="suite"):
+    """返回 (run, error_response)。"""
+    api_ids, ui_ids = resolve_suite_cases(suite)
+    if not api_ids and not ui_ids:
+        return None, err(f"套件「{suite.name}」没有选中任何用例"
+                         "（勾选用例或按模块/场景选），未执行", 422)
+    kind = suite.kind
+    if kind == "mixed" and not ui_ids:
+        kind = "api"
+    if kind == "mixed" and not api_ids:
+        kind = "ui"
+    run = _start_run(project_id=suite.project_id, kind=kind, api_ids=api_ids,
+                     ui_ids=ui_ids, env_name=env_name or suite.env_name,
+                     concurrency=concurrency or suite.concurrency or 1,
+                     suite_id=suite.id, trigger=trigger)
+    return run, None
+
+
+@csrf_exempt
+def suite_run(request, suite_id):
+    suite = Suite.objects.filter(id=suite_id).first()
+    if not suite:
+        return err("套件不存在", 404)
+    _, denied = resolve_project(request, suite.project_id, level=2)
+    if denied:
+        return denied
+    data = body_of(request)
+    concurrency = data.get("concurrency") or 0
+    if concurrency and not 1 <= concurrency <= 16:
+        return err("并发数 concurrency 应在 1~16 之间", 422)
+    run, failed = _run_suite(suite, data.get("env_name") or "", concurrency)
+    if failed:
+        return failed
+    return JsonResponse(run_out(run))
+
+
+# --- 定时任务 ---------------------------------------------------------------------------
+def schedule_out(sch):
+    suite = sch.suite
+    return {"id": sch.id, "suite_id": sch.suite_id,
+            "suite_name": suite.name if suite else "(套件已删除)",
+            "project_id": suite.project_id if suite else None,
+            "cron_expr": sch.cron_expr, "enabled": bool(sch.enabled),
+            "next_run_at": (sch.next_run_at.isoformat()
+                            if sch.enabled and sch.next_run_at else None),
+            "last_run_at": sch.last_run_at.isoformat() if sch.last_run_at else None,
+            "last_run_id": sch.last_run_id}
+
+
+def _cron_next_or_err(expr):
+    try:
+        return cron_next_run(expr), None
+    except ValueError as exc:
+        return None, err(str(exc), 422)
+
+
+@csrf_exempt
+def schedules_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        rows = (Schedule.objects.filter(suite__project=p)
+                .select_related("suite").order_by("id"))
+        return JsonResponse([schedule_out(s) for s in rows], safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        suite = Suite.objects.filter(id=data.get("suite_id")).first()
+        if not suite:
+            return err("套件不存在", 404)
+        _, denied = resolve_project(request, suite.project_id, level=2)
+        if denied:
+            return denied
+        nxt, invalid = _cron_next_or_err(data.get("cron_expr") or "")
+        if invalid:
+            return invalid
+        sch = Schedule.objects.create(
+            suite=suite, cron_expr=str(data.get("cron_expr")).strip(),
+            enabled=bool(data.get("enabled", True)), next_run_at=nxt)
+        op_log(suite.project_id, "schedule", sch.id, suite.name, "create",
+               data.get("cron_expr"), actor=actor_of(request))
+        return JsonResponse(schedule_out(sch))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def schedule_detail(request, schedule_id):
+    sch = Schedule.objects.filter(id=schedule_id).select_related("suite").first()
+    if not sch:
+        return err("定时任务不存在", 404)
+    _, denied = resolve_project(request, sch.suite.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        suite = Suite.objects.filter(id=data.get("suite_id")).first()
+        if not suite:
+            return err("套件不存在", 404)
+        nxt, invalid = _cron_next_or_err(data.get("cron_expr") or "")
+        if invalid:
+            return invalid
+        sch.suite = suite
+        sch.cron_expr = str(data.get("cron_expr")).strip()
+        sch.enabled = bool(data.get("enabled", True))
+        sch.next_run_at = nxt
+        sch.save()
+        op_log(suite.project_id, "schedule", sch.id, suite.name, "update",
+               f"{data.get('cron_expr')} enabled={sch.enabled}",
+               actor=actor_of(request))
+        return JsonResponse(schedule_out(sch))
+    if request.method == "DELETE":
+        op_log(sch.suite.project_id, "schedule", sch.id, sch.suite.name, "delete",
+               actor=actor_of(request))
+        sch.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+_scheduler_lock = threading.Lock()
+_scheduler_started = False
+
+
+def run_due_schedules(now=None):
+    """触发到期定时任务（调度线程每 15 秒调用；测试可直接调用）。"""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    triggered = []
+    with _scheduler_lock:
+        close_old_connections()
+        try:
+            due = list(Schedule.objects.filter(
+                enabled=True, next_run_at__isnull=False, next_run_at__lte=now)
+                .select_related("suite"))
+            for sch in due:
+                suite = sch.suite
+                sch.last_run_at = now
+                try:
+                    sch.next_run_at = cron_next_run(sch.cron_expr, after=now)
+                except ValueError:
+                    sch.enabled = False
+                sch.save()
+                if not suite:
+                    continue
+                run, failed = _run_suite(suite, trigger="schedule")
+                if run:
+                    sch.last_run_id = run.id
+                    sch.save(update_fields=["last_run_id"])
+                    triggered.append(run.id)
+                    op_log(suite.project_id, "schedule", sch.id, suite.name,
+                           "trigger", f"定时触发执行 #{run.id}", actor="schedule")
+                else:
+                    detail = json.loads(failed.content).get("detail", "")
+                    op_log(suite.project_id, "schedule", sch.id, suite.name,
+                           "trigger_failed", detail, actor="schedule")
+        finally:
+            close_old_connections()
+    return triggered
+
+
+def _scheduler_loop():
+    while True:
+        time.sleep(15)
+        try:
+            run_due_schedules()
+        except Exception as exc:
+            print(f"[scheduler] {exc}")
+
+
+def start_scheduler():
+    global _scheduler_started
+    if _scheduler_started or os.environ.get("DISABLE_SCHEDULER") == "1":
+        return
+    _scheduler_started = True
+    threading.Thread(target=_scheduler_loop, daemon=True,
+                     name="suite-scheduler").start()
+
+
+# --- 全局变量 ---------------------------------------------------------------------------
+def variable_out(v):
+    return {"id": v.id, "project_id": v.project_id, "name": v.name,
+            "value": MASK if (v.is_secret and v.value) else (v.value or ""),
+            "description": v.description or "", "is_secret": bool(v.is_secret)}
+
+
+@csrf_exempt
+def variables_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        return JsonResponse([variable_out(v) for v in
+                             GlobalVariable.objects.filter(project=p).order_by("id")],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        name = str(data.get("name") or "")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
+        if GlobalVariable.objects.filter(project=p, name=name).exists():
+            return err(f"变量 {name} 已存在", 409)
+        v = GlobalVariable.objects.create(
+            project=p, name=name, value=data.get("value") or "",
+            description=data.get("description") or "",
+            is_secret=bool(data.get("is_secret")))
+        op_log(p.id, "variable", v.id, v.name, "create", actor=actor_of(request))
+        return JsonResponse(variable_out(v))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def variable_detail(request, variable_id):
+    v = GlobalVariable.objects.filter(id=variable_id).first()
+    if not v:
+        return err("变量不存在", 404)
+    _, denied = resolve_project(request, v.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        name = str(data.get("name") or "")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
+        if GlobalVariable.objects.filter(project_id=v.project_id, name=name) \
+                .exclude(id=variable_id).exists():
+            return err(f"变量 {name} 已存在", 409)
+        v.name = name
+        v.description = data.get("description") or ""
+        v.is_secret = bool(data.get("is_secret"))
+        if not (v.is_secret and data.get("value") == MASK):
+            v.value = data.get("value") or ""
+        v.save()
+        op_log(v.project_id, "variable", v.id, v.name, "update",
+               actor=actor_of(request))
+        return JsonResponse(variable_out(v))
+    if request.method == "DELETE":
+        op_log(v.project_id, "variable", v.id, v.name, "delete",
+               actor=actor_of(request))
+        v.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def latest_extracted(request):
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    run = (in_project_qs(Run, p).filter(status="finished").order_by("-id").first())
+    if not run:
+        return JsonResponse({"run_id": None, "finished_at": None, "variables": {}})
+    return JsonResponse({
+        "run_id": run.id, "kind": run.kind, "env_name": run.env_name,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "variables": run.extracted_vars or {}})
+
+
+# --- Mock 规则与内置 Mock 服务 -------------------------------------------------------------
+def mock_rule_out(r):
+    return {"id": r.id, "project_id": r.project_id, "name": r.name or "",
+            "method": r.method, "path": r.path, "status_code": r.status_code,
+            "headers": r.headers or {}, "body": r.body or "",
+            "delay_ms": r.delay_ms or 0, "enabled": bool(r.enabled)}
+
+
+def _validate_mock_rule(data):
+    if str(data.get("method") or "GET").upper() not in \
+            ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY"):
+        return err("method 只能是 GET/POST/PUT/DELETE/PATCH/ANY", 422)
+    if not str(data.get("path") or "").strip():
+        return err("路径不能为空，如 /user/{id}", 422)
+    if not 100 <= (data.get("status_code") or 200) <= 599:
+        return err("status_code 应在 100~599", 422)
+    if not 0 <= (data.get("delay_ms") or 0) <= 5000:
+        return err("delay_ms 应在 0~5000", 422)
+    return None
+
+
+def _apply_mock_rule(r, data):
+    r.name = data.get("name") or ""
+    r.method = str(data.get("method") or "GET").upper()
+    r.path = "/" + str(data.get("path")).strip().lstrip("/")
+    r.status_code = data.get("status_code") or 200
+    r.headers = data.get("headers") or {}
+    r.body = data.get("body") or ""
+    r.delay_ms = data.get("delay_ms") or 0
+    r.enabled = bool(data.get("enabled", True))
+
+
+@csrf_exempt
+def mock_rules_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        return JsonResponse([mock_rule_out(r) for r in
+                             MockRule.objects.filter(project=p).order_by("id")],
+                            safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        invalid = _validate_mock_rule(data)
+        if invalid:
+            return invalid
+        r = MockRule(project=p, path="/")
+        _apply_mock_rule(r, data)
+        r.save()
+        op_log(p.id, "mock_rule", r.id, f"{r.method} {r.path}", "create",
+               actor=actor_of(request))
+        return JsonResponse(mock_rule_out(r))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def mock_rule_detail(request, rule_id):
+    r = MockRule.objects.filter(id=rule_id).first()
+    if not r:
+        return err("Mock 规则不存在", 404)
+    _, denied = resolve_project(request, r.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        invalid = _validate_mock_rule(data)
+        if invalid:
+            return invalid
+        _apply_mock_rule(r, data)
+        r.save()
+        op_log(r.project_id, "mock_rule", r.id, f"{r.method} {r.path}", "update",
+               actor=actor_of(request))
+        return JsonResponse(mock_rule_out(r))
+    if request.method == "DELETE":
+        op_log(r.project_id, "mock_rule", r.id, f"{r.method} {r.path}", "delete",
+               actor=actor_of(request))
+        r.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+def _mock_path_match(rule_path, request_path):
+    rule = [seg for seg in rule_path.strip("/").split("/") if seg != ""]
+    req = [seg for seg in request_path.strip("/").split("/") if seg != ""]
+    for i, seg in enumerate(rule):
+        if seg == "*":
+            return True
+        if i >= len(req):
+            return False
+        if seg.startswith("{") and seg.endswith("}"):
+            continue
+        if seg != req[i]:
+            return False
+    return len(req) == len(rule)
+
+
+def _mock_response(project_id, method, path):
+    rules = MockRule.objects.filter(project_id=project_id, enabled=True).order_by("id")
+    for r in rules:
+        if r.method not in ("ANY", method):
+            continue
+        if _mock_path_match(r.path, path):
+            if r.delay_ms:
+                time.sleep(min(r.delay_ms, 5000) / 1000)
+            headers = {str(k): str(v) for k, v in (r.headers or {}).items()}
+            try:
+                response = JsonResponse(json.loads(r.body), status=r.status_code,
+                                        safe=False)
+            except (ValueError, TypeError):
+                content_type = headers.pop("Content-Type",
+                                           "text/plain; charset=utf-8")
+                response = HttpResponse(r.body or "", status=r.status_code,
+                                        content_type=content_type)
+            for k, v in headers.items():
+                response[k] = v
+            return response
+    return JsonResponse(
+        {"error": f"无匹配的 Mock 规则: {method} /{path.strip('/')}",
+         "hint": "在「Mock」页新增规则；is_mock 用例把环境 mock_url 填 builtin 即指向本服务"},
+        status=404)
+
+
+@csrf_exempt
+def mock_by_project(request, project_id, path):
+    return _mock_response(project_id, request.method, path)
+
+
+@csrf_exempt
+def mock_default_project(request, path):
+    p = default_project()
+    project_id = int_param(request, "project_id") or p.id
+    return _mock_response(project_id, request.method, path)
+
+
+# --- 平台数据备份/恢复 ---------------------------------------------------------------------
+def _backup_project(p):
+    suite_qs = Suite.objects.filter(project=p)
+    return {
+        "name": p.name, "description": p.description or "",
+        "sheet_order": p.sheet_order or [], "extra_sheets": p.extra_sheets or [],
+        "api_cases": [{"case_uid": c.case_uid, "sheet": c.sheet,
+                       "row_order": c.row_order, "fields": c.fields,
+                       "raw": c.raw, "edited": c.edited}
+                      for c in ApiCase.objects.filter(project=p)],
+        "ui_cases": [{"case_uid": c.case_uid, "sheet": c.sheet,
+                      "row_order": c.row_order, "fields": c.fields,
+                      "raw": c.raw, "edited": c.edited,
+                      "steps": [{"row_order": st.row_order, "fields": st.fields,
+                                 "raw": st.raw, "edited": st.edited}
+                                for st in c.steps.all()]}
+                     for c in UiCase.objects.filter(project=p)],
+        "environments": [env_out(e) for e in Environment.objects.filter(project=p)],
+        "suites": [{"name": s.name, "description": s.description or "",
+                    "kind": s.kind, "env_name": s.env_name,
+                    "concurrency": s.concurrency or 1,
+                    "features": s.features or [], "stories": s.stories or [],
+                    "api_case_uids": list(ApiCase.objects.filter(
+                        id__in=s.api_case_ids or []).values_list("case_uid", flat=True)),
+                    "ui_case_uids": list(UiCase.objects.filter(
+                        id__in=s.ui_case_ids or []).values_list("case_uid", flat=True))}
+                   for s in suite_qs],
+        "variables": [{"name": v.name,
+                       "value": MASK if (v.is_secret and v.value) else (v.value or ""),
+                       "description": v.description or "",
+                       "is_secret": bool(v.is_secret)}
+                      for v in GlobalVariable.objects.filter(project=p)],
+        "mock_rules": [mock_rule_out(r) for r in MockRule.objects.filter(project=p)],
+        "schedules": [{"suite_name": sch.suite.name, "cron_expr": sch.cron_expr,
+                       "enabled": bool(sch.enabled)}
+                      for sch in Schedule.objects.filter(suite__in=suite_qs)
+                      .select_related("suite")],
+        "members": [{"username": m.user.username, "role": m.role}
+                    for m in ProjectMember.objects.filter(project=p)
+                    .select_related("user")],
+    }
+
+
+@csrf_exempt
+def backup_export(request):
+    if request.GET.get("all_projects") in ("1", "true"):
+        denied = require_global_admin(request)
+        if denied:
+            return denied
+        projects = list(Project.objects.order_by("id"))
+    else:
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        projects = [p]
+    data = {"format": "junan-test-platform-backup", "version": 1,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "note": "环境数据库密码与 secret 变量已脱敏（******），恢复后需重新填写",
+            "projects": [_backup_project(p) for p in projects]}
+    response = HttpResponse(json.dumps(data, ensure_ascii=False, indent=2),
+                            content_type="application/json")
+    response["Content-Disposition"] = 'attachment; filename="platform_backup.json"'
+    return response
+
+
+@csrf_exempt
+def backup_import(request):
+    data = body_of(request)
+    mode = data.get("mode") or "create_new"
+    if mode not in ("create_new", "overwrite"):
+        return err("mode 只能是 create_new/overwrite", 422)
+    backup = data.get("backup") or {}
+    if backup.get("format") != "junan-test-platform-backup" \
+            or not backup.get("projects"):
+        return err("不是本平台的备份文件（format/projects 不符）", 422)
+    if mode == "overwrite":
+        denied = require_global_admin(request)
+        if denied:
+            return denied
+    elif global_role(request.user) == ROLE_READONLY:
+        return err("只读用户不能恢复备份", 403)
+    restored, warnings = [], []
+    for item in backup["projects"]:
+        name = str(item.get("name") or "恢复的项目")
+        existing = Project.objects.filter(name=name).first()
+        if existing and mode == "overwrite":
+            p = existing
+            for model in (Suite, MockRule, GlobalVariable, Environment,
+                          ApiCase, UiCase):
+                model.objects.filter(project=p).delete()
+        else:
+            if existing:
+                base, n = f"{name}（恢复）", 2
+                name = base
+                while Project.objects.filter(name=name).exists():
+                    name = f"{base}{n}"
+                    n += 1
+            p = Project.objects.create(name=name)
+            ProjectMember.objects.create(project=p, user=request.user,
+                                         role=ROLE_ADMIN)
+        p.description = item.get("description") or ""
+        p.sheet_order = item.get("sheet_order") or []
+        p.extra_sheets = item.get("extra_sheets") or []
+        p.save()
+        api_id_by_uid, ui_id_by_uid = {}, {}
+        for c in item.get("api_cases") or []:
+            row = ApiCase.objects.create(
+                project=p, case_uid=c["case_uid"],
+                sheet=c.get("sheet") or "Sheet1", row_order=c.get("row_order") or 0,
+                fields=c.get("fields") or {}, raw=c.get("raw") or {},
+                edited=c.get("edited") or [])
+            api_id_by_uid[row.case_uid] = row.id
+        for c in item.get("ui_cases") or []:
+            row = UiCase.objects.create(
+                project=p, case_uid=c["case_uid"],
+                sheet=c.get("sheet") or "Sheet1", row_order=c.get("row_order") or 0,
+                fields=c.get("fields") or {}, raw=c.get("raw") or {},
+                edited=c.get("edited") or [])
+            ui_id_by_uid[row.case_uid] = row.id
+            for st in c.get("steps") or []:
+                UiStep.objects.create(case=row, row_order=st.get("row_order") or 0,
+                                      fields=st.get("fields") or {},
+                                      raw=st.get("raw") or {},
+                                      edited=st.get("edited") or [])
+        for e in item.get("environments") or []:
+            password = e.get("db_password") or ""
+            if password == MASK:
+                password = ""
+                warnings.append(f"环境「{e.get('name')}」数据库密码为脱敏值，恢复后为空，请重新填写")
+            Environment.objects.create(
+                project=p, name=e.get("name") or "test",
+                base_url=e.get("base_url") or "", mock_url=e.get("mock_url") or "",
+                db_host=e.get("db_host") or "", db_port=e.get("db_port") or 3306,
+                db_name=e.get("db_name") or "", db_user=e.get("db_user") or "",
+                db_password=password)
+        suite_id_by_name = {}
+        for s in item.get("suites") or []:
+            suite = Suite.objects.create(
+                project=p, name=s.get("name") or "套件",
+                description=s.get("description") or "", kind=s.get("kind") or "api",
+                env_name=s.get("env_name") or "test",
+                concurrency=s.get("concurrency") or 1,
+                features=s.get("features") or [], stories=s.get("stories") or [],
+                api_case_ids=[api_id_by_uid[u] for u in s.get("api_case_uids") or []
+                              if u in api_id_by_uid],
+                ui_case_ids=[ui_id_by_uid[u] for u in s.get("ui_case_uids") or []
+                             if u in ui_id_by_uid])
+            suite_id_by_name[suite.name] = suite.id
+        for v in item.get("variables") or []:
+            value = v.get("value") or ""
+            if v.get("is_secret") and value == MASK:
+                value = ""
+                warnings.append(f"secret 变量「{v.get('name')}」为脱敏值，恢复后为空，请重新填写")
+            GlobalVariable.objects.create(
+                project=p, name=v.get("name") or "", value=value,
+                description=v.get("description") or "",
+                is_secret=bool(v.get("is_secret")))
+        for r in item.get("mock_rules") or []:
+            MockRule.objects.create(
+                project=p, name=r.get("name") or "", method=r.get("method") or "GET",
+                path=r.get("path") or "/", status_code=r.get("status_code") or 200,
+                headers=r.get("headers") or {}, body=r.get("body") or "",
+                delay_ms=r.get("delay_ms") or 0,
+                enabled=bool(r.get("enabled", True)))
+        for sch in item.get("schedules") or []:
+            suite_id = suite_id_by_name.get(sch.get("suite_name"))
+            if not suite_id:
+                warnings.append(f"定时任务指向的套件「{sch.get('suite_name')}」不存在，已跳过")
+                continue
+            try:
+                nxt = cron_next_run(sch.get("cron_expr") or "")
+            except ValueError:
+                warnings.append(f"定时任务 cron「{sch.get('cron_expr')}」不合法，已跳过")
+                continue
+            Schedule.objects.create(suite_id=suite_id, cron_expr=sch["cron_expr"],
+                                    enabled=bool(sch.get("enabled", True)),
+                                    next_run_at=nxt)
+        for m in item.get("members") or []:
+            member_user = User.objects.filter(username=m.get("username")).first()
+            if member_user and m.get("role") in ROLE_LEVEL:
+                ProjectMember.objects.update_or_create(
+                    project=p, user=member_user, defaults={"role": m["role"]})
+            elif m.get("username"):
+                warnings.append(f"成员「{m.get('username')}」在本系统不存在，未恢复成员关系")
+        op_log(p.id, "project", p.id, p.name, "backup_import",
+               f"mode={mode} 接口 {len(api_id_by_uid)} / UI {len(ui_id_by_uid)}",
+               actor=actor_of(request))
+        restored.append({"project_id": p.id, "name": p.name,
+                         "api_cases": len(api_id_by_uid),
+                         "ui_cases": len(ui_id_by_uid)})
+    return JsonResponse({"restored": restored, "warnings": warnings})
+
+
+# --- Redis 工具 -------------------------------------------------------------------------
+def platform_config():
+    config, _ = PlatformConfig.objects.get_or_create(id=1)
+    return config
+
+
+def redis_config_out(c):
+    return {"redis_host": c.redis_host or "", "redis_port": c.redis_port or 6379,
+            "redis_db": c.redis_db or 0, "redis_username": c.redis_username or "",
+            "redis_password": MASK if c.redis_password else ""}
+
+
+@csrf_exempt
+def redis_config_view(request):
+    config = platform_config()
+    if request.method == "GET":
+        return JsonResponse(redis_config_out(config))
+    if request.method == "PUT":
+        denied = require_global_admin(request)
+        if denied:
+            return denied
+        data = body_of(request)
+        config.redis_host = str(data.get("redis_host") or "").strip()
+        config.redis_port = data.get("redis_port") or 6379
+        config.redis_db = data.get("redis_db") or 0
+        config.redis_username = data.get("redis_username") or ""
+        if data.get("redis_password") != MASK:
+            config.redis_password = data.get("redis_password") or ""
+        config.save()
+        return JsonResponse(redis_config_out(config))
+    return err("方法不允许", 405)
+
+
+REDIS_CLIENT_FACTORY = None  # 测试可注入假客户端工厂；生产走 redis 库
+
+
+def _redis_client(config):
+    if REDIS_CLIENT_FACTORY is not None:
+        return REDIS_CLIENT_FACTORY(config)
+    import redis
+    return redis.Redis(host=config.redis_host, port=config.redis_port or 6379,
+                       db=config.redis_db or 0,
+                       username=config.redis_username or None,
+                       password=config.redis_password or None,
+                       decode_responses=True, socket_connect_timeout=5,
+                       socket_timeout=5)
+
+
+def _redis_error(config, exc):
+    if isinstance(exc, ImportError):
+        return "redis 库未安装，请在后端执行 pip install redis 后重试"
+    message = str(exc)
+    if config.redis_password:
+        message = message.replace(config.redis_password, MASK)
+    return f"Redis 连接/操作失败：{message}"
+
+
+@csrf_exempt
+def redis_test(request):
+    config = platform_config()
+    if not config.redis_host:
+        return JsonResponse({"ok": False, "message": "未配置 Redis 主机，请先填写并保存"})
+    try:
+        client = _redis_client(config)
+        client.ping()
+        info = {}
+        try:
+            info = {"redis_version": client.info("server").get("redis_version")}
+        except Exception:
+            pass
+        return JsonResponse({"ok": True,
+                             "message": f"连接成功 {config.redis_host}:{config.redis_port}/{config.redis_db}",
+                             **info})
+    except Exception as exc:
+        return JsonResponse({"ok": False, "message": _redis_error(config, exc)})
+
+
+@csrf_exempt
+def redis_keys(request):
+    config = platform_config()
+    if not config.redis_host:
+        return JsonResponse({"ok": False, "message": "未配置 Redis 主机，请先填写并保存",
+                             "keys": []})
+    data = body_of(request)
+    limit = max(1, min(data.get("limit") or 50, 200))
+    try:
+        client = _redis_client(config)
+        keys = []
+        for key in client.scan_iter(match=data.get("pattern") or "*", count=100):
+            key = key.decode() if isinstance(key, bytes) else str(key)
+            ktype = client.type(key)
+            ktype = ktype.decode() if isinstance(ktype, bytes) else str(ktype)
+            preview = ""
+            if ktype == "string":
+                value = client.get(key)
+                preview = (value.decode("utf-8", "replace")
+                           if isinstance(value, bytes) else str(value or ""))[:200]
+            keys.append({"key": key, "type": ktype, "ttl": client.ttl(key),
+                         "value_preview": preview})
+            if len(keys) >= limit:
+                break
+        return JsonResponse({"ok": True,
+                             "message": f"匹配 {len(keys)} 个 key（上限 {limit}）",
+                             "keys": keys})
+    except Exception as exc:
+        return JsonResponse({"ok": False, "message": _redis_error(config, exc),
+                             "keys": []})
+
+
+# --- CI 触发 -----------------------------------------------------------------------------
+@csrf_exempt
+def ci_token_view(request):
+    config = platform_config()
+    if request.method == "GET":
+        return JsonResponse({
+            "configured": bool(config.ci_token_hash),
+            "masked": MASK if config.ci_token_hash else "",
+            "created_at": (config.ci_token_created_at.isoformat()
+                           if config.ci_token_created_at else None),
+            "hint": "token 只存哈希，生成时明文仅显示一次；调用 POST /api/ci/run "
+                    "带请求头 X-CI-Token 或 Authorization: Bearer <token>"})
+    if request.method == "DELETE":
+        denied = require_global_admin(request)
+        if denied:
+            return denied
+        config.ci_token_hash = ""
+        config.ci_token_created_at = None
+        config.save()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def ci_token_generate(request):
+    denied = require_global_admin(request)
+    if denied:
+        return denied
+    config = platform_config()
+    token = secrets.token_urlsafe(32)
+    config.ci_token_hash = hashlib.sha256(token.encode()).hexdigest()
+    config.ci_token_created_at = dj_timezone.now()
+    config.save()
+    return JsonResponse({
+        "token": token, "masked": token[:4] + MASK,
+        "created_at": config.ci_token_created_at.isoformat(),
+        "warning": "明文仅本次显示，请立即保存到 CI 的密钥配置中；重新生成会使旧 token 失效"})
+
+
+@csrf_exempt
+def ci_run(request):
+    config = platform_config()
+    if not config.ci_token_hash:
+        return err("CI token 未生成，请先在工具页生成", 403)
+    token = request.headers.get("X-CI-Token") or ""
+    auth = request.headers.get("Authorization") or ""
+    if not token and auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+    digest = hashlib.sha256(token.encode()).hexdigest() if token else ""
+    if not token or not hmac.compare_digest(digest, config.ci_token_hash):
+        return err("CI token 不正确", 401)
+    data = body_of(request)
+    suite = Suite.objects.filter(id=data.get("suite_id")).first()
+    if not suite:
+        return err("套件不存在", 404)
+    concurrency = data.get("concurrency") or 0
+    if concurrency and not 1 <= concurrency <= 16:
+        return err("并发数 concurrency 应在 1~16 之间", 422)
+    run, failed = _run_suite(suite, data.get("env_name") or "", concurrency,
+                             trigger="ci")
+    if failed:
+        return failed
+    return JsonResponse({"run_id": run.id, "suite_id": suite.id,
+                         "status": run.status, "project_id": suite.project_id})
+
+
+# --- 操作日志 -----------------------------------------------------------------------------
+@csrf_exempt
+def operation_logs(request):
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    query = OperationLog.objects.filter(project_id=p.id)
+    entity_type = request.GET.get("entity_type", "")
+    if entity_type:
+        query = query.filter(entity_type=entity_type)
+    limit = max(1, min(int(request.GET.get("limit") or 100), 500))
+    rows = query.order_by("-id")[:limit]
+    return JsonResponse([{"id": r.id, "project_id": r.project_id,
+                          "entity_type": r.entity_type, "entity_id": r.entity_id,
+                          "entity_name": r.entity_name, "action": r.action,
+                          "detail": r.detail, "actor": r.actor or "",
+                          "created_at": r.created_at.isoformat()
+                          if r.created_at else None} for r in rows], safe=False)
+
+
+# --- 前端静态托管（单服务部署） -------------------------------------------------------------
+def frontend_index(request, path=""):
+    index = settings.STATIC_DIR / "index.html"
+    if index.is_file():
+        return HttpResponse(index.read_bytes(), content_type="text/html; charset=utf-8")
+    return JsonResponse({"detail": "前端未构建：cd frontend && npm run build，"
+                                   "或开发期用 Vite dev server（/api 代理到后端）"},
+                        status=404)
+
+
+def frontend_asset(request, path):
+    target = (settings.STATIC_DIR / path).resolve()
+    if settings.STATIC_DIR.resolve() in target.parents and target.is_file():
+        import mimetypes
+        return HttpResponse(target.read_bytes(),
+                            content_type=mimetypes.guess_type(str(target))[0]
+                            or "application/octet-stream")
+    return frontend_index(request, path)

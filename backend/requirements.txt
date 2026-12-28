@@ -1,10 +1,9 @@
-fastapi>=0.110
-uvicorn[standard]>=0.29
-sqlalchemy>=2.0
-pydantic>=2.0
+Django>=5.0,<6.0
+gunicorn>=22.0
 openpyxl>=3.1
 jinja2>=3.1
 requests>=2.32
-python-multipart>=0.0.9
 psycopg2-binary>=2.9
 PyMySQL>=1.1
+selenium>=4.20
+redis>=5.0

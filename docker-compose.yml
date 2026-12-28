@@ -11,9 +11,10 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://your-db-user:your-db-password@db:5432/example_db
     ports: ["8000:8000"]
+    volumes: [backend-data:/app/data]  # SQLite 数据目录持久化（切 PostgreSQL 时不用）
     depends_on: [db]
   frontend:
     build: ./frontend
     ports: ["5173:80"]
     depends_on: [backend]
-volumes: { pgdata: {} }
+volumes: { pgdata: {}, backend-data: {} }

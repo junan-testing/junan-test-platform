@@ -49,3 +49,13 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .drop{border:1.5px dashed var(--line);border-radius:var(--radius);padding:26px;text-align:center;color:var(--mut);margin:14px 0;background:var(--soft);cursor:pointer}
 .envsel{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 12px}
 @media(max-width:760px){.nav{width:58px;padding:14px 8px}.nav button span,.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
+.helpbtn{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:11px;line-height:1;vertical-align:middle;margin-left:2px;background:var(--panel)}
+.helpbtn:hover{color:var(--acc);border-color:var(--acc)}
+.fieldhelp{position:relative}
+.helpbox{display:block;background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0;font-weight:400;color:var(--ink);font-size:12.5px;line-height:1.7;max-width:560px;white-space:normal}
+.helpdesc{display:block;color:var(--mut);margin:4px 0}
+.helpex{display:block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 9px;margin:6px 0;word-break:break-all;white-space:pre-wrap}
+.shotimg{max-width:100%;border:1px solid var(--line);border-radius:10px;margin-top:10px}
+
+.loginwrap{min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);padding:20px}
+.logincard{width:min(400px,100%);padding:28px}

@@ -3,21 +3,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import openpyxl
 import pytest
-from fastapi.testclient import TestClient
 
-os.environ["DATABASE_URL"] = "sqlite:///./test_platform.db"
-from app.main import app  # noqa: E402
-from app.models import Base, engine  # noqa: E402
 
 SRC = Path(__file__).resolve().parents[3] / "kdt-to-ddt-analysis"
 API_XLSX = SRC / "kdt-excel-pytest/data/测试用例完整版.xlsx"
 UI_XLSX = SRC / "kdt-ui-auto-framework/data/wms_UI自动化用例.xlsx"
 
-@pytest.fixture()
-def client():
-    Base.metadata.drop_all(engine); Base.metadata.create_all(engine)
-    with TestClient(app) as c:
-        yield c
 
 def import_file(client, path):
     with open(path, "rb") as f:

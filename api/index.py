@@ -1,5 +1,9 @@
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
-from app.main import app  # noqa: E402,F401  Vercel ASGI 入口
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+from django.core.wsgi import get_wsgi_application  # noqa: E402
+
+app = get_wsgi_application()  # Vercel WSGI 入口

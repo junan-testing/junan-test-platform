@@ -1,0 +1,269 @@
+"""Django ORM 模型。db_table 沿用 FastAPI/SQLAlchemy 时期的表名与列名，
+旧 platform.db 直接 migrate 幂等补齐（见 README 迁移说明）。"""
+from django.conf import settings
+from django.db import models
+
+
+class Project(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    description = models.CharField(max_length=500, default="", blank=True)
+    sheet_order = models.JSONField(default=list)
+    extra_sheets = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "projects"
+
+    def __str__(self):
+        return self.name
+
+
+class ApiCase(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="api_cases")
+    case_uid = models.CharField(max_length=120, db_index=True)
+    sheet = models.CharField(max_length=120, default="Sheet1")
+    row_order = models.IntegerField(default=0)
+    fields = models.JSONField(default=dict)   # structured current values
+    raw = models.JSONField(default=dict)      # raw cells {field:{t,v}} + header row
+    edited = models.JSONField(default=list)   # fields edited in platform
+
+    class Meta:
+        db_table = "api_cases"
+
+
+class UiCase(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="ui_cases")
+    case_uid = models.CharField(max_length=120, db_index=True)
+    sheet = models.CharField(max_length=120)
+    row_order = models.IntegerField(default=0)
+    fields = models.JSONField(default=dict)
+    raw = models.JSONField(default=dict)
+    edited = models.JSONField(default=list)
+
+    class Meta:
+        db_table = "ui_cases"
+
+
+class UiStep(models.Model):
+    case = models.ForeignKey(UiCase, on_delete=models.CASCADE, related_name="steps")
+    row_order = models.IntegerField(default=0)
+    fields = models.JSONField(default=dict)
+    raw = models.JSONField(default=dict)
+    edited = models.JSONField(default=list)
+
+    class Meta:
+        db_table = "ui_steps"
+        ordering = ["row_order", "id"]
+
+
+class Environment(models.Model):
+    # 项目隔离：同名环境可存在于不同项目（项目内唯一由应用层校验）
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, null=True,
+                                related_name="environments")
+    name = models.CharField(max_length=60)
+    base_url = models.CharField(max_length=300, default="", blank=True)
+    mock_url = models.CharField(max_length=300, default="", blank=True)
+    db_host = models.CharField(max_length=200, default="", blank=True)
+    db_port = models.IntegerField(default=3306)
+    db_name = models.CharField(max_length=120, default="", blank=True)
+    db_user = models.CharField(max_length=120, default="", blank=True)
+    db_password = models.CharField(max_length=200, default="", blank=True)
+
+    class Meta:
+        db_table = "environments"
+
+
+class Run(models.Model):
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, null=True,
+                                related_name="runs")
+    suite_id = models.IntegerField(null=True, blank=True)
+    trigger = models.CharField(max_length=20, default="manual")  # manual/suite/schedule/ci
+    extracted_vars = models.JSONField(default=dict)
+    kind = models.CharField(max_length=20, default="api")
+    env_name = models.CharField(max_length=60, default="test")
+    status = models.CharField(max_length=20, default="running")
+    total = models.IntegerField(default=0)
+    passed = models.IntegerField(default=0)
+    failed = models.IntegerField(default=0)
+    skipped = models.IntegerField(default=0)
+    log = models.TextField(default="", blank=True)
+    concurrency = models.IntegerField(default=1)
+    warning = models.TextField(default="", blank=True)
+    notification_log = models.TextField(default="", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "runs"
+
+
+class RunResult(models.Model):
+    run = models.ForeignKey(Run, on_delete=models.CASCADE, related_name="results")
+    case_uid = models.CharField(max_length=120)
+    title = models.CharField(max_length=300, default="", blank=True)
+    status = models.CharField(max_length=20)
+    duration_ms = models.IntegerField(default=0)
+    detail = models.TextField(default="", blank=True)
+    seq = models.IntegerField(default=0)
+    steps = models.JSONField(default=list)
+    screenshot = models.CharField(max_length=300, default="", blank=True)
+
+    class Meta:
+        db_table = "run_results"
+
+
+class NotifyConfig(models.Model):
+    """Singleton row (id=1): DingTalk / WeCom / email notification config.
+    Secrets only ever returned masked by the API."""
+    dingtalk_enabled = models.BooleanField(default=False)
+    dingtalk_webhook = models.CharField(max_length=500, default="", blank=True)
+    dingtalk_secret = models.CharField(max_length=200, default="", blank=True)
+    wechat_enabled = models.BooleanField(default=False)
+    wechat_webhook = models.CharField(max_length=500, default="", blank=True)
+    email_enabled = models.BooleanField(default=False)
+    smtp_host = models.CharField(max_length=200, default="", blank=True)
+    smtp_port = models.IntegerField(default=465)
+    smtp_user = models.CharField(max_length=200, default="", blank=True)
+    smtp_password = models.CharField(max_length=200, default="", blank=True)
+    smtp_use_ssl = models.BooleanField(default=True)
+    smtp_use_tls = models.BooleanField(default=False)
+    email_from = models.CharField(max_length=200, default="", blank=True)
+    email_recipients = models.CharField(max_length=500, default="", blank=True)
+    report_link = models.CharField(max_length=500, default="", blank=True)
+
+    class Meta:
+        db_table = "notify_config"
+
+
+class Suite(models.Model):
+    """执行计划/套件：按模块 feature / 场景 story / 勾选的用例 id 组合，一键执行。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="suites")
+    name = models.CharField(max_length=120)
+    description = models.CharField(max_length=500, default="", blank=True)
+    kind = models.CharField(max_length=20, default="api")  # api / ui / mixed
+    env_name = models.CharField(max_length=60, default="test")
+    concurrency = models.IntegerField(default=1)
+    features = models.JSONField(default=list)
+    stories = models.JSONField(default=list)
+    api_case_ids = models.JSONField(default=list)
+    ui_case_ids = models.JSONField(default=list)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True)
+
+    class Meta:
+        db_table = "suites"
+
+
+class Schedule(models.Model):
+    """套件 cron 定时（5 段 cron，自研调度线程见 core/views.py）。"""
+    suite = models.ForeignKey(Suite, on_delete=models.CASCADE, related_name="schedules")
+    cron_expr = models.CharField(max_length=120)
+    enabled = models.BooleanField(default=True)
+    next_run_at = models.DateTimeField(null=True, blank=True)
+    last_run_at = models.DateTimeField(null=True, blank=True)
+    last_run_id = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "schedules"
+
+
+class GlobalVariable(models.Model):
+    """全局变量：执行时注入变量池，{{变量名}} 可引用；secret 的值接口返回脱敏。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="variables")
+    name = models.CharField(max_length=120)
+    value = models.TextField(default="", blank=True)
+    description = models.CharField(max_length=500, default="", blank=True)
+    is_secret = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = "global_variables"
+
+
+class MockRule(models.Model):
+    """内置 Mock 规则：/mock/{path} 按 方法+路径 匹配返回。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="mock_rules")
+    name = models.CharField(max_length=120, default="", blank=True)
+    method = models.CharField(max_length=10, default="GET")  # 或 ANY
+    path = models.CharField(max_length=500)  # 如 /user/{id} 或 /order/*
+    status_code = models.IntegerField(default=200)
+    headers = models.JSONField(default=dict)
+    body = models.TextField(default="", blank=True)
+    delay_ms = models.IntegerField(default=0)
+    enabled = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = "mock_rules"
+
+
+class OperationLog(models.Model):
+    """操作日志：用例/环境/套件等增删改记录，含操作人。"""
+    project_id = models.IntegerField(null=True, blank=True, db_index=True)
+    entity_type = models.CharField(max_length=40)
+    entity_id = models.CharField(max_length=60, default="", blank=True)
+    entity_name = models.CharField(max_length=300, default="", blank=True)
+    action = models.CharField(max_length=40)
+    detail = models.CharField(max_length=1000, default="", blank=True)
+    actor = models.CharField(max_length=150, default="", blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "operation_logs"
+
+
+class PlatformConfig(models.Model):
+    """Singleton row (id=1): CI token 哈希 + Redis 工具连接配置。密钥脱敏返回。"""
+    ci_token_hash = models.CharField(max_length=128, default="", blank=True)
+    ci_token_created_at = models.DateTimeField(null=True, blank=True)
+    redis_host = models.CharField(max_length=200, default="", blank=True)
+    redis_port = models.IntegerField(default=6379)
+    redis_db = models.IntegerField(default=0)
+    redis_username = models.CharField(max_length=120, default="", blank=True)
+    redis_password = models.CharField(max_length=200, default="", blank=True)
+
+    class Meta:
+        db_table = "platform_config"
+
+
+# --- 多用户：全局角色 + 项目成员角色 ---------------------------------------------
+ROLE_ADMIN = "admin"
+ROLE_EDITOR = "editor"
+ROLE_READONLY = "readonly"
+ROLE_CHOICES = [(ROLE_ADMIN, "管理员"), (ROLE_EDITOR, "编辑者"), (ROLE_READONLY, "只读")]
+ROLE_LEVEL = {ROLE_READONLY: 1, ROLE_EDITOR: 2, ROLE_ADMIN: 3}
+
+
+class UserProfile(models.Model):
+    """全局角色：admin 全部+用户管理；editor 用例/环境/执行；readonly 查看+导出。"""
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                                related_name="profile")
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default=ROLE_EDITOR)
+
+    class Meta:
+        db_table = "user_profiles"
+
+
+class ProjectMember(models.Model):
+    """项目成员关系：非全局管理员只能访问自己加入的项目，权限以项目内角色为准
+    （全局只读封顶只读）。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="members")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name="project_memberships")
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES, default=ROLE_EDITOR)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "project_members"
+        unique_together = [("project", "user")]
+
+
+class ApiToken(models.Model):
+    """登录 Token（只存 SHA-256 哈希）：前后端分离用 Authorization: Bearer。"""
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
+                             related_name="api_tokens")
+    key_hash = models.CharField(max_length=128, unique=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "api_tokens"
