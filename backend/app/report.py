@@ -22,6 +22,64 @@ def run_stats(run):
     }
 
 
+def assertion_results(result, kind="api"):
+    """结构化断言结果：接口从 detail 的「断言失败:」行解析，UI 从断言步骤取。
+    通过用例只报「无失败项」，不编造断言条数。"""
+    if kind == "ui":
+        out = [{"name": st.get("step_name") or st.get("keyword") or "断言",
+                "keyword": st.get("keyword") or "",
+                "status": st.get("status") or "",
+                "detail": st.get("detail") or ""}
+               for st in (result.steps or [])
+               if str(st.get("keyword") or "").startswith("assert")]
+        return out
+    failures = [line.split("断言失败:", 1)[1].strip()
+                for line in (result.detail or "").splitlines()
+                if line.strip().startswith("断言失败:")]
+    if failures:
+        return [{"name": "断言", "keyword": "", "status": "failed", "detail": f}
+                for f in failures]
+    if result.status == "passed":
+        return [{"name": "断言", "keyword": "", "status": "passed",
+                 "detail": "全部断言通过（无失败项）"}]
+    if result.status == "skipped":
+        return [{"name": "断言", "keyword": "", "status": "skipped",
+                 "detail": "用例跳过，未执行断言"}]
+    return []
+
+
+def failure_reason(result, kind="api"):
+    if result.status != "failed":
+        return ""
+    asserts = [a["detail"] for a in assertion_results(result, kind)
+               if a["status"] == "failed" and a["detail"]]
+    if asserts:
+        return "；".join(asserts)
+    for st in (result.steps or []):
+        if st.get("status") == "failed" and st.get("detail"):
+            return str(st["detail"])
+    lines = [l.strip() for l in (result.detail or "").splitlines() if l.strip()]
+    return lines[-1] if lines else "执行失败（无详情）"
+
+
+def slow_top(results, limit=5):
+    rows = [r for r in results if (r.duration_ms or 0) > 0]
+    rows.sort(key=lambda r: -(r.duration_ms or 0))
+    return [{"case_uid": r.case_uid, "title": r.title, "status": r.status,
+             "duration_ms": r.duration_ms} for r in rows[:limit]]
+
+
+def report_summary(run):
+    stats = run_stats(run)
+    return {"id": run.id, "kind": run.kind, "env_name": run.env_name,
+            "status": run.status, "total": run.total, "passed": run.passed,
+            "failed": run.failed, "skipped": run.skipped,
+            "pass_rate": stats["pass_rate"], "duration_ms": stats["duration_ms"],
+            "trigger": getattr(run, "trigger", "manual") or "manual",
+            "created_at": run.created_at.isoformat() if run.created_at else None,
+            "finished_at": run.finished_at.isoformat() if run.finished_at else None}
+
+
 def build_html_report(run, results, screenshot_bytes=None):
     """results: RunResult rows in display order.
 
@@ -67,17 +125,36 @@ def build_html_report(run, results, screenshot_bytes=None):
                           + "".join(step_rows) + "</table>")
         failure = ""
         if result.status == "failed":
-            failure = f"<div class='fail'><b>失败原因</b><pre>{_esc(result.detail)}</pre></div>"
+            failure = f"<div class='fail'><b>失败原因</b><pre>{_esc(failure_reason(result, run.kind))}</pre></div>"
+        asserts = assertion_results(result, run.kind)
+        assert_html = ""
+        if asserts:
+            items = "".join(
+                f"<li><span class='tag {_esc(a['status'])}'>{_esc(a['status'])}</span> "
+                f"{_esc(a['name'])}：{_esc(a['detail'])}</li>" for a in asserts)
+            assert_html = f"<div><b>断言结果</b><ul>{items}</ul></div>"
         rows.append(
             f"<section class='case'><h3>{_esc(result.title)}"
             f"<span class='mut mono'> · {_esc(result.case_uid)}</span> "
             f"<span class='tag {_esc(result.status)}'>{_esc(result.status)}</span> "
             f"<span class='mut'>{result.duration_ms or 0} ms</span></h3>"
-            f"{failure}{steps_html}"
+            f"{failure}{assert_html}{steps_html}"
             f"{shot_img(result.screenshot, '失败截图') if result.screenshot else ''}"
             f"<details><summary>执行日志</summary><pre>{_esc(result.detail)}</pre></details>"
             "</section>")
 
+    slow_html = ""
+    if run.kind != "ui":
+        slow = slow_top(results)
+        if slow:
+            slow_rows = "".join(
+                f"<tr><td>{i}</td><td>{_esc(x['title'])}"
+                f"<span class='mut mono'> · {_esc(x['case_uid'])}</span></td>"
+                f"<td>{x['duration_ms']} ms</td></tr>"
+                for i, x in enumerate(slow, 1))
+            slow_html = (f"<section class='case'><h3>慢接口 Top {len(slow)}</h3>"
+                         f"<table><tr><th>#</th><th>用例</th><th>耗时</th></tr>"
+                         f"{slow_rows}</table></section>")
     warning = f"<p class='warn'>⚠ {_esc(run.warning)}</p>" if getattr(run, "warning", "") else ""
     notify_log = ""
     if getattr(run, "notification_log", ""):
@@ -116,6 +193,7 @@ figcaption{{color:#6e6e73;font-size:12px}}
 <div class="stat"><b>{duration}</b>总耗时</div>
 </div>
 {''.join(rows) if rows else '<p class="mut">本次执行没有用例结果。</p>'}
+{slow_html}
 {notify_log}
 <section class="case"><h3>完整日志</h3><pre>{_esc(run.log)}</pre></section>
 </body></html>"""

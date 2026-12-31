@@ -39,6 +39,14 @@ function toast(text: string, kind = '') {
   setTimeout(() => { toasts.value = toasts.value.filter(t => t.id !== id) }, bad ? 6000 : 3500)
 }
 watch(message, v => { if (v) { toast(v); nextTick(() => { message.value = '' }) } })
+// 统一确认弹窗（替代浏览器原生 confirm，与提示卡同一套白卡样式）
+const confirmState = ref<AnyObj | null>(null)
+function askConfirm(text: string): Promise<boolean> {
+  return new Promise(resolve => { confirmState.value = { text, resolve } })
+}
+function settleConfirm(ok: boolean) {
+  confirmState.value?.resolve(ok); confirmState.value = null
+}
 const pendingWrites = ref(0)
 const pageSize = ref(20)
 const keywordGroups = ref<AnyObj[]>([])
@@ -378,12 +386,12 @@ async function guard(fn: () => Promise<void>) {
 // 批量/复制/删除
 async function copyCase(kind: string, id: number) {
   await guard(async () => {
-    await api(`/api/cases/${kind}/${id}/copy`, { method: 'POST' })
-    message.value = '用例已复制'; await loadAll()
+    const r = await api(`/api/cases/${kind}/${id}/copy`, { method: 'POST' })
+    message.value = `用例已复制，新编号 ${r.case_uid}`; await loadAll()
   })
 }
 async function deleteCase(kind: string, c: AnyObj) {
-  if (!confirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？删除后不可恢复。`)) return
+  if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/cases/${kind}/${c.id}`, { method: 'DELETE' })
     message.value = '用例已删除'; await loadAll()
@@ -398,7 +406,7 @@ async function batchCases(kind: string, action: string) {
       .map(c => `${c.case_uid} ${c.fields.title || ''}`)
     const shown = names.slice(0, 5).join('\n') +
       (names.length > 5 ? `\n…等共 ${names.length} 条` : '')
-    if (!confirm(`批量删除以下 ${ids.length} 条用例？删除后不可恢复。\n${shown}`)) return
+    if (!await askConfirm(`批量删除以下 ${ids.length} 条用例？删除后不可恢复。\n${shown}`)) return
   }
   await guard(async () => {
     const r = await api(`/api/cases/${kind}/batch`, { method: 'POST',
@@ -431,7 +439,7 @@ async function saveSuite() {
   })
 }
 async function deleteSuite(suite: AnyObj) {
-  if (!confirm(`删除套件「${suite.name}」（其定时任务一并删除）？`)) return
+  if (!await askConfirm(`删除套件「${suite.name}」（其定时任务一并删除）？`)) return
   await guard(async () => {
     await api(`/api/suites/${suite.id}`, { method: 'DELETE' })
     message.value = '套件已删除'; await loadAll()
@@ -580,7 +588,7 @@ async function toggleSchedule(sch: AnyObj) {
   })
 }
 async function deleteSchedule(sch: AnyObj) {
-  if (!confirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${sch.cron_expr}」？`)) return
+  if (!await askConfirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${sch.cron_expr}」？`)) return
   await guard(async () => {
     await api(`/api/schedules/${sch.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -599,7 +607,7 @@ async function saveVariable() {
   })
 }
 async function deleteVariable(v: AnyObj) {
-  if (!confirm(`删除变量「${v.name}」？引用它的用例执行时会无值。`)) return
+  if (!await askConfirm(`删除变量「${v.name}」？引用它的用例执行时会无值。`)) return
   await guard(async () => {
     await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -626,7 +634,7 @@ async function saveMockRule() {
   })
 }
 async function deleteMockRule(r: AnyObj) {
-  if (!confirm(`删除 Mock 规则 ${r.method} ${r.path}？`)) return
+  if (!await askConfirm(`删除 Mock 规则 ${r.method} ${r.path}？`)) return
   await guard(async () => {
     await api(`/api/mock-rules/${r.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -695,7 +703,7 @@ async function resetUserPassword(u: AnyObj) {
   message.value = '密码已重置，该用户旧 token 已失效'
 }
 async function deleteUser(u: AnyObj) {
-  if (!confirm(`删除用户 ${u.username}？`)) return
+  if (!await askConfirm(`删除用户 ${u.username}？`)) return
   await guard(async () => {
     await api(`/api/users/${u.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -709,7 +717,7 @@ async function addMember() {
   })
 }
 async function removeMember(m: AnyObj) {
-  if (!confirm(`把 ${m.username} 移出当前项目？`)) return
+  if (!await askConfirm(`把 ${m.username} 移出当前项目？`)) return
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}/members/${m.id}`,
       { method: 'DELETE' })
@@ -728,7 +736,7 @@ async function createProject() {
 }
 async function deleteProject() {
   if (!currentProject.value) return
-  if (!confirm(`删除项目「${currentProject.value.name}」？项目下有数据时会被拒绝。`)) return
+  if (!await askConfirm(`删除项目「${currentProject.value.name}」？项目下有数据时会被拒绝。`)) return
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}`, { method: 'DELETE' })
     currentProjectId.value = null; await loadAll()
@@ -800,9 +808,53 @@ const sheetCollapsed = ref<AnyObj>({})
 const sheetCell = ref<AnyObj | null>(null)  // 当前选中格（表格右上角提示卡）
 const sheetHintOpen = ref(false)
 const sheetHintFlash = ref(false)  // 提示弹出时右上角感叹号闪烁，点它停闪
+const sheetHintPos = ref<AnyObj>({ top: 44, left: 12 })  // 提示浮层跟随选中单元格（Excel 数据验证式）
 function sheetHintToggle() {
   sheetHintFlash.value = false
   sheetHintOpen.value = !sheetHintOpen.value
+}
+// 表格内新增草稿行：选模块即预览编号（不占号），保存走原创建接口同口径分配
+const sheetDraft = ref<AnyObj>({ api: null, ui: null })
+let draftPreviewTimer: any = null
+function sheetNewDraft(kind: string) {
+  if (!canWrite.value) { message.value = '当前账号只能查看，不能新增'; return }
+  sheetDraft.value[kind] = kind === 'api'
+    ? { preview: '', fields: { feature: featureFilter.value || '', story: '', order: '', title: '',
+        method: 'get', path: '', reruns: 0, is_mock: false, is_true: true } }
+    : { preview: '', fields: { feature: uiFeatureFilter.value || '', story: uiStoryFilter.value || '',
+        title: '', is_true: true },
+        step: { step_name: '', keyword: 'open', by: '', value: '', data: '', index: '' } }
+  refreshDraftPreview(kind)
+}
+async function refreshDraftPreview(kind: string) {
+  const d = sheetDraft.value[kind]
+  if (!d) return
+  const feature = String(d.fields.feature || '').trim()
+  if (!feature) { d.preview = ''; return }
+  const qs = new URLSearchParams({ feature, module_en: suggestModuleEn(feature) })
+  if (currentProjectId.value) qs.set('project_id', String(currentProjectId.value))
+  try { d.preview = (await api(`/api/cases/id-preview?${qs}`)).case_uid } catch { d.preview = '' }
+}
+function onDraftFeature(kind: string) {
+  clearTimeout(draftPreviewTimer)
+  draftPreviewTimer = setTimeout(() => refreshDraftPreview(kind), 250)
+}
+async function saveSheetDraft(kind: string) {
+  const d = sheetDraft.value[kind]
+  if (!d) return
+  if (!String(d.fields.feature || '').trim()) { message.value = '先选模块，编号会自动生成'; return }
+  if (!String(d.fields.title || '').trim()) { message.value = '标题不能为空'; return }
+  await guard(async () => {
+    const module_en = suggestModuleEn(d.fields.feature)
+    const fields = kind === 'api' ? { ...d.fields }
+      : { ...d.fields, sheet: sheetFilter.value || 'Sheet1', steps: [{ fields: { step_num: 1, ...d.step } }] }
+    const saved = await api(`/api/cases/${kind}`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ fields, module_en })) })
+    message.value = `已新增 ${saved.case_uid}（与预览一致）`
+    sheetDraft.value[kind] = null
+    await loadAll()
+  })
 }
 const sheetEditing = ref<string>('')
 const sheetEditValue = ref<any>('')
@@ -842,14 +894,25 @@ function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, ste
   const text = typeof v === 'object' ? JSON.stringify(v) : String(v)
   return text.length > 42 ? text.slice(0, 42) + '…' : text
 }
-function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
+function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
   sheetCell.value = { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
     header: col[1], simple: !!col[2], stepId: step?.id, stepIdx }
   sheetHintOpen.value = true
   sheetHintFlash.value = true
+  // 借鉴 Excel 数据验证「输入信息」：小浮层贴在选中格下方，靠边自动翻转/收进视口
+  const td = (ev?.currentTarget as HTMLElement) || null
+  if (td) {
+    const r = td.getBoundingClientRect()
+    const w = 264, h = 190
+    let left = Math.min(r.left, window.innerWidth - w - 12)
+    left = Math.max(12, left)
+    let top = r.bottom + 6
+    if (top + h > window.innerHeight) top = Math.max(12, r.top - h - 6)
+    sheetHintPos.value = { top, left }
+  }
 }
-async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
-  sheetSelect(kind, c, col, step, stepIdx)
+async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
+  sheetSelect(kind, c, col, step, stepIdx, ev)
   if (!col[2]) {
     // 复杂字段/编号：跳回用例编辑第③步（UI 跳步骤步）
     if (kind === 'api') { await editApi(c); wizardStep.value = 3 }
@@ -1119,7 +1182,7 @@ async function testNotify(channel = '') {
   } catch (err) { notifyMsg.value = '发送失败：' + String(err) }
   notifyBusy.value = false
 }
-async function openRun(r: AnyObj) { currentRun.value = await api(`/api/runs/${r.id}`); page.value = 'run' }
+async function openRun(r: AnyObj) { currentRun.value = await api(`/api/reports/${r.id}`); expandedResult.value = null; page.value = 'run' }
 function assertSummary(c: AnyObj) {
   const check = String(c.fields.check || '').trim()
   const kind = !check ? '无断言' : check.startsWith('{') ? '多重断言' : `单字段：${check}`
@@ -1204,7 +1267,7 @@ async function saveEnvEdit() {
   })
 }
 async function deleteEnv(e: AnyObj) {
-  if (!confirm(`删除环境「${e.name}」？删除后不可恢复。`)) return
+  if (!await askConfirm(`删除环境「${e.name}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
     message.value = `环境 ${e.name} 已删除`; await loadAll()
@@ -1258,7 +1321,7 @@ async function saveDs() {
   })
 }
 async function deleteDs(d: AnyObj) {
-  if (!confirm(`删除数据源「${d.name}」？被用例引用的会被后端拦截并提示。`)) return
+  if (!await askConfirm(`删除数据源「${d.name}」？被用例引用的会被后端拦截并提示。`)) return
   await guard(async () => {
     await api(`/api/datasources/${d.id}`, { method: 'DELETE' })
     message.value = `数据源 ${d.name} 已删除`; await loadAll()
@@ -1544,6 +1607,7 @@ async function applyCaseTemplate(t: AnyObj) {
     Object.assign(editingUi.value.fields, JSON.parse(JSON.stringify(t.fields || {})))
     if (t.steps?.length) editingUi.value.steps = JSON.parse(JSON.stringify(t.steps))
   }
+  onFeatureInput((t.kind === 'api' ? editingApi.value : editingUi.value)?.fields.feature || '')
   message.value = `已套用模板「${t.name}」，改模板不会回写本用例`
 }
 async function applyAssertionTemplate(t: AnyObj) {
@@ -1700,7 +1764,7 @@ async function deleteKeyword(k: AnyObj) {
       await loadAll()
     }
     if (!detail.impact?.total_cases) {
-      if (confirm(`删除关键字 ${k.name}？没有用例引用它。`)) await doDelete(false)
+      if (await askConfirm(`删除关键字 ${k.name}？没有用例引用它。`)) await doDelete(false)
       return
     }
     await showImpact(`删除关键字 ${k.name}？`, detail.impact,
@@ -1752,7 +1816,7 @@ async function deleteTemplate(entity: string, t: AnyObj) {
       message.value = `模板「${t.name}」已删除（已建用例不受影响）`; await loadAll()
     }
     if (!detail.impact?.total_cases) {
-      if (confirm(`删除模板「${t.name}」？`)) await doDelete(false)
+      if (await askConfirm(`删除模板「${t.name}」？`)) await doDelete(false)
       return
     }
     await showImpact(`删除模板「${t.name}」？`, detail.impact,
@@ -1891,7 +1955,7 @@ const navGroups = [
     { key: 'api', label: '接口用例' },
     { key: 'ui', label: 'UI 用例' } ] },
   { group: '执行', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z', items: [
-    { key: 'run', label: '执行记录' },
+    { key: 'run', label: '测试报告' },
     { key: 'suites', label: '套件' },
     { key: 'schedules', label: '定时任务' } ] },
   { group: '数据', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
@@ -1981,7 +2045,10 @@ function paged(list: AnyObj[], pageNo: number) {
 const pagedApi = computed(() => paged(filteredApi.value, apiPage.value))
 const pagedUi = computed(() => paged(filteredUi.value, uiPage.value))
 const pagedKeywords = computed(() => paged(filteredKeywords.value, kwPage.value))
-const pagedRuns = computed(() => paged(runs.value, runPage.value))
+const reportKind = ref('all')  // 报告列表：全部/接口/UI 分开看
+const filteredRuns = computed(() => reportKind.value === 'all' ? runs.value
+  : runs.value.filter((r: AnyObj) => r.kind === reportKind.value))
+const pagedRuns = computed(() => paged(filteredRuns.value, runPage.value))
 const pagedLogs = computed(() => paged(opLogs.value, logPage.value))
 watch([query, featureFilter], () => { apiPage.value = 1 })
 watch([uiQuery, uiFeatureFilter, uiStoryFilter, sheetFilter], () => { uiPage.value = 1 })
@@ -2121,6 +2188,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
   <div class="main">
     <div class="toasts"><div v-for="t in toasts" :key="t.id" class="toast" :class="t.kind"
       @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.text }}</div></div>
+    <div v-if="confirmState" class="mask" style="z-index:80" @click.self="settleConfirm(false)">
+      <div class="modal confirmmodal">
+        <p style="white-space:pre-wrap;margin:0 0 18px;line-height:1.7">{{ confirmState.text }}</p>
+        <div style="display:flex;gap:10px;justify-content:flex-end">
+          <button class="btn ghost" @click="settleConfirm(false)">取消</button>
+          <button class="btn" @click="settleConfirm(true)">确定</button>
+        </div>
+      </div>
+    </div>
     <div v-if="pendingWrites" class="busybar"></div>
     <p v-if="myRole === 'readonly'" class="mut" style="margin-bottom:10px;color:var(--warn)">
       当前项目你只能查看与导出，新建、修改、执行需要编辑权限。</p>
@@ -2139,14 +2215,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="card stat purple clickcard" role="button" tabindex="0" title="进入 UI 用例"
           @click="goPage('ui')" @keydown="cardKey($event, () => goPage('ui'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
           <div><div class="n">{{ dash.ui_cases ?? 0 }}</div><div class="t">UI 用例 · {{ dash.ui_steps ?? 0 }} 步</div></div></div>
-        <div class="card stat green clickcard" role="button" tabindex="0" title="进入执行记录"
+        <div class="card stat green clickcard" role="button" tabindex="0" title="进入测试报告"
           @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg></div>
           <div><div class="n">{{ passRate }}</div><div class="t">最近一次通过率</div>
           <div class="mut" v-if="latest">{{ latest.passed }} 通过 · {{ latest.failed }} 失败 · {{ latest.skipped }} 跳过</div>
-          <div class="mut" v-else>还没有执行记录</div></div></div>
-        <div class="card stat orange clickcard" role="button" tabindex="0" title="进入执行记录"
+          <div class="mut" v-else>还没有测试报告</div></div></div>
+        <div class="card stat orange clickcard" role="button" tabindex="0" title="进入测试报告"
           @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></div>
-          <div><div class="n">{{ runs.length }}</div><div class="t">执行记录</div></div></div>
+          <div><div class="n">{{ runs.length }}</div><div class="t">测试报告</div></div></div>
         <div class="card stat teal clickcard" role="button" tabindex="0" title="进入环境与数据库"
           @click="goPage('env')" @keydown="cardKey($event, () => goPage('env'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/></svg></div>
           <div><div class="n">{{ dash.environments ?? envs.length }}</div><div class="t">环境</div></div></div>
@@ -2217,7 +2293,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <td class="mut">#{{ x.run_id }}</td></tr></table>
       </div>
       <div class="card"><h3>最近执行</h3>
-        <p class="mut" v-if="!runs.length">暂无执行记录，导入用例后点「接口全部执行」。</p>
+        <p class="mut" v-if="!runs.length">暂无测试报告，导入用例后点「接口全部执行」。</p>
         <table v-else><tr v-for="r in runs.slice(0, 7)" :key="r.id" class="clickable" @click="openRun(r)">
           <td><span class="tag" :class="r.kind === 'ui' ? 'ui' : 'api'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span> 执行 #{{ r.id }}<span class="mut"> · {{ r.env_name }}</span></td>
           <td><span class="tag" :class="r.failed ? 'bad' : 'ok'">{{ r.passed }}/{{ r.total }}</span></td>
@@ -2250,7 +2326,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
         <button class="chip" :class="{ on: caseView.api === 'sheet' }" @click="setCaseView('api', 'sheet')">表格视图</button>
         <template v-if="caseView.api === 'sheet'">
-          <button class="btn" :disabled="!canWrite" @click="newApi">＋ 新增一条用例</button>
+          <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button>
           <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api')" @click="saveSheet('api')">保存（{{ sheetDirtyCount('api') }} 处修改）</button>
           <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
           <label class="mut"><input type="checkbox" v-model="sheetDesktop"
@@ -2262,7 +2338,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
                 {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
             </div></details>
-          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看右上角提示。</span>
+          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看格旁提示。</span>
         </template>
       </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
@@ -2278,8 +2354,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                         sel: sheetCell?.kind === 'api' && sheetCell.caseId === c.id && sheetCell.field === col[0],
                         complex: !col[2] }"
               :title="sheetErrors[sheetKey('api', c.id, col[0])] || ''"
-              @click="sheetSelect('api', c, col)"
-              @dblclick="sheetDblClick('api', c, col)">
+              @click="sheetSelect('api', c, col, undefined, undefined, $event)"
+              @dblclick="sheetDblClick('api', c, col, undefined, undefined, $event)">
               <template v-if="sheetEditing === sheetKey('api', c.id, col[0])">
                 <select v-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetEditValue"
                   @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)">
@@ -2292,11 +2368,31 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <span v-else>{{ sheetDisplay('api', c, col[0]) }}</span>
             </td>
           </tr>
+          <tr v-if="sheetDraft.api" class="draftrow">
+            <td class="rn">新</td>
+            <td v-for="col in visibleCols('api')" :key="col[0]">
+              <span v-if="col[0] === 'id'" class="mono">{{ sheetDraft.api.preview || '选模块后生成' }}</span>
+              <select v-else-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetDraft.api.fields[col[0]]">
+                <option v-for="o in (col[0] === 'method' ? ['get','post','put','delete','patch'] : [true, false])"
+                  :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
+              <input v-else-if="col[2]" v-model="sheetDraft.api.fields[col[0]]"
+                :list="col[0] === 'feature' ? 'api-feature-list' : undefined"
+                :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
+                @input="col[0] === 'feature' && onDraftFeature('api')">
+              <span v-else class="mut">保存后补</span>
+            </td>
+          </tr>
+          <tr v-if="sheetDraft.api"><td class="rn"></td>
+            <td :colspan="visibleCols('api').length">
+              <button class="btn" @click="saveSheetDraft('api')">保存</button>
+              <button class="chip" @click="sheetDraft.api = null">取消</button>
+              <span class="mut">编号 {{ sheetDraft.api.preview || '选模块后生成' }}，保存后一致</span></td></tr>
         </table>
-        <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例</div></div>
+        <datalist id="api-feature-list"><option v-for="f in features" :key="f" :value="f"></option></datalist>
+        <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">没有符合条件的接口用例</div></div>
         <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'api' }"
           title="填写提示" @click="sheetHintToggle">!</button>
-        <aside v-if="sheetHintOpen && sheetCell?.kind === 'api'" class="hintcard">
+        <aside v-if="sheetHintOpen && sheetCell?.kind === 'api'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
           <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
           <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去第③步改' }}</p>
@@ -2587,7 +2683,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
         <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格视图</button>
         <template v-if="caseView.ui === 'sheet'">
-          <button class="btn" :disabled="!canWrite" @click="newUi">＋ 新增一条用例</button>
+          <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button>
           <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui')" @click="saveSheet('ui')">保存（{{ sheetDirtyCount('ui') }} 处修改）</button>
           <button class="chip" v-if="sheetUndo?.kind === 'ui'" @click="undoSheet">撤销上次保存</button>
           <label class="mut"><input type="checkbox" v-model="sheetDesktop"
@@ -2628,8 +2724,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                           sel: sheetCell?.kind === 'ui' && sheetCell.caseId === c.id && sheetCell.field === col[0] && sheetCell.stepId === step.id,
                           complex: !col[2] }"
                 :title="sheetErrors[sheetKey('ui', c.id, col[0])] || ''"
-                @click="sheetSelect('ui', c, col, step, si)"
-                @dblclick="sheetDblClick('ui', c, col, step, si)">
+                @click="sheetSelect('ui', c, col, step, si, $event)"
+                @dblclick="sheetDblClick('ui', c, col, step, si, $event)">
                 <template v-if="sheetEditing === sheetKey('ui', c.id, col[0], step.id) || sheetEditing === sheetKey('ui', c.id, col[0])">
                   <select v-if="col[0] === 'keyword'" v-model="sheetEditValue"
                     @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
@@ -2647,11 +2743,39 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <td><button class="chip" :disabled="!canWrite" @click="sheetDeleteStep(c, step)">删步</button></td>
             </tr>
           </template>
+          <template v-if="sheetDraft.ui">
+            <tr class="casehead draftrow"><td class="rn">新</td>
+              <td :colspan="visibleCols('ui').length + 1">
+                <b>{{ sheetDraft.ui.preview || '选模块后生成编号' }}</b>
+                <span class="mut">· 新 UI 用例，保存后一致</span></td></tr>
+            <tr class="draftrow"><td class="rn">3</td>
+              <td v-for="col in visibleCols('ui')" :key="col[0]">
+                <span v-if="col[0] === 'id'" class="mono">{{ sheetDraft.ui.preview || '选模块后生成' }}</span>
+                <span v-else-if="col[0] === 'step_num'">1</span>
+                <select v-else-if="col[0] === 'keyword'" v-model="sheetDraft.ui.step.keyword">
+                  <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }}</option></select>
+                <select v-else-if="col[0] === 'by'" v-model="sheetDraft.ui.step.by">
+                  <option value="">不填</option>
+                  <option v-for="o in ['xpath','css selector','id','name']" :key="o" :value="o">{{ o }}</option></select>
+                <select v-else-if="col[0] === 'is_true'" v-model="sheetDraft.ui.fields.is_true">
+                  <option :value="true">是</option><option :value="false">否</option></select>
+                <input v-else-if="['feature','story','title'].includes(col[0])" v-model="sheetDraft.ui.fields[col[0]]"
+                  :list="col[0] === 'feature' ? 'ui-feature-list' : undefined"
+                  :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
+                  @input="col[0] === 'feature' && onDraftFeature('ui')">
+                <input v-else v-model="sheetDraft.ui.step[col[0]]" :placeholder="col[1]">
+              </td>
+              <td><button class="chip" @click="sheetDraft.ui = null">取消</button></td></tr>
+            <tr><td class="rn"></td><td :colspan="visibleCols('ui').length + 1">
+              <button class="btn" @click="saveSheetDraft('ui')">保存</button>
+              <span class="mut">编号 {{ sheetDraft.ui.preview || '选模块后生成' }}</span></td></tr>
+          </template>
         </table>
-        <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例</div></div>
+        <datalist id="ui-feature-list"><option v-for="f in uiFeatures" :key="f" :value="f"></option></datalist>
+        <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">没有符合条件的 UI 用例</div></div>
         <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'ui' }"
           title="填写提示" @click="sheetHintToggle">!</button>
-        <aside v-if="sheetHintOpen && sheetCell?.kind === 'ui'" class="hintcard">
+        <aside v-if="sheetHintOpen && sheetCell?.kind === 'ui'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
           <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
           <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去步骤里改' }}</p>
@@ -2824,19 +2948,27 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'run'">
-      <div class="top"><h1>执行记录</h1><span class="sp"></span>
+      <div class="top"><h1>测试报告</h1><span class="sp"></span>
         <button class="btn" @click="runApi()">▶ 接口全部执行</button>
-        <div class="sub">接口与 UI 执行记录都在这里（类型列区分）；日志通过轮询刷新。点开一条看完整报告：通过率、耗时、失败原因、步骤与截图，可导出 HTML 报告。</div></div>
+        <div class="sub">接口报告与 UI 报告分开看；点开一条看完整报告：通过率、用例明细、断言结果、失败原因、UI 截图、耗时与慢接口，可导出 HTML 报告。</div></div>
+      <div style="display:flex;gap:8px;margin-bottom:12px">
+        <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1">全部报告</button>
+        <button class="chip" :class="{ on: reportKind === 'api' }" @click="reportKind = 'api'; runPage = 1">接口报告</button>
+        <button class="chip" :class="{ on: reportKind === 'ui' }" @click="reportKind = 'ui'; runPage = 1">UI 报告</button>
+      </div>
       <div class="card" style="padding:4px 6px"><table>
-        <tr><th>#</th><th>类型</th><th>环境</th><th>结果</th><th>通过率</th><th>状态</th><th>时间</th></tr>
+        <tr><th>#</th><th>类型</th><th>环境</th><th>结果</th><th>通过率</th><th>耗时</th><th>状态</th><th>时间</th><th></th></tr>
         <tr v-for="r in pagedRuns.rows" :key="r.id" class="clickable" @click="openRun(r)">
           <td>{{ r.id }}</td>
           <td><span class="tag" :class="r.kind === 'ui' ? 'warn' : 'ok'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span></td>
           <td>{{ r.env_name }}</td>
           <td><span class="tag" :class="r.failed ? 'bad' : 'ok'">{{ r.passed }} 通过 / {{ r.failed }} 失败 / {{ r.skipped }} 跳过</span></td>
+          <td class="mono">{{ r.pass_rate === null || r.pass_rate === undefined ? '—' : r.pass_rate + '%' }}</td>
+          <td class="mono">{{ r.duration_ms === null || r.duration_ms === undefined ? '—' : r.duration_ms + ' ms' }}</td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td>
-          <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td></tr>
-      </table><div class="empty" v-if="!runs.length">暂无执行记录
+          <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
+          <td><button class="chip" @click.stop="openRun(r)">看报告</button></td></tr>
+      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告
         <button class="chip" @click="page = 'api'">去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
         <span class="mut">共 {{ pagedRuns.total }} 条 · 第 {{ pagedRuns.cur }} / {{ pagedRuns.totalPages }} 页</span>
@@ -2878,6 +3010,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <div class="mut">步骤截图 · {{ st.screenshot }}</div></td></tr>
               </template>
             </table></div>
+            <div v-if="x.failure_reason" style="background:#fff2f2;border-radius:8px;padding:8px 12px;margin-bottom:10px">
+              <b>失败原因</b><div>{{ x.failure_reason }}</div></div>
+            <div v-if="x.assertions?.length" style="margin-bottom:10px"><b>断言结果</b>
+              <div v-for="(a, k) in x.assertions" :key="k">
+                <span class="tag" :class="a.status === 'passed' ? 'ok' : a.status === 'skipped' ? 'warn' : 'bad'">{{ a.status }}</span>
+                {{ a.name }}：{{ a.detail }}</div></div>
             <img v-if="x.screenshot_url" class="shotimg" :src="shotUrl(x.screenshot_url)" alt="失败截图">
             <div class="mut" v-if="x.screenshot_url">失败截图 · {{ x.screenshot }}</div>
             <div class="log" style="margin-top:10px">{{ x.detail }}</div>

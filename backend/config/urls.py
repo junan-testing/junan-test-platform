@@ -62,6 +62,8 @@ urlpatterns = [
     path("api/runs/<int:run_id>", views.run_detail),
     path("api/runs/<int:run_id>/report.html", views.run_report),
     path("api/runs/<int:run_id>/screenshots/<str:filename>", views.run_screenshot),
+    path("api/reports", views.reports_view),
+    path("api/reports/<int:run_id>", views.report_detail_view),
     # 套件/定时/变量/Mock/备份/日志
     path("api/suites", views.suites_view),
     path("api/suites/<int:suite_id>", views.suite_detail),

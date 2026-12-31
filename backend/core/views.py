@@ -33,7 +33,8 @@ from app.datasources import parse_ds_prefix, preview as ds_preview
 from app.easy_fill import assemble_easy
 from app.field_guide import FIELD_GUIDE
 from app.notify import MASK, make_summary, mask_webhook, send_notifications
-from app.report import build_html_report, run_stats
+from app.report import (assertion_results, build_html_report, failure_reason,
+                        report_summary, run_stats, slow_top)
 from app.runner import _jsonable, run_api_case, run_api_case_detailed
 from app.scheduler import next_run as cron_next_run
 from app.ui_runner import run_ui_case
@@ -1646,9 +1647,12 @@ def run_out(r):
             "notification_log": r.notification_log or "", "log": r.log,
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            "slow_top": slow_top(results) if r.kind != "ui" else [],
             "results": [{"id": x.id, "case_uid": x.case_uid, "title": x.title,
                          "status": x.status, "duration_ms": x.duration_ms,
                          "detail": x.detail,
+                         "assertions": assertion_results(x, r.kind),
+                         "failure_reason": failure_reason(x, r.kind),
                          "steps": [{**step,
                                     "screenshot_url": _screenshot_url(
                                         r.id, step.get("screenshot"))}
@@ -1983,6 +1987,27 @@ def _run_for_read(request, run_id):
 
 @csrf_exempt
 def run_detail(request, run_id):
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    return JsonResponse(run_out(run))
+
+
+def reports_view(request):
+    """报告列表：接口/UI 分开筛，只回摘要（详情走 /api/reports/<id>）。"""
+    p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+    if denied:
+        return denied
+    kind = request.GET.get("kind", "")
+    if kind and kind not in ("api", "ui"):
+        return err("kind 只能是 api/ui", 422)
+    qs = in_project_qs(Run, p).order_by("-id")
+    if kind:
+        qs = qs.filter(kind=kind)
+    return JsonResponse([report_summary(r) for r in qs[:100]], safe=False)
+
+
+def report_detail_view(request, run_id):
     run, denied = _run_for_read(request, run_id)
     if denied:
         return denied
