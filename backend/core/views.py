@@ -7,7 +7,6 @@ dict，DRF serializer 反而要多维护一层；少一个依赖、行为完全�
 """
 import copy
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -2722,70 +2721,6 @@ def redis_keys(request):
                              "keys": []})
 
 
-# --- CI 触发 -----------------------------------------------------------------------------
-@csrf_exempt
-def ci_token_view(request):
-    config = platform_config()
-    if request.method == "GET":
-        return JsonResponse({
-            "configured": bool(config.ci_token_hash),
-            "masked": MASK if config.ci_token_hash else "",
-            "created_at": (config.ci_token_created_at.isoformat()
-                           if config.ci_token_created_at else None),
-            "hint": "token 只存哈希，生成时明文仅显示一次；调用 POST /api/ci/run "
-                    "带请求头 X-CI-Token 或 Authorization: Bearer <token>"})
-    if request.method == "DELETE":
-        denied = require_global_admin(request)
-        if denied:
-            return denied
-        config.ci_token_hash = ""
-        config.ci_token_created_at = None
-        config.save()
-        return JsonResponse({"ok": True})
-    return err("方法不允许", 405)
-
-
-@csrf_exempt
-def ci_token_generate(request):
-    denied = require_global_admin(request)
-    if denied:
-        return denied
-    config = platform_config()
-    token = secrets.token_urlsafe(32)
-    config.ci_token_hash = hashlib.sha256(token.encode()).hexdigest()
-    config.ci_token_created_at = dj_timezone.now()
-    config.save()
-    return JsonResponse({
-        "token": token, "masked": token[:4] + MASK,
-        "created_at": config.ci_token_created_at.isoformat(),
-        "warning": "明文仅本次显示，请立即保存到 CI 的密钥配置中；重新生成会使旧 token 失效"})
-
-
-@csrf_exempt
-def ci_run(request):
-    config = platform_config()
-    if not config.ci_token_hash:
-        return err("CI token 未生成，请先在工具页生成", 403)
-    token = request.headers.get("X-CI-Token") or ""
-    auth = request.headers.get("Authorization") or ""
-    if not token and auth.lower().startswith("bearer "):
-        token = auth[7:].strip()
-    digest = hashlib.sha256(token.encode()).hexdigest() if token else ""
-    if not token or not hmac.compare_digest(digest, config.ci_token_hash):
-        return err("CI token 不正确", 401)
-    data = body_of(request)
-    suite = Suite.objects.filter(id=data.get("suite_id")).first()
-    if not suite:
-        return err("套件不存在", 404)
-    concurrency = data.get("concurrency") or 0
-    if concurrency and not 1 <= concurrency <= 16:
-        return err("并发数 concurrency 应在 1~16 之间", 422)
-    run, failed = _run_suite(suite, data.get("env_name") or "", concurrency,
-                             trigger="ci")
-    if failed:
-        return failed
-    return JsonResponse({"run_id": run.id, "suite_id": suite.id,
-                         "status": run.status, "project_id": suite.project_id})
 
 
 # --- 操作日志 -----------------------------------------------------------------------------

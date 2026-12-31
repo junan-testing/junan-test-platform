@@ -251,9 +251,7 @@ class OperationLog(models.Model):
 
 
 class PlatformConfig(models.Model):
-    """Singleton row (id=1): CI token 哈希 + Redis 工具连接配置。密钥脱敏返回。"""
-    ci_token_hash = models.CharField(max_length=128, default="", blank=True)
-    ci_token_created_at = models.DateTimeField(null=True, blank=True)
+    """Singleton row (id=1): Redis 工具连接配置。密钥脱敏返回。"""
     redis_host = models.CharField(max_length=200, default="", blank=True)
     redis_port = models.IntegerField(default=6379)
     redis_db = models.IntegerField(default=0)

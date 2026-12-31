@@ -419,29 +419,6 @@ def test_trend_and_operation_logs(client, echo_server):
     assert all(log["entity_type"] == "api_case" for log in only_cases)
 
 
-# --- 22 CI 触发 ---------------------------------------------------------------------
-def test_ci_trigger(client, echo_server):
-    make_env(client, echo_server)
-    make_api_case(client, "ci1")
-    suite = client.post("/api/suites", json={
-        "name": "CI套件", "kind": "api", "features": ["登录"]}).json()
-    # 未生成 token
-    assert client.post("/api/ci/run", json={"suite_id": suite["id"]}).status_code == 403
-    gen = client.post("/api/tools/ci-token/generate").json()
-    token = gen["token"]
-    status = client.get("/api/tools/ci-token").json()
-    assert status["configured"] and token not in json.dumps(status)
-    assert client.post("/api/ci/run", json={"suite_id": suite["id"]},
-                       headers={"X-CI-Token": "wrong"}).status_code == 401
-    r = client.post("/api/ci/run", json={"suite_id": suite["id"]},
-                    headers={"Authorization": f"Bearer {token}"})
-    assert r.status_code == 200, r.text
-    run = wait_run(client, r.json()["run_id"])
-    assert run["trigger"] == "ci" and run["passed"] == 1
-    client.delete("/api/tools/ci-token")
-    assert client.post("/api/ci/run", json={"suite_id": suite["id"]},
-                       headers={"X-CI-Token": token}).status_code == 403
-
 
 # --- 20 旧库自动迁移 -------------------------------------------------------------------
 def test_old_db_migration(tmp_path):

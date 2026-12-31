@@ -55,9 +55,6 @@ urlpatterns = [
     path("api/tools/redis-config", views.redis_config_view),
     path("api/tools/redis/test", views.redis_test),
     path("api/tools/redis/keys", views.redis_keys),
-    path("api/tools/ci-token", views.ci_token_view),
-    path("api/tools/ci-token/generate", views.ci_token_generate),
-    path("api/ci/run", views.ci_run),
     # 执行
     path("api/runs", views.runs_view),
     path("api/runs/<int:run_id>", views.run_detail),

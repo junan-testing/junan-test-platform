@@ -95,8 +95,6 @@ const redisCfg = ref<AnyObj | null>(null)
 const redisMsg = ref('')
 const redisKeys = ref<AnyObj[]>([])
 const redisPattern = ref('*')
-const ciToken = ref<AnyObj | null>(null)
-const ciGenerated = ref('')
 const backupMode = ref('create_new')
 const backupResult = ref<AnyObj | null>(null)
 const userForm = ref<AnyObj>({ username: '', password: '', role: 'editor', email: '' })
@@ -342,15 +340,13 @@ async function loadAll() {
   const pid = currentProjectId.value ? `?project_id=${currentProjectId.value}` : ''
   ;[dash.value, apiCases.value, uiCases.value, envs.value, runs.value, notify.value,
     fieldGuide.value, suites.value, schedules.value, variables.value,
-    latestExtracted.value, mockRules.value, opLogs.value, redisCfg.value,
-    ciToken.value] = await Promise.all([
+    latestExtracted.value, mockRules.value, opLogs.value, redisCfg.value] = await Promise.all([
     api(`/api/dashboard${pid}`), api(`/api/cases/api${pid}`), api(`/api/cases/ui${pid}`),
     api(`/api/environments${pid}`), api(`/api/runs${pid}`),
     api('/api/tools/notify-config'), api('/api/tools/field-guide'),
     api(`/api/suites${pid}`), api(`/api/schedules${pid}`), api(`/api/variables${pid}`),
     api(`/api/variables/latest-extracted${pid}`), api(`/api/mock-rules${pid}`),
-    api(`/api/operation-logs${pid}`), api('/api/tools/redis-config'),
-    api('/api/tools/ci-token')])
+    api(`/api/operation-logs${pid}`), api('/api/tools/redis-config')])
   const [kw, at, ct, am] = await Promise.all([
     api(`/api/keywords${pid}`), api(`/api/assertion-templates${pid}`),
     api(`/api/case-templates${pid}`), api(`/api/assertion-methods${pid}`)])
@@ -640,7 +636,7 @@ async function loadLogs() {
   const pid = currentProjectId.value ? `project_id=${currentProjectId.value}&` : ''
   opLogs.value = await api(`/api/operation-logs?${pid}entity_type=${logFilter.value}`)
 }
-// Redis / CI / 备份
+// Redis / 备份
 async function saveRedis() {
   await guard(async () => {
     redisCfg.value = await api('/api/tools/redis-config', { method: 'PUT',
@@ -662,20 +658,6 @@ async function searchRedisKeys() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pattern: redisPattern.value, limit: 50 }) })
     redisMsg.value = r.message; redisKeys.value = r.keys || []
-  })
-}
-async function generateCiToken() {
-  if (!confirm('重新生成会使旧 CI token 立即失效，确定？')) return
-  await guard(async () => {
-    const r = await api('/api/tools/ci-token/generate', { method: 'POST' })
-    ciGenerated.value = r.token; ciToken.value = await api('/api/tools/ci-token')
-  })
-}
-async function revokeCiToken() {
-  if (!confirm('撤销 CI token 后 CI 将无法触发执行，确定？')) return
-  await guard(async () => {
-    await api('/api/tools/ci-token', { method: 'DELETE' })
-    ciGenerated.value = ''; ciToken.value = await api('/api/tools/ci-token')
   })
 }
 async function onBackupFile(e: Event) {
@@ -3126,12 +3108,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'tools'">
       <div class="top"><h1>工具</h1>
-        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Redis / CI 触发 / 模板下载。</div></div>
+        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Redis / 模板下载。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'">通知</button>
         <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'">Mock</button>
         <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'">Redis</button>
-        <button class="chip" :class="{ on: toolTab === 'ci' }" @click="toolTab = 'ci'">CI 触发</button>
         <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'">模板下载</button>
       </div>
       <div class="card c2card" v-if="false">
@@ -3159,14 +3140,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
           <button class="c2icon chev" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
-        <div class="c2item">
-          <div class="c2tile green"><svg viewBox="0 0 24 24"><path :d="ICONS.key" /></svg></div>
-          <div class="c2grow"><span class="c2name">CI 触发</span>
-            <div class="c2meta">POST /api/ci/run · token 脱敏</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'ci' ? '' : 'ci'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolTab === 'ci' ? '' : 'ci'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
           <div class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
@@ -3248,21 +3221,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <td class="mono">{{ k.key }}</td><td class="mut">{{ k.type }}</td>
             <td class="mut">{{ k.ttl }}</td><td class="mono mut">{{ k.value_preview }}</td></tr>
         </table>
-      </div>
-      <div class="card" v-if="ciToken && toolTab === 'ci'"><div class="sect">CI 触发</div>
-        <p class="mut">CI 调用 <code class="mono">POST /api/ci/run</code>，请求头
-          <code class="mono">X-CI-Token: &lt;token&gt;</code>，body
-          <code class="mono">{"suite_id": 套件id}</code>，返回 run_id 后轮询
-          <code class="mono">GET /api/runs/{id}</code>（需登录令牌）。
-          当前令牌：{{ ciToken.configured ? '已生成（' + ciToken.masked + '，' +
-            (ciToken.created_at || '').slice(0,10) + '）' : '未生成' }}</p>
-        <div class="log" v-if="ciGenerated" style="margin-top:10px">{{ ciGenerated }}</div>
-        <p class="mut" v-if="ciGenerated" style="color:var(--warn);margin-top:6px">
-          明文仅本次显示，请立即保存到 CI 密钥配置；重新生成会使旧令牌失效。</p>
-        <div style="margin-top:12px;display:flex;gap:8px">
-          <button class="btn" :disabled="!isGlobalAdmin" @click="generateCiToken">重新生成令牌</button>
-          <button class="btn ghost" :disabled="!isGlobalAdmin || !ciToken.configured"
-            @click="revokeCiToken">撤销</button></div>
       </div>
     </section>
     <section v-if="page === 'keywords'">

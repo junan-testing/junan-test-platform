@@ -1,6 +1,6 @@
 """CORS（开发期前端跨端口）与 Token 认证中间件。
 
-选 Token 而非 Session：前后端分离部署（Vite dev / 静态托管 / CI 调用），
+选 Token 而非 Session：前后端分离部署（Vite dev / 静态托管），
 Authorization: Bearer 免 CSRF 与跨域 Cookie 问题；代价是前端需保管 token，
 故库里只存哈希、登出即撤销、密码修改后旧 token 全部失效。
 Django Admin 仍走 Session 登录。
@@ -10,10 +10,10 @@ import hashlib
 from django.http import JsonResponse
 from django.utils import timezone
 
-# 无需登录的路径前缀：健康检查、登录/首个管理员创建、CI（自带 token 校验）、
+# 无需登录的路径前缀：健康检查、登录/首个管理员创建、
 # 内置 Mock（被测系统调用）、Admin（Session）、静态与前端页面
 PUBLIC_PREFIXES = ("/api/health", "/api/auth/login", "/api/auth/bootstrap",
-                   "/api/auth/status", "/api/ci/run", "/mock/", "/admin/",
+                   "/api/auth/status", "/mock/", "/admin/",
                    "/static/")
 
 
@@ -27,7 +27,7 @@ class CorsMiddleware:
         else:
             response = self.get_response(request)
         response["Access-Control-Allow-Origin"] = "*"
-        response["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-CI-Token"
+        response["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
         response["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, PATCH, OPTIONS"
         return response
 
