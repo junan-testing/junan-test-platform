@@ -250,3 +250,26 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .dark .assertkind.api .assertkindtile{background:#0a2a4a;color:#409cff}
 .dark .assertkind.ui .assertkindtile{background:#2a1450;color:#bf8bff}
 .dark .missingassert{color:#ff453a}
+
+/* 环境与数据库：每环境一张卡，数据源逐行区分，编辑行高亮、表单就近展开 */
+.envcard{padding:14px 16px}
+.envcard.editing{border:2px solid var(--acc)}
+.envhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.dslist{margin:12px 0 0;border-left:none;padding-left:0}
+.dsrowwrap{border:1px solid var(--line);border-radius:12px;margin-bottom:8px;background:var(--panel)}
+.dsrowwrap.editing{border:2px solid var(--acc);box-shadow:0 4px 14px rgba(0,113,227,.15)}
+.dsrow{cursor:pointer;border-bottom:none;border-radius:12px;flex-wrap:wrap}
+.dsrow:hover{background:var(--soft)}
+.dsno{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--soft);color:var(--mut);font-size:12.5px;font-weight:700;flex:none}
+.dsrowwrap.editing .dsno{background:var(--acc);color:#fff}
+.rowactions{display:flex;gap:6px;flex-wrap:wrap;flex:none}
+.rowactions .chip{padding:6px 12px;font-size:13px}
+.chip.dangerchip{color:var(--bad)}
+.envcard .c2form{margin:10px 0 4px}
+.dsrowwrap .c2form{margin:0 10px 10px}
+.c2form.envform-active{border:2px solid var(--acc)}
+.formtitle{color:var(--acc)}
+.dsrowhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.extractrow.active{border:2px solid var(--acc)}
+.extractrow.active .dsno{background:var(--acc);color:#fff}
+@media(max-width:760px){.dslist{margin-left:0}.envhead{align-items:flex-start}}
