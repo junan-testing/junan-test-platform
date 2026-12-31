@@ -80,6 +80,8 @@ STATIC_DIR = Path(os.environ.get("STATIC_DIR", BASE_DIR / "static"))
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # UI 失败/shot 截图落盘目录（与数据库同在 backend/data 下，已 gitignore）
 SCREENSHOT_DIR = Path(os.environ.get("SCREENSHOT_DIR", BASE_DIR / "data" / "screenshots"))
+# Allure 结果/报告落盘目录（run_<id>/allure-results 与 allure-report，已 gitignore）
+ALLURE_DIR = Path(os.environ.get("ALLURE_DIR", BASE_DIR / "data" / "allure"))
 # 内置 Mock 的平台基地址：环境 mock_url 填 builtin 时指向 {此地址}/mock/p/{项目id}/...
 PLATFORM_BASE_URL = os.environ.get("PLATFORM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 

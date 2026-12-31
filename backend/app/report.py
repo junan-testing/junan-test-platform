@@ -1,7 +1,8 @@
 """Standalone HTML run report (downloadable, screenshots embedded).
 
-Allure native format is not generated yet (see README 已知限制）; this HTML
-report is the phase-2 deliverable.
+Allure results/report live in app.allure_report; this HTML report is the
+platform's own single-file report (also the labelled fallback when no
+allure CLI is installed).
 """
 import base64
 import html

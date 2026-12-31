@@ -295,3 +295,9 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .colpick{position:relative}
 .colpickbox{position:absolute;z-index:30;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;min-width:320px;box-shadow:0 8px 28px rgba(0,0,0,.12)}
 @media (max-width:760px){.hintcard{width:min(264px,calc(100vw - 24px))}.sheetwrap.desktop{min-width:1180px}}
+/* 报告页：导出 icon + Allure/分享区（左边框白卡，单色线条与全站统一） */
+.iconbtn{width:38px;height:38px;flex:none;display:inline-grid;place-items:center;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink)}
+.iconbtn:hover{border-color:var(--acc);color:var(--acc)}
+.iconbtn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.sharebox{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:var(--radius);padding:14px 16px;margin:0 0 14px}
+.sharebox input{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px;min-width:0}

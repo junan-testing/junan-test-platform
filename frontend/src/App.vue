@@ -1182,7 +1182,41 @@ async function testNotify(channel = '') {
   } catch (err) { notifyMsg.value = '发送失败：' + String(err) }
   notifyBusy.value = false
 }
-async function openRun(r: AnyObj) { currentRun.value = await api(`/api/reports/${r.id}`); expandedResult.value = null; page.value = 'run' }
+const shareDays = ref<number | null>(7)
+const shareList = ref<AnyObj[]>([])
+const shareUrl = ref('')
+const allureBusy = ref(false)
+async function openRun(r: AnyObj) {
+  currentRun.value = await api(`/api/reports/${r.id}`); expandedResult.value = null
+  shareUrl.value = ''; shareList.value = []
+  try { shareList.value = await api(`/api/reports/${r.id}/shares`) } catch { /* 列表失败不挡报告 */ }
+  page.value = 'run'
+}
+async function generateAllure() {
+  if (!currentRun.value) return
+  allureBusy.value = true
+  try {
+    const r = await api(`/api/reports/${currentRun.value.id}/allure`, { method: 'POST' })
+    currentRun.value.allure = r; toast(r.message, r.generated ? '' : 'error')
+  } catch (err) { toast('生成失败：' + String(err), 'error') }
+  finally { allureBusy.value = false }
+}
+async function createShare() {
+  if (!currentRun.value) return
+  const r = await api(`/api/reports/${currentRun.value.id}/shares`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expires_days: shareDays.value }) })
+  shareUrl.value = r.url
+  shareList.value = await api(`/api/reports/${currentRun.value.id}/shares`)
+  try { await navigator.clipboard.writeText(r.url); toast('分享链接已生成并复制') }
+  catch { toast('分享链接已生成，请手动复制') }
+}
+async function revokeShare(s: AnyObj) {
+  if (!currentRun.value || !await askConfirm('撤销这条分享链接？撤销后打开链接会显示已失效。')) return
+  await api(`/api/reports/${currentRun.value.id}/shares/${s.id}`, { method: 'DELETE' })
+  shareList.value = await api(`/api/reports/${currentRun.value.id}/shares`)
+  toast('分享链接已撤销')
+}
 function assertSummary(c: AnyObj) {
   const check = String(c.fields.check || '').trim()
   const kind = !check ? '无断言' : check.startsWith('{') ? '多重断言' : `单字段：${check}`
@@ -1208,6 +1242,8 @@ const ICONS = {
   key: 'M14.5 9.5a4.5 4.5 0 1 1-4.7 4.7L3 21v-4h4v-4h4l1.2-1.2a4.5 4.5 0 0 1 2.3-2.3zM16 8h.01',
   code: 'M8 6 3 12l5 6M16 6l5 6-5 6',
   chev: 'm9 5 7 7-7 7',
+  download: 'M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
 }
 function blankDs(isDefault = false): AnyObj {
   return { id: null, name: '', purpose: '主库', db_type: 'mysql', host: '',
@@ -2967,7 +3003,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mono">{{ r.duration_ms === null || r.duration_ms === undefined ? '—' : r.duration_ms + ' ms' }}</td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td>
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
-          <td><button class="chip" @click.stop="openRun(r)">看报告</button></td></tr>
+          <td><button class="iconbtn" title="看报告" aria-label="看报告" @click.stop="openRun(r)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg></button></td></tr>
       </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告
         <button class="chip" @click="page = 'api'">去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
@@ -2980,7 +3017,38 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card" v-if="currentRun">
         <h3>{{ currentRun.kind === 'ui' ? 'UI' : '接口' }}执行 #{{ currentRun.id }} 报告
           <span class="mut">· {{ currentRun.env_name }} 环境</span>
-          <button class="btn ghost" style="float:right" @click="download(`/api/runs/${currentRun.id}/report.html`, `run_${currentRun.id}_report.html`)">导出 HTML 报告</button></h3>
+          <span style="float:right;display:inline-flex;gap:8px;align-items:center">
+            <button class="iconbtn" title="导出离线 Allure 单文件 HTML，双击即可打开"
+              aria-label="导出离线 Allure 单文件 HTML"
+              @click="download(`/api/reports/${currentRun.id}/allure-offline.html`, `run_${currentRun.id}_allure_offline.html`)">
+              <svg viewBox="0 0 24 24"><path :d="ICONS.download" /></svg></button>
+            <button class="btn ghost" @click="download(`/api/runs/${currentRun.id}/report.html?masked=1`, `run_${currentRun.id}_report.html`)">导出 HTML 报告</button>
+          </span></h3>
+        <div class="sharebox">
+          <div class="sect" style="margin:0">Allure 与分享</div>
+          <p class="mut" style="margin:6px 0 10px">{{ currentRun.allure?.message || 'Allure 状态未知' }}</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="chip" :disabled="!canWrite || allureBusy" @click="generateAllure">生成 Allure 报告</button>
+            <button class="chip" @click="download(`/api/reports/${currentRun.id}/allure-results.zip`, `run_${currentRun.id}_allure-results.zip`)">下载 allure-results</button>
+            <span class="mut">分享链接有效期</span>
+            <select class="envsel" v-model="shareDays">
+              <option :value="1">1 天</option><option :value="7">7 天</option>
+              <option :value="30">30 天</option><option :value="null">永不过期</option></select>
+            <button class="chip" :disabled="!canWrite" title="免登录只看这一份脱敏报告，可设过期、可撤销" @click="createShare">生成分享链接</button>
+          </div>
+          <div v-if="shareUrl" style="display:flex;gap:8px;margin-top:10px;align-items:center">
+            <input class="mono" readonly :value="shareUrl" style="flex:1" @click="($event.target as HTMLInputElement).select()">
+            <span class="mut">只显示这一次</span></div>
+          <table v-if="shareList.length" style="margin-top:10px">
+            <tr><th>分享链接</th><th>状态</th><th>过期时间</th><th>查看次数</th><th></th></tr>
+            <tr v-for="s in shareList" :key="s.id">
+              <td class="mut">#{{ s.id }} · {{ s.created_by || '—' }}</td>
+              <td><span class="tag" :class="s.state === 'active' ? 'ok' : 'warn'">{{ s.state === 'active' ? '有效' : s.state === 'revoked' ? '已撤销' : '已过期' }}</span></td>
+              <td class="mut">{{ s.expires_at ? s.expires_at.slice(0, 19).replace('T', ' ') : '永不过期' }}</td>
+              <td class="mono">{{ s.view_count }}</td>
+              <td><button class="chip" v-if="s.state === 'active'" :disabled="!canWrite" @click="revokeShare(s)">撤销</button></td></tr>
+          </table>
+        </div>
         <div class="grid" style="grid-template-columns:repeat(5,1fr)">
           <div class="stat"><div class="n">{{ currentRun.pass_rate === null || currentRun.pass_rate === undefined ? '—' : currentRun.pass_rate + '%' }}</div><div class="t">通过率</div></div>
           <div class="stat"><div class="n" style="color:var(--ok)">{{ currentRun.passed }}</div><div class="t">通过</div></div>
@@ -4039,8 +4107,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <table>
           <tr><td>Mock 服务</td><td><span class="tag ok">已实现</span>
             <span class="mut"> 「Mock」页维护规则，/mock/{path} 按规则返回；is_mock 用例 mock_url 填 builtin</span></td></tr>
-          <tr><td>Allure 原生报告</td><td><span class="tag warn">待接</span>
-            <span class="mut"> 当前提供平台 HTML 报告导出（执行详情页）；Allure 格式待接</span></td></tr>
+          <tr><td>Allure 报告</td><td><span class="tag ok">已接</span>
+            <span class="mut"> 执行生成 allure-results；装 allure CLI 后报告页可生成 Allure 报告与离线单文件（--single-file），未装时降级平台单文件并标注</span></td></tr>
           <tr><td>定时任务</td><td><span class="tag ok">已实现</span>
             <span class="mut"> 「套件/定时」页 cron 定时触发套件</span></td></tr>
         </table></div>

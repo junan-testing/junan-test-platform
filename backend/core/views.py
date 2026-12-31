@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from django.conf import settings
@@ -29,6 +29,9 @@ from django.views.decorators.csrf import csrf_exempt
 
 from app.excel_io import (API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook,
                           parse_workbook, template_workbook)
+from app.allure_report import (allure_cli, allure_results_zip,
+                               generate_allure_report, redact_text,
+                               write_allure_results)
 from app.datasources import parse_ds_prefix, preview as ds_preview
 from app.easy_fill import assemble_easy
 from app.field_guide import FIELD_GUIDE
@@ -42,12 +45,14 @@ from app.ui_runner import run_ui_case
 from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase,
                      CaseIdCounter, DataSource,
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
-                     OperationLog, PlatformConfig, Project, ProjectMember, Run,
+                     OperationLog, PlatformConfig, Project, ProjectMember,
+                     ReportShare, Run,
                      AssertionTemplate, Keyword, RunResult, Schedule, Suite,
                      UiCase, UiStep, UserProfile)
 
 User = get_user_model()
 SCREENSHOT_DIR = settings.SCREENSHOT_DIR
+ALLURE_DIR = settings.ALLURE_DIR
 PLATFORM_BASE_URL = settings.PLATFORM_BASE_URL
 
 
@@ -1631,6 +1636,42 @@ def _screenshot_url(run_id, filename):
     return f"/api/runs/{run_id}/screenshots/{filename}" if filename else None
 
 
+def _allure_dirs(run_id):
+    base = ALLURE_DIR / f"run_{run_id}"
+    return base / "allure-results", base / "allure-report"
+
+
+def _shot_reader(run_id):
+    shot_dir = SCREENSHOT_DIR / f"run_{run_id}"
+
+    def read_shot(filename):
+        path = shot_dir / Path(filename).name
+        return path.read_bytes() if path.is_file() else None
+    return read_shot
+
+
+def _ensure_allure_results(run):
+    results = sorted(run.results.all(), key=lambda x: (x.seq or 0, x.id))
+    results_dir, _ = _allure_dirs(run.id)
+    write_allure_results(results_dir, run, results, _shot_reader(run.id))
+    return results, results_dir
+
+
+def allure_status(run):
+    results_dir, report_dir = _allure_dirs(run.id)
+    cli = bool(allure_cli())
+    return {
+        "cli_available": cli,
+        "results_ready": results_dir.is_dir()
+        and any(results_dir.glob("*-result.json")),
+        "report_ready": (report_dir / "index.html").is_file(),
+        "message": ("Allure CLI 可用，可生成 Allure 报告（含 --single-file 离线单文件）"
+                    if cli else
+                    "本机未安装 allure CLI：allure-results 可下载，"
+                    "报告查看/离线导出降级为平台自带单文件 HTML（已标注）"),
+    }
+
+
 def run_out(r):
     if not r:
         return None
@@ -1648,6 +1689,7 @@ def run_out(r):
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "finished_at": r.finished_at.isoformat() if r.finished_at else None,
             "slow_top": slow_top(results) if r.kind != "ui" else [],
+            "allure": allure_status(r),
             "results": [{"id": x.id, "case_uid": x.case_uid, "title": x.title,
                          "status": x.status, "duration_ms": x.duration_ms,
                          "detail": x.detail,
@@ -1770,6 +1812,11 @@ def _finish_run(run, lines, extracted=None):
     lines.extend("通知：" + n for n in notes)
     run.log = "\n".join(lines)
     run.save()
+    try:  # 执行完成即生成 allure-results；失败不影响执行结果本身
+        _ensure_allure_results(run)
+    except Exception as exc:
+        run.log = run.log + f"\nAllure 结果生成失败：{exc}（报告页可重试生成）"
+        run.save(update_fields=["log"])
 
 
 def _extracted_diff(initial, variables):
@@ -2015,18 +2062,41 @@ def report_detail_view(request, run_id):
 
 
 @csrf_exempt
+def _masked_report_copies(run, results):
+    """分享/发领导版：脱敏副本，不动库里原文；通知记录不外发。"""
+    run_copy = copy.copy(run)
+    run_copy.log = redact_text(run.log)
+    run_copy.warning = redact_text(run.warning)
+    run_copy.notification_log = ""
+    run_copy.extracted_vars = {}
+    out = []
+    for x in results:
+        c = copy.copy(x)
+        c.detail = redact_text(x.detail)
+        c.steps = [{**st, "detail": redact_text(st.get("detail"))}
+                   for st in (x.steps or [])]
+        out.append(c)
+    return run_copy, out
+
+
+def _single_file_html(run, results, masked=False, note=""):
+    if masked:
+        run, results = _masked_report_copies(run, results)
+    html_text = build_html_report(run, results, _shot_reader(run.id))
+    if note:  # 降级标注写进文件本身，领导打开也看得见
+        html_text = html_text.replace(
+            "</h1>", f"</h1><p class='warn'>⚠ {note}</p>", 1)
+    return html_text
+
+
 def run_report(request, run_id):
+    """单文件 HTML 导出（截图内嵌，双击打开）；masked=1 为脱敏版发领导。"""
     run, denied = _run_for_read(request, run_id)
     if denied:
         return denied
     results = sorted(run.results.all(), key=lambda x: (x.seq or 0, x.id))
-    shot_dir = SCREENSHOT_DIR / f"run_{run_id}"
-
-    def read_shot(filename):
-        path = shot_dir / Path(filename).name
-        return path.read_bytes() if path.is_file() else None
-
-    response = HttpResponse(build_html_report(run, results, read_shot),
+    masked = request.GET.get("masked") in ("1", "true")
+    response = HttpResponse(_single_file_html(run, results, masked=masked),
                             content_type="text/html; charset=utf-8")
     response["Content-Disposition"] = f'attachment; filename="run_{run_id}_report.html"'
     return response
@@ -2043,6 +2113,183 @@ def run_screenshot(request, run_id, filename):
     if not path.is_file():
         return err("截图不存在", 404)
     return HttpResponse(path.read_bytes(), content_type="image/png")
+
+
+# --- Allure 报告与分享链接 ---------------------------------------------------------
+@csrf_exempt
+def report_allure(request, run_id):
+    """GET 状态 / POST 生成（allure-results + CLI 报告，--single-file 优先）。"""
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    if request.method == "GET":
+        return JsonResponse(allure_status(run))
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    _, denied = resolve_project(request, run.project_id, level=2)
+    if denied:
+        return denied
+    _, results_dir = _ensure_allure_results(run)
+    _, report_dir = _allure_dirs(run.id)
+    ok, single, message = generate_allure_report(results_dir, report_dir)
+    return JsonResponse({**allure_status(run), "generated": ok,
+                         "single_file": single, "message": message})
+
+
+def report_allure_results_zip(request, run_id):
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    results = sorted(run.results.all(), key=lambda x: (x.seq or 0, x.id))
+    response = HttpResponse(
+        allure_results_zip(run, results, _shot_reader(run.id)),
+        content_type="application/zip")
+    response["Content-Disposition"] = \
+        f'attachment; filename="run_{run_id}_allure-results.zip"'
+    return response
+
+
+def report_allure_offline(request, run_id):
+    """导出离线 Allure 单文件 HTML：CLI --single-file 优先；
+    无 CLI/生成失败降级平台单文件 HTML，文件内标注降级。脱敏。"""
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    results, results_dir = _ensure_allure_results(run)
+    _, report_dir = _allure_dirs(run.id)
+    ok, single, message = generate_allure_report(results_dir, report_dir)
+    index = report_dir / "index.html"
+    if ok and single and index.is_file():
+        body = index.read_bytes()
+    elif ok and index.is_file():
+        body = _single_file_html(
+            run, results, masked=True,
+            note="Allure CLI 为旧版不支持 --single-file，本文件为平台单文件报告；"
+                 "Allure 多文件报告已生成，可用 allure-combine 合并单文件。")
+    else:
+        body = _single_file_html(
+            run, results, masked=True,
+            note=f"{message}。本文件为平台自带单文件报告（脱敏）。")
+    response = HttpResponse(body, content_type="text/html; charset=utf-8")
+    response["Content-Disposition"] = \
+        f'attachment; filename="run_{run_id}_allure_offline.html"'
+    return response
+
+
+def report_allure_file(request, run_id, path="index.html"):
+    """托管已生成的 Allure 报告静态文件（登录+项目权限，防路径穿越）。"""
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    _, report_dir = _allure_dirs(run.id)
+    target = (report_dir / path).resolve()
+    if report_dir.resolve() not in target.parents and target != report_dir.resolve():
+        return err("报告文件不存在", 404)
+    if not target.is_file():
+        return err("Allure 报告未生成（先在报告页点「生成 Allure 报告」；"
+                   "无 allure CLI 时用平台自带报告）", 404)
+    types = {".html": "text/html; charset=utf-8",
+             ".js": "application/javascript", ".css": "text/css",
+             ".json": "application/json", ".png": "image/png",
+             ".svg": "image/svg+xml", ".woff": "font/woff",
+             ".woff2": "font/woff2", ".ttf": "font/ttf"}
+    return HttpResponse(target.read_bytes(),
+                        content_type=types.get(target.suffix.lower(),
+                                               "application/octet-stream"))
+
+
+def _share_out(share):
+    now = dj_timezone.now()
+    state = ("revoked" if share.revoked_at else
+             "expired" if share.expires_at and share.expires_at <= now else "active")
+    return {"id": share.id, "run_id": share.run_id, "state": state,
+            "expires_at": share.expires_at.isoformat() if share.expires_at else None,
+            "revoked_at": share.revoked_at.isoformat() if share.revoked_at else None,
+            "view_count": share.view_count,
+            "last_viewed_at": share.last_viewed_at.isoformat()
+            if share.last_viewed_at else None,
+            "created_by": share.created_by.username if share.created_by else "",
+            "created_at": share.created_at.isoformat() if share.created_at else None}
+
+
+@csrf_exempt
+def report_shares(request, run_id):
+    """分享链接管理：GET 列表（不回 token）/ POST 创建（token 只回这一次）。"""
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    if request.method == "GET":
+        return JsonResponse([_share_out(s) for s in
+                             run.shares.order_by("-id")[:50]], safe=False)
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    _, denied = resolve_project(request, run.project_id, level=2)
+    if denied:  # 仅查看不能把报告分享到外网
+        return denied
+    days = body_of(request).get("expires_days", 7)
+    if days is not None and (not isinstance(days, int) or isinstance(days, bool)
+                             or not 1 <= days <= 365):
+        return err("expires_days 应为 1~365 的天数，或 null 表示永不过期", 422)
+    token = secrets.token_urlsafe(32)
+    share = ReportShare.objects.create(
+        run=run, created_by=request.user,
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        expires_at=dj_timezone.now() + timedelta(days=days) if days else None)
+    return JsonResponse({**_share_out(share),
+                         "url": request.build_absolute_uri(f"/share/report/{token}"),
+                         "note": "链接只显示这一次；任何拿到链接的人可免登录看这一份脱敏报告"})
+
+
+@csrf_exempt
+def report_share_revoke(request, run_id, share_id):
+    if request.method != "DELETE":
+        return err("方法不允许", 405)
+    run, denied = _run_for_read(request, run_id)
+    if denied:
+        return denied
+    _, denied = resolve_project(request, run.project_id, level=2)
+    if denied:
+        return denied
+    share = ReportShare.objects.filter(id=share_id, run=run).first()
+    if not share:
+        return err("分享链接不存在", 404)
+    if not share.revoked_at:
+        share.revoked_at = dj_timezone.now()
+        share.save(update_fields=["revoked_at"])
+    return JsonResponse(_share_out(share))
+
+
+def shared_report(request, token):
+    """公开只读分享页：免登录，只看 token 绑定的那一份脱敏报告。
+
+    无效/过期/撤销一律同一种 404，不泄露报告是否存在；内网原访问不变，
+    外网能否打开取决于部署方式（见 docs/报告分享与外网查看.md）。
+    """
+    share = ReportShare.objects.select_related("run").filter(
+        token_hash=hashlib.sha256(token.encode()).hexdigest()).first()
+    now = dj_timezone.now()
+    if (not share or share.revoked_at
+            or (share.expires_at and share.expires_at <= now)):
+        response = HttpResponse(
+            "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'>"
+            "<title>链接已失效</title><body style='font-family:sans-serif;"
+            "max-width:640px;margin:80px auto;padding:0 16px'>"
+            "<h1>链接不存在或已失效</h1><p>请联系分享人重新生成报告链接。</p>"
+            "</body></html>", content_type="text/html; charset=utf-8", status=404)
+    else:
+        run = share.run
+        results = sorted(run.results.all(), key=lambda x: (x.seq or 0, x.id))
+        share.view_count += 1
+        share.last_viewed_at = now
+        share.save(update_fields=["view_count", "last_viewed_at"])
+        response = HttpResponse(
+            _single_file_html(run, results, masked=True,
+                              note="分享版报告（脱敏，只读）"),
+            content_type="text/html; charset=utf-8")
+    response["X-Robots-Tag"] = "noindex, nofollow"
+    response["Cache-Control"] = "no-store"
+    response["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 # --- 执行计划/套件 ----------------------------------------------------------------------

@@ -150,6 +150,24 @@ class RunResult(models.Model):
         db_table = "run_results"
 
 
+class ReportShare(models.Model):
+    """报告只读分享链接：token 只存 SHA-256 哈希（明文只在创建时回一次），
+    一条链接只绑一份报告，可设过期、可撤销；打开不需登录、内容脱敏。"""
+    run = models.ForeignKey(Run, on_delete=models.CASCADE, related_name="shares")
+    token_hash = models.CharField(max_length=128, unique=True, db_index=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                   on_delete=models.SET_NULL,
+                                   related_name="report_shares")
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    view_count = models.IntegerField(default=0)
+    last_viewed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "report_shares"
+
+
 class NotifyConfig(models.Model):
     """Singleton row (id=1): DingTalk / WeCom / email notification config.
     Secrets only ever returned masked by the API."""

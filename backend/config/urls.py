@@ -64,6 +64,18 @@ urlpatterns = [
     path("api/runs/<int:run_id>/screenshots/<str:filename>", views.run_screenshot),
     path("api/reports", views.reports_view),
     path("api/reports/<int:run_id>", views.report_detail_view),
+    path("api/reports/<int:run_id>/allure", views.report_allure),
+    path("api/reports/<int:run_id>/allure-results.zip",
+         views.report_allure_results_zip),
+    path("api/reports/<int:run_id>/allure-offline.html",
+         views.report_allure_offline),
+    re_path(r"^api/reports/(?P<run_id>\d+)/allure-report/(?P<path>.*)$",
+            views.report_allure_file),
+    path("api/reports/<int:run_id>/shares", views.report_shares),
+    path("api/reports/<int:run_id>/shares/<int:share_id>",
+         views.report_share_revoke),
+    # 报告分享页：免登录只读，token 绑单份报告（脱敏/可过期/可撤销）
+    path("share/report/<str:token>", views.shared_report),
     # 套件/定时/变量/Mock/备份/日志
     path("api/suites", views.suites_view),
     path("api/suites/<int:suite_id>", views.suite_detail),
