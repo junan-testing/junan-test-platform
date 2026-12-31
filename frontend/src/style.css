@@ -59,3 +59,26 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 
 .loginwrap{min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);padding:20px}
 .logincard{width:min(400px,100%);padding:28px}
+
+/* C2 分组列表（工具/数据库环境增删改，Iconsax Linear） */
+.c2card{padding:8px 18px 14px}
+.c2group{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--mut);margin:14px 0 4px}
+.c2line{flex:1;height:1px;background:var(--line)}
+.c2item{display:flex;align-items:center;gap:12px;padding:12px 4px;border-bottom:1px solid var(--line)}
+.c2tile{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none}
+.c2tile svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.c2tile.blue{background:#e8f4ff;color:#0071e3}.c2tile.teal{background:#e5f7f5;color:#008075}
+.c2tile.orange{background:#fff2e5;color:#c93400}.c2tile.purple{background:#f3eaff;color:#7d2ae8}
+.c2tile.pink{background:#ffeef4;color:#d30f45}.c2tile.green{background:#e6f7ec;color:#248a3d}
+.dark .c2tile.blue{background:#0a2a4a}.dark .c2tile.teal{background:#06302c}
+.dark .c2tile.orange{background:#3a1e08}.dark .c2tile.purple{background:#2a1450}
+.dark .c2tile.pink{background:#3d0a1e}.dark .c2tile.green{background:#0a2e16}
+.c2grow{flex:1;min-width:0}.c2name{font-weight:600;font-size:14px}
+.c2meta{color:var(--mut);font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c2icon{width:32px;height:32px;border-radius:50%;background:var(--soft);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.c2icon svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.c2icon.edit{color:#0071e3}.c2icon.del{color:#ff3b30}.c2icon.test{color:#34c759}
+.c2icon.chev{color:#c7c7cc;background:transparent}.c2icon:disabled{opacity:.4;cursor:default}
+.c2add{display:flex;align-items:center;gap:12px;color:var(--acc);font-size:14px;font-weight:500;padding:12px 4px;width:100%;text-align:left}
+.c2add:disabled{opacity:.4;cursor:default}
+.c2form{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px;background:var(--soft)}

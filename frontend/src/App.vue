@@ -28,7 +28,6 @@ const message = ref('')
 const keywordGroups = ref<AnyObj[]>([])
 const keywordTotal = ref(0)
 const keywordNames = computed(() => keywordGroups.value.flatMap(g => g.keywords.map((k: AnyObj) => k.name)))
-const dbEdit = ref<AnyObj | null>(null)
 const dbTestResult = ref<Record<number, AnyObj>>({})
 const debugResult = ref<AnyObj | null>(null)
 const debugBusy = ref(false)
@@ -580,29 +579,52 @@ function assertSummary(c: AnyObj) {
   const kind = !check ? '无断言' : check.startsWith('{') ? '多重断言' : `单字段：${check}`
   return { kind, sql: !!String(c.fields.sql_check || '').trim() }
 }
-function editDb(e: AnyObj) { dbEdit.value = { ...e, db_password: e.db_password ? '******' : '' } }
-async function saveDb() {
-  const e = dbEdit.value!
-  await api('/api/environments', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(pidBody(e)) })
-  message.value = `环境 ${e.name} 数据库配置已保存`; dbEdit.value = null; await loadAll()
-}
 async function testDb(e: AnyObj) {
   dbTestResult.value[e.id] = { ok: null, message: '连接中…' }
   try { dbTestResult.value[e.id] = await api(`/api/environments/${e.id}/db-test`, { method: 'POST' }) }
   catch (err) { dbTestResult.value[e.id] = { ok: false, message: String(err) } }
 }
-const envForm = ref<AnyObj>({ name: '', base_url: '', mock_url: '', db_host: '', db_port: 3306, db_name: '', db_user: '', db_password: '' })
-async function deleteEnv(e: AnyObj) {
-  if (!confirm(`删除环境 ${e.name}？`)) return
+// C2 分组列表：环境增删改（新增/编辑共用展开表单，删除二次确认）
+const envEdit = ref<AnyObj | null>(null)
+const toolOpen = ref('')
+const ENV_TILES = ['blue', 'teal', 'purple', 'orange', 'pink', 'green']
+const ICONS = {
+  db: 'M12 2.5c4.1 0 7.5 1.3 7.5 3s-3.4 3-7.5 3-7.5-1.3-7.5-3 3.4-3 7.5-3zM4.5 5.5v13c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-13M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3',
+  server: 'M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM7 7.5h.01M7 16.5h.01',
+  bolt: 'M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z',
+  edit: 'M16.9 4.1a2.1 2.1 0 0 1 3 3L8 19l-4 1 1-4L16.9 4.1z',
+  trash: 'M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0-1 13a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1L6 7',
+  plus: 'M12 5v14M5 12h14',
+  bell: 'M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9M10 20a2.2 2.2 0 0 0 4 0',
+  cube: 'M12 3 21 8v8l-9 5-9-5V8l9-5zM3 8l9 5 9-5M12 13v8',
+  key: 'M14.5 9.5a4.5 4.5 0 1 1-4.7 4.7L3 21v-4h4v-4h4l1.2-1.2a4.5 4.5 0 0 1 2.3-2.3zM16 8h.01',
+  code: 'M8 6 3 12l5 6M16 6l5 6-5 6',
+  chev: 'm9 5 7 7-7 7',
+}
+function newEnv() {
+  envEdit.value = { id: null, name: '', base_url: '', mock_url: '', db_host: '',
+    db_port: 3306, db_name: '', db_user: '', db_password: '' }
+}
+function editEnv(e: AnyObj) {
+  envEdit.value = { ...e, db_password: e.db_password ? '******' : '' }
+}
+async function saveEnvEdit() {
+  const e = envEdit.value!
   await guard(async () => {
-    await api(`/api/environments/${e.id}`, { method: 'DELETE' }); await loadAll()
+    if (e.id) await api(`/api/environments/${e.id}`, { method: 'PUT',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(e) })
+    else await api('/api/environments', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody(e)) })
+    message.value = `环境 ${e.name} 已保存`; envEdit.value = null; await loadAll()
   })
 }
-async function saveEnv() {
-  await api('/api/environments', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(pidBody(envForm.value)) })
-  message.value = '环境已保存'; await loadAll()
+async function deleteEnv(e: AnyObj) {
+  if (!confirm(`删除环境 ${e.name}？删除后不可恢复。`)) return
+  await guard(async () => {
+    await api(`/api/environments/${e.id}`, { method: 'DELETE' })
+    message.value = `环境 ${e.name} 已删除`; await loadAll()
+  })
 }
 const nav = [
   { key: 'dash', label: '工作台', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z' },
@@ -948,59 +970,89 @@ const nav = [
     </section>
 
     <section v-if="page === 'env'">
-      <div class="top"><h1>环境</h1><div class="sub">密钥只存平台配置，接口返回时脱敏，不写入用例与 Excel。通知配置在「工具」页。</div></div>
-      <div class="card" style="padding:4px 6px"><table>
-        <tr><th>名称</th><th>base_url</th><th>mock_url</th><th>数据库</th><th>密码</th><th></th></tr>
-        <tr v-for="e in envs" :key="e.id"><td><b>{{ e.name }}</b></td>
-          <td class="mono mut">{{ e.base_url }}</td><td class="mono mut">{{ e.mock_url || '—' }}</td>
-          <td class="mono mut">{{ e.db_host }}:{{ e.db_port }}/{{ e.db_name }}</td>
-          <td class="mono mut">{{ e.db_password || '未配置' }}</td>
-          <td><button class="chip" :disabled="!canWrite"
-            @click="deleteEnv(e)">删除</button></td></tr>
-      </table></div>
-      <div class="card"><div class="sect">新增 / 更新环境</div>
-        <div class="form">
-          <div class="field"><label>名称</label><input v-model="envForm.name" placeholder="test"></div>
-          <div class="field"><label>base_url</label><input class="mono" v-model="envForm.base_url"></div>
-          <div class="field"><label>mock_url（填 builtin 指向平台内建 Mock 服务）</label>
-            <input class="mono" v-model="envForm.mock_url" placeholder="builtin 或 https://mock.example.com">
-            <button class="chip" style="margin-top:6px" @click="envForm.mock_url = 'builtin'">填入 builtin</button></div>
-          <div class="field"><label>数据库主机</label><input v-model="envForm.db_host"></div>
-          <div class="field"><label>数据库名</label><input v-model="envForm.db_name"></div>
-          <div class="field"><label>数据库用户</label><input v-model="envForm.db_user"></div>
-          <div class="field"><label>数据库密码</label><input type="password" v-model="envForm.db_password"></div>
+      <div class="top"><h1>环境</h1><div class="sub">环境与数据库配置增删改；密钥脱敏显示（****** 表示不修改），不写入用例与 Excel。</div></div>
+      <div class="card c2card">
+        <div class="c2group">环境与数据库<span class="c2line"></span></div>
+        <div class="c2item" v-for="(e, i) in envs" :key="e.id">
+          <div class="c2tile" :class="ENV_TILES[i % ENV_TILES.length]">
+            <svg viewBox="0 0 24 24"><path :d="i % 2 ? ICONS.server : ICONS.db" /></svg></div>
+          <div class="c2grow"><span class="c2name">{{ e.name }} 环境</span>
+            <span class="tag ok" v-if="e.name === envName">当前</span>
+            <div class="c2meta">{{ e.base_url || '未配置 base_url' }} · {{ e.db_host || '未配置数据库' }}<template v-if="e.db_host">:{{ e.db_port }}/{{ e.db_name }}</template>
+              <template v-if="dbTestResult[e.id]"> · {{ dbTestResult[e.id].message }}</template></div></div>
+          <button class="c2icon test" title="测试连接" @click="testDb(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></button>
+          <button class="c2icon edit" title="编辑" :disabled="!canWrite" @click="editEnv(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon del" title="删除" :disabled="!canWrite" @click="deleteEnv(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.trash" /></svg></button>
         </div>
-        <div style="margin-top:14px"><button class="btn" @click="saveEnv">保存环境</button></div>
+        <p class="mut" v-if="!envs.length" style="padding:12px 4px">暂无环境，点下方新增。</p>
+        <button class="c2add" :disabled="!canWrite" @click="newEnv">
+          <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
+        <div class="c2form" v-if="envEdit">
+          <div class="sect">{{ envEdit.id ? '编辑环境 · ' + envEdit.name : '新增环境' }}</div>
+          <div class="form">
+            <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test"></div>
+            <div class="field"><label>接口地址 base_url</label><input class="mono" v-model="envEdit.base_url"></div>
+            <div class="field"><label>数据库主机</label><input class="mono" v-model="envEdit.db_host"></div>
+            <div class="field"><label>端口</label><input type="number" v-model.number="envEdit.db_port"></div>
+            <div class="field"><label>库名</label><input v-model="envEdit.db_name"></div>
+            <div class="field"><label>用户名</label><input v-model="envEdit.db_user"></div>
+            <div class="field"><label>密码（****** 表示不修改）</label>
+              <input type="password" v-model="envEdit.db_password"></div>
+            <div class="field"><label>Mock 地址（填 builtin 指向内建 Mock）</label>
+              <input class="mono" v-model="envEdit.mock_url" placeholder="builtin 或 https://mock.example.com"></div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:8px">
+            <button class="btn" @click="saveEnvEdit">保存</button>
+            <button class="btn ghost" @click="envEdit = null">取消</button></div>
+          <p class="mut" style="margin-top:8px">删除二次确认；被套件/定时引用的环境删除时后端会拦截并提示影响。</p>
+        </div>
       </div>
     </section>
 
     <section v-if="page === 'db'">
       <div class="top"><h1>数据库</h1>
-        <div class="sub">各环境 MySQL 配置，密码脱敏显示；「测试连接」由后端实际连接验证（超时 5 秒），失败如实报错。SQL 断言/提取执行时使用此配置连接数据库；未配置或连接失败时用例如实标记失败。</div></div>
-      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>环境</th><th>主机 host</th><th>端口</th><th>库名</th><th>用户</th><th>密码</th><th>连接测试</th><th></th></tr>
-        <tr v-for="e in envs" :key="e.id"><td><b>{{ e.name }}</b></td>
-          <td class="mono mut">{{ e.db_host || '未配置' }}</td><td class="mono mut">{{ e.db_port }}</td>
-          <td class="mono mut">{{ e.db_name || '—' }}</td><td class="mono mut">{{ e.db_user || '—' }}</td>
-          <td class="mono mut">{{ e.db_password || '未配置' }}</td>
-          <td><span v-if="dbTestResult[e.id]" class="tag" :class="dbTestResult[e.id].ok === null ? 'warn' : dbTestResult[e.id].ok ? 'ok' : 'bad'">
-            {{ dbTestResult[e.id].message }}</span><span v-else class="mut">未测试</span></td>
-          <td style="white-space:nowrap"><button class="chip" @click="testDb(e)">测试连接</button>
-            <button class="chip" @click="editDb(e)">编辑</button></td></tr>
-      </table><p class="mut" v-if="!envs.length" style="padding:12px">暂无环境，先到「环境」页新增。</p></div>
-      <div class="card" v-if="dbEdit">
-        <div class="sect">编辑数据库配置 · {{ dbEdit.name }} 环境</div>
-        <div class="form">
-          <div class="field"><label>主机 db_host</label><input class="mono" v-model="dbEdit.db_host"></div>
-          <div class="field"><label>端口 db_port</label><input type="number" v-model.number="dbEdit.db_port"></div>
-          <div class="field"><label>库名 db_name</label><input v-model="dbEdit.db_name"></div>
-          <div class="field"><label>用户 db_user</label><input v-model="dbEdit.db_user"></div>
-          <div class="field"><label>密码 db_password（****** 表示不修改）</label>
-            <input type="password" v-model="dbEdit.db_password"></div>
+        <div class="sub">各环境 MySQL 配置增删改，密码脱敏；闪电图标测试连接（后端实际连接，超时 5 秒），失败如实报错。SQL 断言/提取执行时使用此配置。</div></div>
+      <div class="card c2card">
+        <div class="c2group">环境与数据库<span class="c2line"></span></div>
+        <div class="c2item" v-for="(e, i) in envs" :key="e.id">
+          <div class="c2tile" :class="ENV_TILES[i % ENV_TILES.length]">
+            <svg viewBox="0 0 24 24"><path :d="i % 2 ? ICONS.server : ICONS.db" /></svg></div>
+          <div class="c2grow"><span class="c2name">{{ e.name }} 环境</span>
+            <span class="tag ok" v-if="e.name === envName">当前</span>
+            <div class="c2meta">{{ e.base_url || '未配置 base_url' }} · {{ e.db_host || '未配置数据库' }}<template v-if="e.db_host">:{{ e.db_port }}/{{ e.db_name }}</template>
+              <template v-if="dbTestResult[e.id]"> · {{ dbTestResult[e.id].message }}</template></div></div>
+          <button class="c2icon test" title="测试连接" @click="testDb(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></button>
+          <button class="c2icon edit" title="编辑" :disabled="!canWrite" @click="editEnv(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon del" title="删除" :disabled="!canWrite" @click="deleteEnv(e)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.trash" /></svg></button>
         </div>
-        <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveDb">保存</button>
-          <button class="btn ghost" @click="dbEdit = null">取消</button></div>
+        <p class="mut" v-if="!envs.length" style="padding:12px 4px">暂无环境，点下方新增。</p>
+        <button class="c2add" :disabled="!canWrite" @click="newEnv">
+          <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
+        <div class="c2form" v-if="envEdit">
+          <div class="sect">{{ envEdit.id ? '编辑环境 · ' + envEdit.name : '新增环境' }}</div>
+          <div class="form">
+            <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test"></div>
+            <div class="field"><label>接口地址 base_url</label><input class="mono" v-model="envEdit.base_url"></div>
+            <div class="field"><label>数据库主机</label><input class="mono" v-model="envEdit.db_host"></div>
+            <div class="field"><label>端口</label><input type="number" v-model.number="envEdit.db_port"></div>
+            <div class="field"><label>库名</label><input v-model="envEdit.db_name"></div>
+            <div class="field"><label>用户名</label><input v-model="envEdit.db_user"></div>
+            <div class="field"><label>密码（****** 表示不修改）</label>
+              <input type="password" v-model="envEdit.db_password"></div>
+            <div class="field"><label>Mock 地址（填 builtin 指向内建 Mock）</label>
+              <input class="mono" v-model="envEdit.mock_url" placeholder="builtin 或 https://mock.example.com"></div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:8px">
+            <button class="btn" @click="saveEnvEdit">保存</button>
+            <button class="btn ghost" @click="envEdit = null">取消</button></div>
+          <p class="mut" style="margin-top:8px">删除二次确认；被套件/定时引用的环境删除时后端会拦截并提示影响。</p>
+        </div>
       </div>
     </section>
 
@@ -1306,8 +1358,49 @@ const nav = [
 
     <section v-if="page === 'tools'">
       <div class="top"><h1>工具</h1>
-        <div class="sub">通知配置、UI 关键字、Excel 模板与平台工具状态；未实现的能力如实标注。</div></div>
-      <div class="card" v-if="notify"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
+        <div class="sub">工具配置增删改；点编辑图标展开对应配置，未实现的能力如实标注。</div></div>
+      <div class="card c2card">
+        <div class="c2group">工具配置<span class="c2line"></span></div>
+        <div class="c2item">
+          <div class="c2tile orange"><svg viewBox="0 0 24 24"><path :d="ICONS.bell" /></svg></div>
+          <div class="c2grow"><span class="c2name">通知 · 钉钉/企微/邮件</span>
+            <div class="c2meta">webhook 脱敏 · 执行完自动发送</div></div>
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'notify' ? '' : 'notify'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon chev" @click="toolOpen = toolOpen === 'notify' ? '' : 'notify'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
+        <div class="c2item">
+          <div class="c2tile purple"><svg viewBox="0 0 24 24"><path :d="ICONS.cube" /></svg></div>
+          <div class="c2grow"><span class="c2name">Mock 规则</span>
+            <div class="c2meta">内置 /mock/{path} · 规则增删改（{{ mockRules.length }} 条）</div></div>
+          <button class="c2icon edit" title="编辑" @click="page = 'mock'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon chev" @click="page = 'mock'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
+        <div class="c2item">
+          <div class="c2tile pink"><svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></div>
+          <div class="c2grow"><span class="c2name">Redis 工具</span>
+            <div class="c2meta">连接配置 · 测试连接 · key 查看</div></div>
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'redis' ? '' : 'redis'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon chev" @click="toolOpen = toolOpen === 'redis' ? '' : 'redis'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
+        <div class="c2item">
+          <div class="c2tile green"><svg viewBox="0 0 24 24"><path :d="ICONS.key" /></svg></div>
+          <div class="c2grow"><span class="c2name">CI 触发</span>
+            <div class="c2meta">POST /api/ci/run · token 脱敏</div></div>
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'ci' ? '' : 'ci'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+          <button class="c2icon chev" @click="toolOpen = toolOpen === 'ci' ? '' : 'ci'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
+        <div class="c2item">
+          <div class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
+          <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywordTotal }}</span>
+            <div class="c2meta">基础/断言/业务分组 · Excel 模板下载</div></div>
+          <button class="c2icon chev" @click="toolOpen = toolOpen === 'keywords' ? '' : 'keywords'">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
+      </div>
+      <div class="card" v-if="notify && toolOpen === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
         <p class="mut" style="margin-bottom:12px">钉钉 / 企业微信 webhook 与邮件 SMTP。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。</p>
         <div class="sect" style="font-size:13.5px">钉钉
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.dingtalk_enabled"> 启用</label></div>
@@ -1344,18 +1437,18 @@ const nav = [
         </div>
         <p class="mut" v-if="notifyMsg" style="margin-top:8px">{{ notifyMsg }}</p>
       </div>
-      <div class="card"><div class="sect">Excel 模板下载</div>
+      <div class="card" v-if="toolOpen === 'keywords'"><div class="sect">Excel 模板下载</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">接口用例模板（22 列）</button>
           <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">UI 用例模板（12 列）</button></div>
         <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入 Excel」即可。</p></div>
-      <div class="card"><div class="sect">UI 关键字清单（共 {{ keywordTotal }} 个）</div>
+      <div class="card" v-if="toolOpen === 'keywords'"><div class="sect">UI 关键字清单（共 {{ keywordTotal }} 个）</div>
         <div v-for="g in keywordGroups" :key="g.group" style="margin-bottom:14px">
           <div class="sect" style="font-size:13.5px">{{ g.group }}（{{ g.keywords.length }}）</div>
           <table><tr v-for="k in g.keywords" :key="k.name">
             <td class="mono" style="width:240px">{{ k.name }}</td><td class="mut">{{ k.description }}</td></tr></table>
         </div></div>
-      <div class="card" v-if="redisCfg"><div class="sect">Redis 工具</div>
+      <div class="card" v-if="redisCfg && toolOpen === 'redis'"><div class="sect">Redis 工具</div>
         <p class="mut" style="margin-bottom:12px">连接配置与简单 key 查看（SCAN 匹配，上限 50 条展示）。配置保存需管理员，密码脱敏。</p>
         <div class="form">
           <div class="field"><label>主机</label><input class="mono" v-model="redisCfg.redis_host" placeholder="127.0.0.1"></div>
@@ -1379,7 +1472,7 @@ const nav = [
             <td class="mut">{{ k.ttl }}</td><td class="mono mut">{{ k.value_preview }}</td></tr>
         </table>
       </div>
-      <div class="card" v-if="ciToken"><div class="sect">CI 触发</div>
+      <div class="card" v-if="ciToken && toolOpen === 'ci'"><div class="sect">CI 触发</div>
         <p class="mut">CI 调用 <code class="mono">POST /api/ci/run</code>，请求头
           <code class="mono">X-CI-Token: &lt;token&gt;</code>，body
           <code class="mono">{"suite_id": 套件id}</code>，返回 run_id 后轮询

@@ -920,6 +920,16 @@ def environment_detail(request, env_id):
                actor=actor_of(request))
         return JsonResponse(env_out(e))
     if request.method == "DELETE":
+        # 被套件（env_name 引用）/其定时任务引用的环境不直接删，提示影响
+        suites = Suite.objects.filter(project_id=e.project_id,
+                                      env_name=e.name).order_by("id")
+        if suites.exists():
+            names = "、".join(s.name for s in suites)
+            sched_count = Schedule.objects.filter(suite__in=suites).count()
+            detail = f"环境 {e.name} 被套件「{names}」引用"
+            if sched_count:
+                detail += f"，含 {sched_count} 个定时任务"
+            return err(detail + "，请先修改套件环境或删除套件后再删环境", 409)
         op_log(e.project_id, "environment", e.id, e.name, "delete",
                actor=actor_of(request))
         e.delete()
