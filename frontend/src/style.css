@@ -50,7 +50,7 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .modal{background:var(--panel);color:var(--ink);border-radius:20px;max-width:620px;width:100%;padding:22px;max-height:88vh;overflow:auto}
 .drop{border:1.5px dashed var(--line);border-radius:var(--radius);padding:26px;text-align:center;color:var(--mut);margin:14px 0;background:var(--soft);cursor:pointer}
 .envsel{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 12px}
-@media(max-width:760px){.nav{width:132px;padding:14px 8px}.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
+@media(max-width:760px){.nav{width:140px;padding:14px 8px}.navgroup{gap:7px;padding:13px 4px 4px}.c2tile.navtile{width:26px;height:26px;border-radius:8px}.c2tile.navtile svg{width:15px;height:15px}.nav button.navitem{padding-left:37px;font-size:13px}.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
 .helpbtn{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:11px;line-height:1;vertical-align:middle;margin-left:2px;background:var(--panel)}
 .helpbtn:hover{color:var(--acc);border-color:var(--acc)}
 .fieldhelp{position:relative}
@@ -86,9 +86,13 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .c2form{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px;background:var(--soft)}
 
 /* 傻瓜式填写整包：分组导航/向导/多行/变量状态/影响清单 */
-.navgroup{display:flex;gap:10px;align-items:center;font-size:13px;color:var(--ink);padding:14px 10px 4px;font-weight:700}
-.navgroup svg{width:18px;height:18px;flex:none;color:var(--mut)}
-.nav button.navitem{padding-left:38px}
+.navgroup{display:flex;gap:9px;align-items:center;font-size:12px;letter-spacing:.05em;color:var(--mut);padding:15px 8px 5px;font-weight:700}
+.c2tile.navtile{width:30px;height:30px;border-radius:9px}
+.c2tile.navtile svg{width:17px;height:17px}
+.c2tile.gray{background:#ececf0;color:#424245}.dark .c2tile.gray{background:#2c2c2e;color:#d1d1d6}
+.nav button.navitem{padding:8px 10px 8px 47px;font-size:13.5px}
+.nav button.navitem:hover{background:var(--soft)}
+.nav button.navitem.on{background:var(--acc);color:#fff;font-weight:700;box-shadow:0 2px 8px rgba(0,113,227,.35)}
 .wizardsteps{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}
 .wizardsteps button{flex:1;min-width:140px;text-align:center;padding:9px 6px;border-radius:10px;background:var(--soft);color:var(--mut);font-size:13px}
 .wizardsteps button.on{background:var(--acc);color:#fff;font-weight:700;box-shadow:0 2px 8px rgba(0,113,227,.35)}

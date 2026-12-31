@@ -1704,27 +1704,27 @@ function stepUnusedNote(name: string) {
   return ''
 }
 
-// 导航：大分类带 icon、小分类纯文字，全部默认展开不折叠
+// 导航 C 版：大分类 C2 彩色柔和底图标瓷砖+小字标题，小分类纯文字缩进无 icon，默认全展开
 const navGroups = [
-  { group: '', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', items: [
-    { key: 'dash', label: '工作台' } ] },
-  { group: '用例', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6', items: [
+  { group: '工作台', color: 'blue', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', items: [
+    { key: 'dash', label: '概览' } ] },
+  { group: '用例', color: 'purple', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6', items: [
     { key: 'api', label: '接口用例' },
     { key: 'ui', label: 'UI 用例' } ] },
-  { group: '执行', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z', items: [
+  { group: '执行', color: 'orange', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z', items: [
     { key: 'run', label: '执行记录' },
     { key: 'suites', label: '套件' },
     { key: 'schedules', label: '定时任务' } ] },
-  { group: '数据', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
+  { group: '数据', color: 'pink', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
     { key: 'vars', label: '变量管理' },
     { key: 'assertTemplates', label: '断言管理' },
     { key: 'keywords', label: '关键字' },
     { key: 'caseTemplates', label: '用例模板' } ] },
-  { group: '环境', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
+  { group: '环境', color: 'teal', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
     { key: 'env', label: '环境与数据库' } ] },
-  { group: '工具', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z', items: [
+  { group: '工具', color: 'green', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z', items: [
     { key: 'tools', label: '工具' } ] },
-  { group: '系统', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5', items: [
+  { group: '系统', color: 'gray', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5', items: [
     { key: 'users', label: '用户与成员' },
     { key: 'logs', label: '操作日志' },
     { key: 'backup', label: '备份恢复' },
@@ -1925,19 +1925,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </select>
     <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[myRole] || '—' }}</div>
     <template v-for="g in navGroups" :key="g.group">
-      <button v-if="!g.group" v-for="n in g.items" :key="n.key" :class="{ on: page === n.key }" @click="page = n.key">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="g.icon" /></svg>
+      <div class="navgroup">
+        <span class="c2tile navtile" :class="g.color">
+          <svg viewBox="0 0 24 24"><path :d="g.icon" /></svg>
+        </span>
+        <span>{{ g.group }}</span>
+      </div>
+      <button v-for="n in g.items" :key="n.key" class="navitem" :class="{ on: page === n.key }" @click="page = n.key">
         <span>{{ n.label }}</span>
       </button>
-      <template v-else>
-        <div class="navgroup">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="g.icon" /></svg>
-          <span>{{ g.group }}</span>
-        </div>
-        <button v-for="n in g.items" :key="n.key" class="navitem" :class="{ on: page === n.key }" @click="page = n.key">
-          <span>{{ n.label }}</span>
-        </button>
-      </template>
     </template>
     <button @click="dark = !dark"><span>{{ dark ? '浅色模式' : '深色模式' }}</span></button>
     <div class="foot">{{ currentUser?.username }} · {{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[currentUser?.role] || '' }}<br>
