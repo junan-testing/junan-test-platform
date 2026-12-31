@@ -873,7 +873,6 @@ async function testDb(e: AnyObj) {
 // C2 分组列表：环境增删改（新增/编辑共用展开表单，删除二次确认）
 const envEdit = ref<AnyObj | null>(null)
 const toolOpen = ref('')
-const ENV_TILES = ['blue', 'teal', 'purple', 'orange', 'pink', 'green']
 const ICONS = {
   db: 'M12 2.5c4.1 0 7.5 1.3 7.5 3s-3.4 3-7.5 3-7.5-1.3-7.5-3 3.4-3 7.5-3zM4.5 5.5v13c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-13M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3',
   server: 'M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 15a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM7 7.5h.01M7 16.5h.01',
@@ -1624,26 +1623,26 @@ function stepUnusedNote(name: string) {
   return ''
 }
 
-// 导航 C 版：大分类 C2 彩色柔和底图标瓷砖+小字标题，小分类纯文字缩进无 icon，默认全展开
+// 导航：大分类单色 Iconsax Linear 线条 icon+小字标题（无彩色瓷砖），小分类纯文字缩进无 icon，默认全展开
 const navGroups = [
-  { group: '工作台', color: 'blue', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', items: [
+  { group: '工作台', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', items: [
     { key: 'dash', label: '概览' } ] },
-  { group: '用例', color: 'purple', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6', items: [
+  { group: '用例', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6', items: [
     { key: 'api', label: '接口用例' },
     { key: 'ui', label: 'UI 用例' } ] },
-  { group: '执行', color: 'orange', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z', items: [
+  { group: '执行', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z', items: [
     { key: 'run', label: '执行记录' },
     { key: 'suites', label: '套件' },
     { key: 'schedules', label: '定时任务' } ] },
-  { group: '数据', color: 'pink', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
+  { group: '数据', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
     { key: 'vars', label: '变量管理' },
     { key: 'keywords', label: '关键字' },
     { key: 'caseTemplates', label: '用例模板' } ] },
-  { group: '环境', color: 'teal', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
+  { group: '环境', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
     { key: 'env', label: '环境与数据库' } ] },
-  { group: '工具', color: 'green', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z', items: [
+  { group: '工具', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z', items: [
     { key: 'tools', label: '工具' } ] },
-  { group: '系统', color: 'gray', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5', items: [
+  { group: '系统', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5', items: [
     { key: 'users', label: '用户与成员' },
     { key: 'logs', label: '操作日志' },
     { key: 'backup', label: '备份恢复' },
@@ -1844,7 +1843,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[myRole] || '—' }}</div>
     <template v-for="g in navGroups" :key="g.group">
       <div class="navgroup">
-        <span class="c2tile navtile" :class="g.color">
+        <span class="navicon" :class="{ on: g.items.some(n => n.key === page) }">
           <svg viewBox="0 0 24 24"><path :d="g.icon" /></svg>
         </span>
         <span>{{ g.group }}</span>
@@ -1875,24 +1874,24 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="grid">
         <div class="card stat blue clickcard" role="button" tabindex="0" title="进入接口用例"
-          @click="goPage('api')" @keydown="cardKey($event, () => goPage('api'))"><div class="c2tile blue"><svg viewBox="0 0 24 24"><path d="m9 9-5 3 5 3M15 9l5 3-5 3"/></svg></div>
+          @click="goPage('api')" @keydown="cardKey($event, () => goPage('api'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="m9 9-5 3 5 3M15 9l5 3-5 3"/></svg></div>
           <div><div class="n">{{ dash.api_cases ?? 0 }}</div><div class="t">接口用例</div></div></div>
         <div class="card stat purple clickcard" role="button" tabindex="0" title="进入 UI 用例"
-          @click="goPage('ui')" @keydown="cardKey($event, () => goPage('ui'))"><div class="c2tile purple"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
+          @click="goPage('ui')" @keydown="cardKey($event, () => goPage('ui'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
           <div><div class="n">{{ dash.ui_cases ?? 0 }}</div><div class="t">UI 用例 · {{ dash.ui_steps ?? 0 }} 步</div></div></div>
         <div class="card stat green clickcard" role="button" tabindex="0" title="进入执行记录"
-          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile green"><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg></div>
+          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg></div>
           <div><div class="n">{{ passRate }}</div><div class="t">最近一次通过率</div>
           <div class="mut" v-if="latest">{{ latest.passed }} 通过 · {{ latest.failed }} 失败 · {{ latest.skipped }} 跳过</div>
           <div class="mut" v-else>还没有执行记录</div></div></div>
         <div class="card stat orange clickcard" role="button" tabindex="0" title="进入执行记录"
-          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile orange"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></div>
+          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></div>
           <div><div class="n">{{ runs.length }}</div><div class="t">执行记录</div></div></div>
         <div class="card stat teal clickcard" role="button" tabindex="0" title="进入环境与数据库"
-          @click="goPage('env')" @keydown="cardKey($event, () => goPage('env'))"><div class="c2tile teal"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/></svg></div>
+          @click="goPage('env')" @keydown="cardKey($event, () => goPage('env'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/></svg></div>
           <div><div class="n">{{ dash.environments ?? envs.length }}</div><div class="t">环境</div></div></div>
         <div class="card stat pink clickcard" role="button" tabindex="0" title="进入变量管理"
-          @click="goPage('vars')" @keydown="cardKey($event, () => goPage('vars'))"><div class="c2tile pink"><svg viewBox="0 0 24 24"><path d="M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9"/></svg></div>
+          @click="goPage('vars')" @keydown="cardKey($event, () => goPage('vars'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9"/></svg></div>
           <div><div class="n">{{ dash.variables ?? variables.length }}</div><div class="t">变量</div></div></div>
       </div>
       <div class="distcols">
@@ -2497,7 +2496,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card envcard" v-if="e"
         :class="{ editing: (envEdit && envEdit.id === e.id) || (dsEdit && dsEdit.environment_id === e.id) }">
         <div class="envhead">
-          <div class="c2tile" :class="ENV_TILES[i % ENV_TILES.length]">
+          <div class="c2tile">
             <svg viewBox="0 0 24 24"><path :d="i % 2 ? ICONS.server : ICONS.db" /></svg></div>
           <div class="c2grow"><span class="c2name">环境 {{ i + 1 }} · {{ e.name }}</span>
             <span class="tag ok" v-if="e.name === envName">当前</span>
@@ -2519,7 +2518,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               @click="onDsRowClick(e, d, j)"
               @keydown.enter.self="onDsRowClick(e, d, j)">
               <span class="dsno">{{ j + 1 }}</span>
-              <div class="c2tile" :class="ENV_TILES[(i + j + 1) % ENV_TILES.length]">
+              <div class="c2tile">
                 <svg viewBox="0 0 24 24"><path :d="ICONS.db" /></svg></div>
               <div class="c2grow"><span class="c2name">{{ d.name }}</span>
                 <span class="tag" v-if="d.purpose">{{ d.purpose }}</span>
@@ -2590,7 +2589,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <template v-else>
             <p class="mut" v-if="!(e.datasources || []).length" style="padding:8px 4px">暂无数据源，点下方新增（第一个自动为默认库）。</p>
             <button class="c2add" :disabled="!canWrite" @click="newDs(e)">
-              <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>在「{{ e.name }}」环境新增数据源</button>
+              <span class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>在「{{ e.name }}」环境新增数据源</button>
             <div class="c2form envform-active" v-if="dsEdit && dsFormFor(e, d)">
             <div class="sect formtitle">{{ dsEdit.id ? '正在编辑：' + e.name + ' 环境 · 第 ' + (dsEdit._index + 1) + ' 个数据源「' + (dsEdit._origName || dsEdit.name) + '」' : '正在新增：' + e.name + ' 环境的第 ' + ((e.datasources || []).length + 1) + ' 个数据源' }}</div>
             <div class="form">
@@ -2716,7 +2715,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="card envcard" v-else :class="{ editing: envEdit && !envEdit.id }">
         <button class="c2add" v-if="!envEdit" :disabled="!canWrite" @click="newEnv">
-          <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
+          <span class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
         <div class="c2form envform-active" v-if="envEdit && envFormFor(e)">
           <div class="sect formtitle">{{ envEdit.id ? '正在编辑环境「' + (envEdit._origName || envEdit.name) + '」' : '正在新增环境' }} · 下方数据源逐行设置，点哪行改哪行</div>
           <div class="form">
@@ -3202,7 +3201,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card c2card" v-if="false">
         <div class="c2group">工具配置<span class="c2line"></span></div>
         <div class="c2item">
-          <div class="c2tile orange"><svg viewBox="0 0 24 24"><path :d="ICONS.bell" /></svg></div>
+          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.bell" /></svg></div>
           <div class="c2grow"><span class="c2name">通知 · 钉钉/企微/邮件</span>
             <div class="c2meta">webhook 脱敏 · 执行完自动发送</div></div>
           <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
@@ -3210,7 +3209,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="c2icon chev" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
-          <div class="c2tile purple"><svg viewBox="0 0 24 24"><path :d="ICONS.cube" /></svg></div>
+          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.cube" /></svg></div>
           <div class="c2grow"><span class="c2name">Mock 规则</span>
             <div class="c2meta">内置 /mock/{path} · 规则增删改（{{ mockRules.length }} 条）</div></div>
           <button class="c2icon edit" title="编辑" @click="page = 'mock'">
@@ -3218,7 +3217,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="c2icon chev" @click="page = 'mock'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
-          <div class="c2tile pink"><svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></div>
+          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></div>
           <div class="c2grow"><span class="c2name">Redis 工具</span>
             <div class="c2meta">连接配置 · 测试连接 · key 查看</div></div>
           <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
@@ -3226,7 +3225,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="c2icon chev" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
-          <div class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
+          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
           <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywordTotal }}</span>
             <div class="c2meta">操作/断言/业务分组 · Excel 模板下载</div></div>
           <button class="c2icon chev" @click="toolOpen = toolTab === 'templates' ? '' : 'keywords'">

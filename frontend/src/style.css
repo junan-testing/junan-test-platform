@@ -50,7 +50,7 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .modal{background:var(--panel);color:var(--ink);border-radius:20px;max-width:620px;width:100%;padding:22px;max-height:88vh;overflow:auto}
 .drop{border:1.5px dashed var(--line);border-radius:var(--radius);padding:26px;text-align:center;color:var(--mut);margin:14px 0;background:var(--soft);cursor:pointer}
 .envsel{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 12px}
-@media(max-width:760px){.nav{width:140px;padding:14px 8px}.navgroup{gap:7px;padding:13px 4px 4px}.c2tile.navtile{width:26px;height:26px;border-radius:8px}.c2tile.navtile svg{width:15px;height:15px}.nav button.navitem{padding-left:37px;font-size:13px}.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
+@media(max-width:760px){.nav{width:140px;padding:14px 8px}.navgroup{gap:7px;padding:13px 4px 4px}.navicon svg{width:16px;height:16px}.nav button.navitem{padding-left:33px;font-size:13px}.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
 .helpbtn{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:11px;line-height:1;vertical-align:middle;margin-left:2px;background:var(--panel)}
 .helpbtn:hover{color:var(--acc);border-color:var(--acc)}
 .fieldhelp{position:relative}
@@ -67,14 +67,10 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .c2group{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--mut);margin:14px 0 4px}
 .c2line{flex:1;height:1px;background:var(--line)}
 .c2item{display:flex;align-items:center;gap:12px;padding:12px 4px;border-bottom:1px solid var(--line)}
-.c2tile{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none}
+/* 图标统一单色：Iconsax Linear 线条、1.5 粗细圆角，深灰底/深灰线，深色模式自适配 */
+.c2tile{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:none;background:#f0f0f3;color:#424245}
+.dark .c2tile{background:#2c2c2e;color:#d1d1d6}
 .c2tile svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-.c2tile.blue{background:#e8f4ff;color:#0071e3}.c2tile.teal{background:#e5f7f5;color:#008075}
-.c2tile.orange{background:#fff2e5;color:#c93400}.c2tile.purple{background:#f3eaff;color:#7d2ae8}
-.c2tile.pink{background:#ffeef4;color:#d30f45}.c2tile.green{background:#e6f7ec;color:#248a3d}
-.dark .c2tile.blue{background:#0a2a4a}.dark .c2tile.teal{background:#06302c}
-.dark .c2tile.orange{background:#3a1e08}.dark .c2tile.purple{background:#2a1450}
-.dark .c2tile.pink{background:#3d0a1e}.dark .c2tile.green{background:#0a2e16}
 .c2grow{flex:1;min-width:0}.c2name{font-weight:600;font-size:14px}
 .c2meta{color:var(--mut);font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .c2icon{width:32px;height:32px;border-radius:50%;background:var(--soft);display:inline-flex;align-items:center;justify-content:center;flex:none}
@@ -87,10 +83,11 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 
 /* 傻瓜式填写整包：分组导航/向导/多行/变量状态/影响清单 */
 .navgroup{display:flex;gap:9px;align-items:center;font-size:12px;letter-spacing:.05em;color:var(--mut);padding:15px 8px 5px;font-weight:700}
-.c2tile.navtile{width:30px;height:30px;border-radius:9px}
-.c2tile.navtile svg{width:17px;height:17px}
-.c2tile.gray{background:#ececf0;color:#424245}.dark .c2tile.gray{background:#2c2c2e;color:#d1d1d6}
-.nav button.navitem{padding:8px 10px 8px 47px;font-size:13.5px}
+.navicon{display:inline-flex;flex:none;color:var(--mut)}
+.navicon svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.navicon.on{color:var(--acc)}
+.navgroup:has(.navicon.on){color:var(--ink)}
+.nav button.navitem{padding:8px 10px 8px 37px;font-size:13.5px}
 .nav button.navitem:hover{background:var(--soft)}
 .nav button.navitem.on{background:var(--acc);color:#fff;font-weight:700;box-shadow:0 2px 8px rgba(0,113,227,.35)}
 .wizardsteps{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}
