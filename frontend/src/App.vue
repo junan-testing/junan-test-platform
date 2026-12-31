@@ -1038,6 +1038,7 @@ const assertionEdit = ref<AnyObj | null>(null)
 const methodEdit = ref<AnyObj | null>(null)
 const assertTab = ref('methods')  // methods ①断言方式 / combos ②多重断言组合
 const uiAssertDraft = ref<AnyObj>({ type: 'assert_text', by: 'xpath', element: '', value: '' })
+const comboSaveName = ref('')  // 用例第③步「存为组合」名称（可选）
 const caseTemplateEdit = ref<AnyObj | null>(null)
 const toolTab = ref('notify')
 const impactModal = ref<AnyObj | null>(null)
@@ -1114,7 +1115,7 @@ function blankEasy(): AnyObj {
            sql_assertions: [], files: [] }
 }
 const easy = ref<AnyObj>(blankEasy())
-// ①断言方式来自「数据-断言管理」方式层（可增删改/启停），下拉只出启用方式
+// ①断言方式来自「数据-断言字典」方式层（可增删改/启停），下拉只出启用方式
 const methodOptions = (kind: string, current = '') => assertionMethods.value
   .filter(m => m.kind === kind && (m.enabled || m.code === current))
   .map(m => ({ id: m.id, value: m.code, label: m.name, operator: m.operator,
@@ -1247,9 +1248,64 @@ async function applyCaseTemplate(t: AnyObj) {
 }
 async function applyAssertionTemplate(t: AnyObj) {
   appliedAssertionId.value = t.id
-  easy.value.assertions = JSON.parse(JSON.stringify(t.assertions || []))
-  easy.value.sql_assertions = JSON.parse(JSON.stringify(t.sql_assertions || []))
-  message.value = `已套用多重断言组合「${t.name}」，可再微调`
+  // 套组合 = 把行复制进本用例（追加，不覆盖本用例已配的断言），之后逐条改删只影响本用例
+  easy.value.assertions.push(...JSON.parse(JSON.stringify(t.assertions || [])))
+  easy.value.sql_assertions.push(...JSON.parse(JSON.stringify(t.sql_assertions || [])))
+  message.value = `已把组合「${t.name}」的断言行复制进本用例，可逐条改删，只影响本用例`
+}
+// 本用例断言存为组合（可选）：存进组合库供以后套用，之后改组合不回写本用例
+async function saveAssertionsAsCombo(kind: string) {
+  const name = comboSaveName.value.trim()
+  if (!name) { message.value = '先填组合名称，再存为组合'; return }
+  let assertions: AnyObj[] = [], sql_assertions: AnyObj[] = []
+  if (kind === 'api') {
+    assertions = JSON.parse(JSON.stringify(easy.value.assertions || []))
+    sql_assertions = JSON.parse(JSON.stringify(easy.value.sql_assertions || []))
+  } else if (editingUi.value) {
+    assertions = uiAssertSteps().map((st: AnyObj) => ({
+      type: st.fields.keyword, by: st.fields.by || '',
+      element: st.fields.value || '', value: st.fields.data || '' }))
+  }
+  if (!assertions.length && !sql_assertions.length) {
+    message.value = '本用例还没有断言，先加一条再存为组合'; return }
+  await guard(async () => {
+    await api('/api/assertion-templates', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ name, kind, assertions, sql_assertions,
+        description: '从用例断言存入' })) })
+    comboSaveName.value = ''
+    message.value = `已存为组合「${name}」，以后套用是复制行进来，改组合不回写本用例`
+    await loadAll()
+  })
+}
+// UI 用例断言步（第③步逐条编辑）：断言步就是步骤里的断言关键字行
+function uiAssertSteps(): AnyObj[] {
+  if (!editingUi.value) return []
+  return editingUi.value.steps.filter(
+    (x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))
+}
+function uiStepParam(step: AnyObj, key: string) {
+  const f = step.fields
+  return key === 'by' ? (f.by || '') : key === 'element' ? (f.value || '')
+    : key === 'value' ? (f.data || '') : (f[key] || '')
+}
+function setUiStepParam(step: AnyObj, key: string, v: string) {
+  const f = step.fields
+  if (key === 'by') f.by = v
+  else if (key === 'element') f.value = v
+  else if (key === 'value') f.data = v
+  else f[key] = v
+}
+function onUiStepMethodChange(step: AnyObj) {
+  step.fields.step_name = uiAssertMeta(step.fields.keyword).label
+  if (uiAssertMeta(step.fields.keyword).needsElement && !step.fields.by)
+    step.fields.by = 'xpath'
+}
+function removeUiStep(step: AnyObj) {
+  if (!editingUi.value) return
+  const i = editingUi.value.steps.indexOf(step)
+  if (i >= 0) editingUi.value.steps.splice(i, 1)
+  editingUi.value.steps.forEach((x: AnyObj, n: number) => x.fields.step_num = n + 1)
 }
 async function recordTemplateApply(_entity: string, saved: AnyObj) {
   const jobs: Promise<any>[] = []
@@ -1713,7 +1769,7 @@ const navGroups = [
     { key: 'schedules', label: '定时任务' } ] },
   { group: '数据', color: 'pink', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
     { key: 'vars', label: '变量管理' },
-    { key: 'assertTemplates', label: '断言管理' },
+    { key: 'assertTemplates', label: '断言字典' },
     { key: 'keywords', label: '关键字' },
     { key: 'caseTemplates', label: '用例模板' } ] },
   { group: '环境', color: 'teal', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
@@ -1995,11 +2051,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="card"><h3>断言概览（接口 / UI 分开）</h3>
         <div class="assertsplit">
-          <div class="clickcard" role="button" tabindex="0" title="进入断言管理（接口方式）"
+          <div class="clickcard" role="button" tabindex="0" title="进入断言字典（接口方式）"
             @click="goAssertionTemplates('api')" @keydown="cardKey($event, () => goAssertionTemplates('api'))"><span class="tag api">接口断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.api.cases_with_assert ?? 0 }} 条用例带断言</div>
             <p class="mut">SQL 断言 {{ dash.assertion_stats?.api.sql_cases ?? 0 }} 条 · 接口多重组合 {{ dash.assertion_stats?.api.templates ?? 0 }} 个</p></div>
-          <div class="clickcard" role="button" tabindex="0" title="进入断言管理（UI 方式）"
+          <div class="clickcard" role="button" tabindex="0" title="进入断言字典（UI 方式）"
             @click="goAssertionTemplates('ui')" @keydown="cardKey($event, () => goAssertionTemplates('ui'))"><span class="tag ui">UI 断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.ui.cases_with_assert ?? 0 }} 条用例带断言</div>
             <p class="mut">断言步 {{ dash.assertion_stats?.ui.assert_steps ?? 0 }} 步 · UI 多重组合 {{ dash.assertion_stats?.ui.templates ?? 0 }} 个</p></div>
@@ -2198,12 +2254,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <div v-if="advancedMode || wizardStep === 3">
           <template v-if="!advancedMode">
-            <div class="sect" style="margin-top:8px">断言（单条选方式加多行，或套用多重断言组合再微调）
+            <div class="sect" style="margin-top:8px">本用例断言（按本接口参数单独配：选方式加多行 = 多重断言，参数逐条填本用例的值）
               <span class="mut" style="font-weight:400">套用组合：</span>
               <button class="chip" v-for="t in assertionTemplates.filter(x => (x.kind || 'api') === 'api')" :key="t.id"
                 :class="{ on: appliedAssertionId === t.id }"
                 @click="applyAssertionTemplate(t)">{{ t.name }}</button>
-              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">暂无接口多重断言组合</span></div>
+              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">组合库暂无接口组合</span></div>
+            <p class="mut">套组合只是把断言行复制进来（追加，不覆盖已配的），复制后逐条改删只影响本用例；不同接口参数不一样就直接改行里的值。</p>
             <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
               <div><label>断言方式</label>
                 <select v-model="row.type" @change="onAssertMethodChange(row)">
@@ -2214,6 +2271,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <input class="mono" v-model="row[param.key]" :placeholder="param.placeholder || ''">
                 <PickChips :options="assertParamPicks('api', row.type, param)"
                   @pick="(v: any) => row[param.key] = v" /></div>
+              <button class="chip" title="复制这一行再改参数"
+                @click="easy.assertions.splice(i + 1, 0, JSON.parse(JSON.stringify(row)))">复制</button>
               <button class="xbtn" @click="easy.assertions.splice(i, 1)">×</button>
             </div>
             <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 加一条断言</button>
@@ -2236,6 +2295,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <button class="xbtn" @click="easy.sql_assertions.splice(i, 1)">×</button>
             </div>
             <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 加一条 SQL 断言</button>
+            <div class="toolbar" style="margin-top:12px">
+              <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
+              <input v-model="comboSaveName" placeholder="组合名称，如 登录成功断言" style="max-width:220px">
+              <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('api')">存为组合</button>
+            </div>
             <div class="sect" style="margin-top:16px">提取变量（可加多行，类型可混搭）</div>
             <p class="mut">执行后存进变量池，后面用例用双花括号变量名引用；同一条用例可同时提取多个。</p>
             <div v-for="(row, i) in easy.extracts" :key="i" class="extractrow">
@@ -2435,7 +2499,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
         </div>
         <div v-if="wizardStep === 3">
-          <div class="sect">加一条断言（选 UI 断言方式，按参数填）</div>
+          <div class="sect">本用例断言（按本页面单独配：选 UI 断言方式加多条 = 多重断言）</div>
           <div class="kvrow assert">
             <div><label>断言方式</label>
               <select v-model="uiAssertDraft.type" @change="onAssertMethodChange(uiAssertDraft, 'ui')">
@@ -2452,15 +2516,29 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="chip" v-for="t in assertionTemplates.filter(x => x.kind === 'ui')" :key="t.id"
               :class="{ on: appliedAssertionId === t.id }"
               @click="applyUiAssertionTemplate(t)">{{ t.name }}</button>
-            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 多重断言组合，去「数据-断言管理」建</span></div>
-          <p class="mut">断言步一览（只出 UI 断言关键字）：</p>
-          <table><tr><th>步</th><th>步骤名称</th><th>关键字</th><th>说明</th></tr>
-            <tr v-for="(s, i) in editingUi.steps.filter((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))" :key="i">
-              <td>{{ s.fields.step_num }}</td><td>{{ s.fields.step_name }}</td>
-              <td class="mono">{{ s.fields.keyword }}</td><td class="mut">{{ keywordHint(s.fields.keyword) }}</td></tr>
-          </table>
-          <p class="mut" v-if="!editingUi.steps.some((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))">
-            还没有断言步，上面选方式加一条、套用组合，或回第②步加 assert_text 等断言关键字。</p>
+            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 多重断言组合，在下面配好后存为组合</span></div>
+          <div class="sect" style="margin-top:16px">本用例断言步（逐条改删，参数按本用例填；套组合复制进来的行也在这里改）</div>
+          <div class="kvrow assert" v-for="(s, i) in uiAssertSteps()" :key="i">
+            <div><label>断言方式（第 {{ s.fields.step_num }} 步）</label>
+              <select v-model="s.fields.keyword" @change="onUiStepMethodChange(s)">
+                <option v-for="t in methodOptions('ui', s.fields.keyword)" :key="t.value"
+                  :value="t.value">{{ t.label }}</option></select></div>
+            <div v-for="param in methodParams('ui', s.fields.keyword)" :key="param.key">
+              <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
+              <input class="mono" :value="uiStepParam(s, param.key)"
+                :placeholder="param.placeholder || ''"
+                @input="setUiStepParam(s, param.key, ($event.target as HTMLInputElement).value)">
+              <PickChips :options="assertParamPicks('ui', s.fields.keyword, param)"
+                @pick="(v: any) => setUiStepParam(s, param.key, v)" /></div>
+            <button class="xbtn" title="删掉这条断言步" @click="removeUiStep(s)">×</button>
+          </div>
+          <p class="mut" v-if="!uiAssertSteps().length">
+            还没有断言步，上面选方式加一条，或套用组合把断言行复制进来再逐条改。</p>
+          <div class="toolbar" style="margin-top:12px">
+            <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
+            <input v-model="comboSaveName" placeholder="组合名称，如 保存成功断言" style="max-width:220px">
+            <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('ui')">存为组合</button>
+          </div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
           <span class="mut">引用变量：</span>
@@ -3295,7 +3373,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'assertTemplates'">
-      <div class="top"><h1>断言管理</h1><span class="sp"></span>
+      <div class="top"><h1>断言字典（方式 + 组合库）</h1><span class="sp"></span>
         <template v-if="assertTab === 'methods'">
           <button class="btn ghost" :disabled="!canWrite" @click="restoreMethod">恢复删前备份</button>
           <button class="btn ghost" :disabled="!canWrite" @click="newMethod('ui')">＋ UI 断言方式</button>
@@ -3305,10 +3383,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="btn ghost" :disabled="!canWrite" @click="newAssertionTemplate('ui')">＋ UI 组合</button>
           <button class="btn" :disabled="!canWrite" @click="newAssertionTemplate('api')">＋ 接口组合</button>
         </template>
-        <div class="sub">断言方式 = 单个怎么断（拿什么和什么比）；多重断言组合 = 多条方式成一组套用。接口/UI 分开。</div></div>
+        <div class="sub">每条用例的断言在用例编辑第③步按本接口参数单独配（多重断言逐条填）。这里只是字典：方式 = 可选的断法，组合 = 存好的断言行，套用时复制进用例再逐条改，改组合不回写已套用用例。</div></div>
       <div class="wizardsteps">
-        <button :class="{ on: assertTab === 'methods' }" @click="assertTab = 'methods'">① 断言方式</button>
-        <button :class="{ on: assertTab === 'combos' }" @click="assertTab = 'combos'">② 多重断言组合</button>
+        <button :class="{ on: assertTab === 'methods' }" @click="assertTab = 'methods'">① 方式字典</button>
+        <button :class="{ on: assertTab === 'combos' }" @click="assertTab = 'combos'">② 组合库</button>
       </div>
       <div class="assertkindcards">
         <button class="assertkind api" :class="{ on: assertKindFilter === 'api' }"

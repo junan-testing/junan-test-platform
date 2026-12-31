@@ -868,6 +868,9 @@ def _crud_templates(request, model, out_fn, apply_fn, entity):
         ensure_presets(p)
         if not str(data.get("name") or "").strip():
             return err("模板名称不能为空", 422)
+        if model is AssertionTemplate and not (
+                data.get("assertions") or data.get("sql_assertions")):
+            return err("组合至少要有一条断言（在用例第③步配好再存为组合）", 422)
         template = model(project=p)
         apply_fn(template, data)
         template.save()
@@ -896,6 +899,9 @@ def _crud_template_detail(request, model, out_fn, apply_fn, entity, template_id)
         data = body_of(request)
         if not str(data.get("name") or "").strip():
             return err("模板名称不能为空", 422)
+        if model is AssertionTemplate and not (
+                data.get("assertions") or data.get("sql_assertions")):
+            return err("组合至少要有一条断言，不能存空组合", 422)
         apply_fn(template, data)
         template.save()
         if model is AssertionTemplate:
