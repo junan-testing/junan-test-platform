@@ -91,7 +91,7 @@ def test_suite_crud_and_run_by_feature(client, echo_server):
     assert run["extracted_vars"].get("token") == "tok-9"
     # 勾选 + 场景组合、更新、删除
     cases = client.get("/api/cases/api").json()
-    goods = [c for c in cases if c["case_uid"] == "s3"][0]
+    goods = [c for c in cases if c["fields"]["title"] == "用例s3"][0]
     suite2 = client.post("/api/suites", json={
         "name": "组合", "kind": "api", "stories": ["异常"],
         "api_case_ids": [goods["id"]]}).json()
@@ -207,17 +207,17 @@ def test_batch_copy_delete_enable_disable(client):
     a = make_api_case(client, "b1")
     b = make_api_case(client, "b2")
     clone = client.post(f"/api/cases/api/{a['id']}/copy").json()
-    assert clone["case_uid"] == "b1_copy" and clone["fields"]["id"] == "b1_copy"
+    assert clone["case_uid"] == "login_0003" and clone["fields"]["id"] == "login_0003"  # 复制也系统自增
     clone2 = client.post(f"/api/cases/api/{a['id']}/copy").json()
-    assert clone2["case_uid"] == "b1_copy2"
+    assert clone2["case_uid"] == "login_0004"
     r = client.post("/api/cases/api/batch", json={
         "ids": [a["id"], b["id"]], "action": "disable"}).json()
     assert r["count"] == 2
     cases = {c["case_uid"]: c for c in client.get("/api/cases/api").json()}
-    assert cases["b1"]["fields"]["is_true"] is False
+    assert cases[a["case_uid"]]["fields"]["is_true"] is False
     client.post("/api/cases/api/batch", json={"ids": [a["id"]], "action": "enable"})
     cases = {c["case_uid"]: c for c in client.get("/api/cases/api").json()}
-    assert cases["b1"]["fields"]["is_true"] is True
+    assert cases[a["case_uid"]]["fields"]["is_true"] is True
     client.post("/api/cases/api/batch", json={
         "ids": [clone["id"], clone2["id"]], "action": "delete"})
     assert len(client.get("/api/cases/api").json()) == 2
@@ -228,7 +228,7 @@ def test_batch_copy_delete_enable_disable(client):
                                     "keyword": "open", "by": "", "value": "/",
                                     "data": "", "index": None}]}}).json()
     ui_clone = client.post(f"/api/cases/ui/{ui['id']}/copy").json()
-    assert ui_clone["case_uid"] == "u1_copy" and len(ui_clone["steps"]) == 1
+    assert ui_clone["case_uid"] == "case_0002" and len(ui_clone["steps"]) == 1
     assert client.post("/api/cases/api/batch",
                        json={"ids": [], "action": "delete"}).status_code == 422
 

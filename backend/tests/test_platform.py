@@ -116,6 +116,6 @@ def test_db_test_failure_and_keywords(client):
     data = r.json()
     assert data["total"] == 33
     groups = {g["group"]: [k["name"] for k in g["keywords"]] for g in data["groups"]}
-    assert set(groups) == {"基础", "断言", "业务"}
+    assert set(groups) == {"操作", "断言", "业务"}
     assert "assert_text" in groups["断言"] and "login" in groups["业务"]
-    assert "find" in groups["基础"] and "locate" in groups["基础"]
+    assert "find" in groups["操作"] and "locate" in groups["操作"]

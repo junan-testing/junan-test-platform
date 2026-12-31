@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.urls import path, re_path
 
-from core import views
+from core import assets, views
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -30,6 +30,7 @@ urlpatterns = [
     path("api/cases/ui/create", views.create_ui_case),
     # 兼容 FastAPI 版 POST /api/cases/api 建用例（前端新版用 /create 区分列表）
     path("api/cases/<str:kind>/batch", views.batch_cases),
+    path("api/cases/<str:kind>/reorder", views.reorder_cases),
     path("api/cases/<str:kind>/<int:case_id>/copy", views.copy_case),
     re_path(r"^api/cases/api/(?P<case_id>\d+)$", views.update_api_case),
     re_path(r"^api/cases/ui/(?P<case_id>\d+)$", views.update_ui_case),
@@ -65,6 +66,22 @@ urlpatterns = [
     path("api/schedules", views.schedules_view),
     path("api/schedules/<int:schedule_id>", views.schedule_detail),
     path("api/variables", views.variables_view),
+    # 数据资产：关键字/断言模板/用例模板（增删改查+引用影响）
+    path("api/keywords", assets.keywords_view),
+    path("api/keywords/restore", assets.keyword_restore),
+    path("api/keywords/<int:keyword_id>", assets.keyword_detail),
+    path("api/keywords/<int:keyword_id>/impact", assets.keyword_impact),
+    path("api/assertion-templates", assets.assertion_templates_view),
+    path("api/assertion-templates/<int:template_id>",
+         assets.assertion_template_detail),
+    path("api/case-templates", assets.case_templates_view),
+    path("api/case-templates/from-case", assets.case_template_from_case),
+    path("api/case-templates/<int:template_id>", assets.case_template_detail),
+    path("api/templates/<str:entity>/<int:template_id>/impact",
+         assets.template_impact),
+    path("api/templates/<str:entity>/<int:template_id>/apply",
+         assets.template_apply),
+    path("api/cases/api/easy-parse", assets.easy_parse),
     path("api/variables/latest-extracted", views.latest_extracted),
     path("api/variables/<int:variable_id>", views.variable_detail),
     path("api/mock-rules", views.mock_rules_view),

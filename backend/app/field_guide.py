@@ -102,7 +102,7 @@ UI_FIELDS_GUIDE = [
      "description": "这一步做什么，写给人看的说明，会出现在步骤级执行结果里。",
      "example": "点击仓库/库区菜单"},
     {"field": "keyword", "group": "步骤", "title": "关键动作 keyword",
-     "description": "33 个关键字之一：基础（open/click/input/clear/wait/shot/refresh/forward/back/switch_to_window/select_by_text/select_by_value/accept_alert/dismiss_alert/scroll_to/execute_js/double_click/right_click/move_to_element/drag_and_drop/enter/upload/switch_to_frame/switch_to_default_content/find/locate）、断言（assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist）、业务（login/get_attribute）。完整清单见工具页。未知关键字导入时报错。",
+     "description": "33 个关键字之一：操作（open/click/input/clear/wait/shot/refresh/forward/back/switch_to_window/select_by_text/select_by_value/accept_alert/dismiss_alert/scroll_to/execute_js/double_click/right_click/move_to_element/drag_and_drop/enter/upload/switch_to_frame/switch_to_default_content/find/locate）、断言（assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist）、业务（login/get_attribute）。完整清单见工具页。未知关键字导入时报错。",
      "example": "click"},
     {"field": "by", "group": "步骤", "title": "定位方式 by",
      "description": "元素定位方式：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。旧用例以 xpath 为主，如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",

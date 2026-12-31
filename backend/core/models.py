@@ -175,6 +175,9 @@ class GlobalVariable(models.Model):
     value = models.TextField(default="", blank=True)
     description = models.CharField(max_length=500, default="", blank=True)
     is_secret = models.BooleanField(default=False)
+    # scope=global 全局；scope=env 环境变量（env_name 绑环境，执行注入时覆盖全局同名）
+    scope = models.CharField(max_length=20, default="global")
+    env_name = models.CharField(max_length=60, default="", blank=True)
 
     class Meta:
         db_table = "global_variables"
@@ -267,3 +270,65 @@ class ApiToken(models.Model):
 
     class Meta:
         db_table = "api_tokens"
+
+
+class Keyword(models.Model):
+    """UI 关键字（不分内置/自定义，全部增删改查）。
+
+    steps 非空为业务关键字：由已有关键字步骤组合，执行/导出时展开。
+    预置 33 个按项目懒初始化（core/assets.ensure_presets）。
+    """
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="keywords")
+    name = models.CharField(max_length=80)
+    category = models.CharField(max_length=20, default="操作")  # 操作/断言/业务
+    description = models.CharField(max_length=500, default="", blank=True)
+    steps = models.JSONField(default=list)  # [{step_name,keyword,by,value,data,index}]
+    sort_order = models.IntegerField(default=0)
+
+    class Meta:
+        db_table = "keywords"
+        ordering = ["sort_order", "id"]
+
+
+class AssertionTemplate(models.Model):
+    """断言模板：多行多重断言组合，用例填写时一键套用（套用后脱钩）。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE,
+                                related_name="assertion_templates")
+    name = models.CharField(max_length=120)
+    description = models.CharField(max_length=500, default="", blank=True)
+    assertions = models.JSONField(default=list)      # [{type,value,field?}]
+    sql_assertions = models.JSONField(default=list)  # [{sql,expected}]
+    used_count = models.IntegerField(default=0)
+    # 套用来源记录（删除查引用提示哪些用例套用过）：[{case_uid,title}]
+    applied_cases = models.JSONField(default=list)
+
+    class Meta:
+        db_table = "assertion_templates"
+
+
+class CaseTemplate(models.Model):
+    """用例模板：预置登录/查询/新增可改删；套用脱钩，改模板不回写已建用例。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE,
+                                related_name="case_templates")
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=10, default="api")  # api/ui
+    description = models.CharField(max_length=500, default="", blank=True)
+    fields = models.JSONField(default=dict)   # 预填字段（api 22 列子集 / ui 基本字段）
+    steps = models.JSONField(default=list)    # ui 步骤骨架
+    used_count = models.IntegerField(default=0)
+    applied_cases = models.JSONField(default=list)
+
+    class Meta:
+        db_table = "case_templates"
+
+
+class CaseIdCounter(models.Model):
+    """用例编号计数器：每项目每模块英文名一个，只增不减（删除不回收，永不复用）。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE,
+                                related_name="case_id_counters")
+    module_en = models.CharField(max_length=80)
+    next_value = models.IntegerField(default=1)
+
+    class Meta:
+        db_table = "case_id_counters"
+        unique_together = [("project", "module_en")]

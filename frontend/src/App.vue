@@ -20,6 +20,9 @@ const envName = ref('test')
 const query = ref('')
 const featureFilter = ref('')
 const sheetFilter = ref('')
+const uiFeatureFilter = ref('')
+const uiStoryFilter = ref('')
+const uiQuery = ref('')
 const editingApi = ref<AnyObj | null>(null)
 const editingUi = ref<AnyObj | null>(null)
 const showImport = ref(false)
@@ -177,8 +180,6 @@ async function initAuth() {
   }
 }
 async function loadAll() {
-  const kw = await api('/api/tools/keywords')
-  keywordGroups.value = kw.groups; keywordTotal.value = kw.total
   projects.value = await api('/api/projects')
   if (!projects.value.find(p => p.id === currentProjectId.value)) {
     currentProjectId.value = projects.value[0]?.id ?? null
@@ -196,6 +197,12 @@ async function loadAll() {
     api(`/api/variables/latest-extracted${pid}`), api(`/api/mock-rules${pid}`),
     api(`/api/operation-logs${pid}`), api('/api/tools/redis-config'),
     api('/api/tools/ci-token')])
+  const [kw, at, ct] = await Promise.all([
+    api(`/api/keywords${pid}`), api(`/api/assertion-templates${pid}`),
+    api(`/api/case-templates${pid}`)])
+  keywordGroups.value = kw.groups; keywordTotal.value = kw.total
+  keywords.value = kw.keywords || []
+  assertionTemplates.value = at; caseTemplates.value = ct
   if (envs.value.length && !envs.value.find(e => e.name === envName.value)) {
     envName.value = envs.value[0].name
   }
@@ -308,7 +315,7 @@ async function deleteSchedule(sch: AnyObj) {
 }
 // 变量
 function newVariable() {
-  variableEdit.value = { id: null, name: '', value: '', description: '', is_secret: false }
+  variableEdit.value = { id: null, name: '', value: '', description: '', is_secret: false, scope: varTab.value === 'env' ? 'env' : 'global', env_name: envName.value }
 }
 async function saveVariable() {
   await guard(async () => {
@@ -486,13 +493,29 @@ const sheets = computed(() => [...new Set(uiCases.value.map(c => c.sheet))])
 const filteredApi = computed(() => apiCases.value.filter(c =>
   (!featureFilter.value || c.fields.feature === featureFilter.value) &&
   (!query.value || `${c.fields.title}${c.fields.path}${c.fields.feature}`.includes(query.value))))
-const filteredUi = computed(() => uiCases.value.filter(c => !sheetFilter.value || c.sheet === sheetFilter.value))
+const uiFeatures = computed(() => [...new Set(uiCases.value.map(c => c.fields.feature).filter(Boolean))])
+const uiStories = computed(() => [...new Set(uiCases.value
+  .filter(c => !uiFeatureFilter.value || c.fields.feature === uiFeatureFilter.value)
+  .map(c => c.fields.story).filter(Boolean))])
+const filteredUi = computed(() => uiCases.value.filter(c =>
+  (!sheetFilter.value || c.sheet === sheetFilter.value) &&
+  (!uiFeatureFilter.value || c.fields.feature === uiFeatureFilter.value) &&
+  (!uiStoryFilter.value || c.fields.story === uiStoryFilter.value) &&
+  (!uiQuery.value || `${c.fields.id}${c.fields.title}${c.fields.feature}${c.fields.story}`.includes(uiQuery.value))))
 const latest = computed(() => dash.value.latest_run)
 const passRate = computed(() => latest.value && latest.value.total
   ? Math.round(latest.value.passed / latest.value.total * 1000) / 10 + '%' : '—')
 
-function editApi(c: AnyObj) { editingApi.value = JSON.parse(JSON.stringify(c)); debugResult.value = null }
-function newApi() { debugResult.value = null
+async function editApi(c: AnyObj) {
+  editingApi.value = JSON.parse(JSON.stringify(c)); debugResult.value = null
+  wizardStep.value = 1; advancedMode.value = false; appliedTemplateId.value = null
+  easy.value = await api('/api/cases/api/easy-parse', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(pidBody({ fields: c.fields })) })
+}
+function newApi() { debugResult.value = null; wizardStep.value = 1
+  advancedMode.value = false; appliedTemplateId.value = null; moduleEn.value = ''
+  easy.value = blankEasy()
   editingApi.value = { id: null, fields: { id: '', feature: '', story: '', order: 1, title: '', method: 'get',
     path: '', headers: '', params: '', data: '', json: '', files: '', check: '', expected: '',
     sql_check: '', sql_expected: '', jsonExData: '', sqlExData: '', reExData: '', reruns: 0, is_mock: false, is_true: true } }
@@ -502,19 +525,23 @@ async function debugApi() {
   try {
     debugResult.value = await api('/api/cases/api/debug', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(pidBody({ fields: editingApi.value!.fields, env_name: envName.value })) })
+      body: JSON.stringify(pidBody({ fields: editingApi.value!.fields,
+      easy: advancedMode.value ? undefined : easy.value, env_name: envName.value })) })
   } catch (err) { debugResult.value = { status: 'failed', failures: [String(err)], log: [] } }
   debugBusy.value = false
 }
 async function saveApi() {
   const c = editingApi.value!
-  const body = JSON.stringify(pidBody({ fields: c.fields }))
+  const body = JSON.stringify(pidBody({ fields: c.fields,
+    module_en: c.id ? undefined : moduleEn.value,
+    easy: advancedMode.value ? undefined : easy.value }))
   const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body }
-  await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
+  const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
+  await recordTemplateApply('case', saved)
   message.value = '接口用例已保存'; editingApi.value = null; await loadAll()
 }
-function editUi(c: AnyObj) { editingUi.value = JSON.parse(JSON.stringify(c)) }
-function newUi() {
+function editUi(c: AnyObj) { editingUi.value = JSON.parse(JSON.stringify(c)); wizardStep.value = 1; appliedTemplateId.value = null }
+function newUi() { wizardStep.value = 1; appliedTemplateId.value = null; moduleEn.value = ''
   editingUi.value = { id: null, sheet: 'Sheet1', fields: { id: '', feature: '', story: '', title: '', is_true: true },
     steps: [{ fields: { step_num: 1, step_name: '', keyword: 'open', by: '', value: '', data: '', index: null } }] }
 }
@@ -522,8 +549,9 @@ async function saveUi() {
   const c = editingUi.value!
   const fields = { ...c.fields, sheet: c.sheet, steps: c.steps }
   const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-                 body: JSON.stringify({ fields }) }
-  await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
+                 body: JSON.stringify(pidBody({ fields, module_en: c.id ? undefined : moduleEn.value })) }
+  const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
+  await recordTemplateApply('case', saved)
   message.value = 'UI 用例已保存'; editingUi.value = null; await loadAll()
 }
 async function onImportFile(e: Event) {
@@ -626,20 +654,369 @@ async function deleteEnv(e: AnyObj) {
     message.value = `环境 ${e.name} 已删除`; await loadAll()
   })
 }
-const nav = [
-  { key: 'dash', label: '工作台', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z' },
-  { key: 'api', label: '接口用例', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6' },
-  { key: 'ui', label: 'UI 用例', icon: 'M3 5h18v13H3zM3 9h18M8 21h8' },
-  { key: 'run', label: '执行记录', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z' },
-  { key: 'env', label: '环境', icon: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3M12 19v3M2 12h3M19 12h3' },
-  { key: 'db', label: '数据库', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' },
-  { key: 'guide', label: '填写说明', icon: 'M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 1 2-2h13M9 7h6' },
-  { key: 'suites', label: '套件/定时', icon: 'M4 6h16M4 12h16M4 18h10M18 15l3 3-3 3' },
-  { key: 'vars', label: '变量', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9' },
-  { key: 'mock', label: 'Mock', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },
-  { key: 'logs', label: '操作日志', icon: 'M5 4h14v16H5zM9 8h6M9 12h6M9 16h4' },
-  { key: 'users', label: '用户与成员', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5' },
-  { key: 'tools', label: '工具', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z' },
+// --- 傻瓜式填写整包：向导/变量池/数据资产/影响清单 -------------------------------
+const keywords = ref<AnyObj[]>([])
+const assertionTemplates = ref<AnyObj[]>([])
+const caseTemplates = ref<AnyObj[]>([])
+const wizardStep = ref(1)
+const advancedMode = ref(false)
+const appliedTemplateId = ref<number | null>(null)
+const appliedAssertionId = ref<number | null>(null)
+const varTab = ref('global')
+const keywordCategory = ref('')
+const keywordQuery = ref('')
+const keywordEdit = ref<AnyObj | null>(null)
+const assertionEdit = ref<AnyObj | null>(null)
+const caseTemplateEdit = ref<AnyObj | null>(null)
+const toolTab = ref('notify')
+const impactModal = ref<AnyObj | null>(null)
+const impactPage = ref<AnyObj | null>(null)
+const impactChecked = ref(false)
+const impactSearch = ref('')
+const varPickerTarget = ref<((name: string) => void) | null>(null)
+const moduleEn = ref('')
+const MODULE_EN_MAP: AnyObj = { '登录': 'login', '商品中心': 'product', '商品': 'product',
+  '基础信息管理': 'basedata', '系统管理': 'system', '仓库': 'warehouse',
+  '库区': 'warehouse_area', '物料分类管理': 'item_type', '物料管理': 'item' }
+function suggestModuleEn(feature: string) {
+  if (MODULE_EN_MAP[feature]) return MODULE_EN_MAP[feature]
+  const slug = String(feature || '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
+  return slug
+}
+function onFeatureInput(feature: string) {
+  const suggested = suggestModuleEn(feature)
+  if (suggested) moduleEn.value = suggested
+}
+// 长按拖拽排序：触摸长按 350ms 触发，鼠标按下移动触发；虚线占位，松手保存 order
+const dragState = ref<AnyObj | null>(null)
+let dragTimer: any = null
+let suppressClick = false
+function rowPointerDown(kind: string, c: AnyObj, ev: PointerEvent) {
+  if (!canWrite.value) return
+  if ((ev.target as HTMLElement).closest('button,input,select,a')) return
+  const startX = ev.clientX, startY = ev.clientY
+  const begin = () => {
+    dragState.value = { kind, id: c.id, overId: c.id }
+    suppressClick = true
+  }
+  if (ev.pointerType === 'touch') {
+    dragTimer = setTimeout(begin, 350)
+  }
+  const move = (e: PointerEvent) => {
+    if (!dragState.value) {
+      if (ev.pointerType !== 'touch' &&
+          Math.hypot(e.clientX - startX, e.clientY - startY) > 6) begin()
+      else return
+    }
+    const el = document.elementFromPoint(e.clientX, e.clientY)
+      ?.closest('[data-drag-id]') as HTMLElement | null
+    if (el && dragState.value) dragState.value.overId = Number(el.dataset.dragId)
+  }
+  const up = async () => {
+    clearTimeout(dragTimer)
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    const st = dragState.value
+    dragState.value = null
+    if (!st || st.id === st.overId) { setTimeout(() => suppressClick = false, 50); return }
+    const list = st.kind === 'api' ? filteredApi.value : filteredUi.value
+    const ids = list.map((x: AnyObj) => x.id)
+    const from = ids.indexOf(st.id), to = ids.indexOf(st.overId)
+    if (from < 0 || to < 0) return
+    ids.splice(to, 0, ids.splice(from, 1)[0])
+    await guard(async () => {
+      await api(`/api/cases/${st.kind}/reorder`, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }) })
+      message.value = '排序已保存'
+      await loadAll()
+    })
+    setTimeout(() => suppressClick = false, 50)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+function rowClick(fn: () => void) { if (!suppressClick) fn() }
+
+function blankEasy(): AnyObj {
+  return { headers: [], params: [], data: [], assertions: [], extracts: [],
+           sql_assertions: [], files: [] }
+}
+const easy = ref<AnyObj>(blankEasy())
+const ASSERT_TYPES = [
+  { value: 'status_code', label: '状态码等于', title: '期望状态码', ph: '200' },
+  { value: 'code', label: '业务 code 等于', title: '期望 code', ph: '200' },
+  { value: 'contains', label: '响应包含文字', title: '期望包含的文字', ph: 'success' },
+  { value: 'time', label: '耗时小于(ms)', title: '耗时上限(ms)', ph: '1000' },
+  { value: 'field_equals', label: '字段等于', title: '期望值', ph: '期望值' },
+  { value: 'field_type', label: '字段类型', title: '期望类型', ph: 'str/int/list/dict/bool/float' },
+]
+const EXTRACT_TYPES = [
+  { value: 'jsonpath', label: 'JSONPath', title: 'JSONPath 表达式', ph: '如 data.token' },
+  { value: 'regex', label: '正则', title: '正则表达式', ph: "如 'id': '(.*?)'" },
+  { value: 'sql', label: 'SQL', title: 'SQL 查询', ph: '如 select id from ...' },
+]
+function assertMeta(t: string) { return ASSERT_TYPES.find(x => x.value === t) || ASSERT_TYPES[0] }
+function extractMeta(t: string) { return EXTRACT_TYPES.find(x => x.value === t) || EXTRACT_TYPES[0] }
+
+// 变量池：全局 -> 当前环境覆盖 -> 最近提取覆盖；secret 脱敏
+const varPool = computed(() => {
+  const pool: Record<string, AnyObj> = {}
+  for (const v of variables.value.filter((x: AnyObj) => (x.scope || 'global') === 'global'))
+    pool[v.name] = { value: v.value, source: v.is_secret ? '全局变量 · secret' : '全局变量' }
+  for (const v of variables.value.filter((x: AnyObj) => x.scope === 'env' && x.env_name === envName.value))
+    pool[v.name] = { value: v.value, source: `环境变量 · ${envName.value}${v.is_secret ? ' · secret' : ''}` }
+  for (const [name, value] of Object.entries(latestExtracted.value.variables || {}))
+    pool[name] = { value: typeof value === 'object' ? JSON.stringify(value) : String(value),
+                   source: `最近提取 · 执行 #${latestExtracted.value.run_id}` }
+  return pool
+})
+function varRefsIn(text: any): string[] {
+  return [...String(text || '').matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g)].map(m => m[1])
+}
+function editingVarRefs(): string[] {
+  const texts: string[] = []
+  if (editingApi.value) texts.push(JSON.stringify(editingApi.value.fields), JSON.stringify(easy.value))
+  if (editingUi.value) texts.push(JSON.stringify(editingUi.value))
+  return [...new Set(texts.flatMap(varRefsIn))]
+}
+function varLabel(name: string) { return '{{' + name + '}}' }
+function varChipTitle(name: string) {
+  const hit = varPool.value[name]
+  return hit ? `${name} = ${hit.value}（${hit.source}）`
+             : `${name} 未定义或未提取到：去「数据-变量管理」新建，或先执行提取它的用例`
+}
+function openVarPicker(apply: (name: string) => void) { varPickerTarget.value = apply }
+function pickVariable(name: string) {
+  varPickerTarget.value?.(name); varPickerTarget.value = null
+}
+
+async function applyCaseTemplate(t: AnyObj) {
+  appliedTemplateId.value = t.id
+  if (t.kind === 'api' && editingApi.value) {
+    Object.assign(editingApi.value.fields, JSON.parse(JSON.stringify(t.fields || {})))
+    easy.value = await api('/api/cases/api/easy-parse', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ fields: editingApi.value.fields })) })
+  } else if (t.kind === 'ui' && editingUi.value) {
+    Object.assign(editingUi.value.fields, JSON.parse(JSON.stringify(t.fields || {})))
+    if (t.steps?.length) editingUi.value.steps = JSON.parse(JSON.stringify(t.steps))
+  }
+  message.value = `已套用模板「${t.name}」，改模板不会回写本用例`
+}
+async function applyAssertionTemplate(t: AnyObj) {
+  appliedAssertionId.value = t.id
+  easy.value.assertions = JSON.parse(JSON.stringify(t.assertions || []))
+  easy.value.sql_assertions = JSON.parse(JSON.stringify(t.sql_assertions || []))
+  message.value = `已套用断言模板「${t.name}」`
+}
+async function recordTemplateApply(_entity: string, saved: AnyObj) {
+  const jobs: Promise<any>[] = []
+  if (appliedTemplateId.value) jobs.push(api(
+    `/api/templates/case/${appliedTemplateId.value}/apply`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ case_id: saved.id, case_uid: saved.case_uid,
+        title: saved.fields?.title, feature: saved.fields?.feature }) }))
+  if (appliedAssertionId.value) jobs.push(api(
+    `/api/templates/assertion/${appliedAssertionId.value}/apply`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ case_id: saved.id, case_uid: saved.case_uid,
+        title: saved.fields?.title, feature: saved.fields?.feature }) }))
+  appliedTemplateId.value = null; appliedAssertionId.value = null
+  await Promise.all(jobs).catch(() => {})
+}
+
+// 影响清单弹窗（分级：列全/模块折叠/汇总+清单分页）
+async function showImpact(title: string, impact: AnyObj, confirmLabel: string,
+                          onConfirm: (viewed: boolean) => Promise<void>,
+                          listPath = '') {
+  impactChecked.value = false; impactSearch.value = ''; impactPage.value = null
+  impactModal.value = { title, impact, confirmLabel, onConfirm, listPath }
+  if (impact.tier === 'summary' && listPath) await loadImpactPage(1)
+}
+async function loadImpactPage(pageNo: number) {
+  const m = impactModal.value; if (!m?.listPath) return
+  const sep = m.listPath.includes('?') ? '&' : '?'
+  impactPage.value = await api(
+    `${m.listPath}${sep}page=${pageNo}&page_size=50&q=${encodeURIComponent(impactSearch.value)}`)
+}
+function impactGroups(impact: AnyObj) {
+  const groups: Record<string, AnyObj[]> = {}
+  for (const r of impact.refs || []) (groups[r.feature || '未分模块'] ||= []).push(r)
+  return Object.entries(groups).map(([feature, refs]) => ({ feature, refs }))
+}
+async function confirmImpact() {
+  const m = impactModal.value; if (!m) return
+  await m.onConfirm(impactChecked.value)
+  impactModal.value = null
+}
+function copyImpactList(refs: AnyObj[]) {
+  copyText(refs.map(r => `${r.case_uid} ${r.title}`).join('\n'))
+}
+
+// 关键字增删改查
+const filteredKeywords = computed(() => keywords.value.filter(k =>
+  (!keywordCategory.value || k.category === keywordCategory.value) &&
+  (!keywordQuery.value || k.name.includes(keywordQuery.value) ||
+   (k.description || '').includes(keywordQuery.value))))
+function newKeyword() {
+  keywordEdit.value = { id: null, name: '', category: '操作', description: '', steps: [] }
+}
+function editKeyword(k: AnyObj) { keywordEdit.value = JSON.parse(JSON.stringify(k)) }
+async function saveKeyword() {
+  await guard(async () => {
+    const k = keywordEdit.value!
+    const body = pidBody({ name: k.name, category: k.category,
+      description: k.description, steps: k.steps, sync_refs: true })
+    try {
+      await api(k.id ? `/api/keywords/${k.id}` : '/api/keywords',
+        { method: k.id ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    } catch (err: any) {
+      // 改名影响确认：后端 409 带 impact 时走弹窗（api() 只抛 detail，这里先查引用）
+      const detail = await api(`/api/keywords/${k.id}`)
+      if (detail.impact?.total_cases) {
+        await showImpact(`改名关键字 ${detail.name} -> ${k.name}？`, detail.impact,
+          '确认改名并同步更新用例引用', async () => {
+            await api(`/api/keywords/${k.id}`, { method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...body, confirm_rename: true }) })
+            message.value = '关键字已改名，引用已同步'; keywordEdit.value = null
+            await loadAll()
+          }, `/api/keywords/${k.id}/impact`)
+        return
+      }
+      throw err
+    }
+    message.value = '关键字已保存'; keywordEdit.value = null; await loadAll()
+  })
+}
+async function deleteKeyword(k: AnyObj) {
+  await guard(async () => {
+    const detail = await api(`/api/keywords/${k.id}`)
+    const doDelete = async (viewed: boolean) => {
+      const r = await api(`/api/keywords/${k.id}`, { method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
+      message.value = `关键字 ${k.name} 已删除（删前备份已存操作日志，可恢复）`
+      ;(window as any).__lastKeywordBackup = r.backup
+      await loadAll()
+    }
+    if (!detail.impact?.total_cases) {
+      if (confirm(`删除关键字 ${k.name}？没有用例引用它。`)) await doDelete(false)
+      return
+    }
+    await showImpact(`删除关键字 ${k.name}？`, detail.impact,
+      `确认删除，影响上述 ${detail.impact.total_cases} 条用例`, doDelete,
+      `/api/keywords/${k.id}/impact`)
+  })
+}
+async function restoreKeyword() {
+  await guard(async () => {
+    const backup = (window as any).__lastKeywordBackup
+    await api('/api/keywords/restore', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody(backup ? { backup } : {})) })
+    message.value = '关键字已按删前备份恢复'; await loadAll()
+  })
+}
+
+// 断言/用例模板增删改查
+function newAssertionTemplate() {
+  assertionEdit.value = { id: null, name: '', description: '',
+    assertions: [{ type: 'code', value: '200' }], sql_assertions: [] }
+}
+async function saveAssertionTemplate() {
+  await guard(async () => {
+    const t = assertionEdit.value!
+    await api(t.id ? `/api/assertion-templates/${t.id}` : '/api/assertion-templates',
+      { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pidBody(t)) })
+    message.value = '断言模板已保存'; assertionEdit.value = null; await loadAll()
+  })
+}
+function newCaseTemplate(kind = 'api') {
+  caseTemplateEdit.value = { id: null, name: '', kind, description: '',
+    fields: kind === 'api' ? { method: 'get', path: '' } : {}, steps: [] }
+}
+async function saveCaseTemplate() {
+  await guard(async () => {
+    const t = caseTemplateEdit.value!
+    await api(t.id ? `/api/case-templates/${t.id}` : '/api/case-templates',
+      { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pidBody(t)) })
+    message.value = '用例模板已保存'; caseTemplateEdit.value = null; await loadAll()
+  })
+}
+async function saveAsTemplate(kind: string, c: AnyObj) {
+  const name = prompt('模板名称', `${c.fields.title || c.case_uid}模板`)
+  if (!name) return
+  await guard(async () => {
+    await api('/api/case-templates/from-case', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ kind, case_id: c.id, name })) })
+    message.value = '已存为用例模板'; await loadAll()
+  })
+}
+async function deleteTemplate(entity: string, t: AnyObj) {
+  await guard(async () => {
+    const base = entity === 'assertion' ? '/api/assertion-templates' : '/api/case-templates'
+    const detail = await api(`${base}/${t.id}`)
+    const doDelete = async (viewed: boolean) => {
+      await api(`${base}/${t.id}`, { method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
+      message.value = `模板「${t.name}」已删除（已建用例不受影响）`; await loadAll()
+    }
+    if (!detail.impact?.total_cases) {
+      if (confirm(`删除模板「${t.name}」？`)) await doDelete(false)
+      return
+    }
+    await showImpact(`删除模板「${t.name}」？`, detail.impact,
+      '确认删除（已建用例不受影响）', doDelete,
+      `/api/templates/${entity}/${t.id}/impact`)
+  })
+}
+function keywordHint(name: string) {
+  const k = keywords.value.find(x => x.name === name)
+  return k ? `${k.category} · ${k.description}` : '未知关键字（执行时会报错）'
+}
+function stepNeeds(name: string) {
+  if (['open', 'wait', 'execute_js'].includes(name)) return { by: false, value: false, data: true }
+  if (['refresh', 'forward', 'back', 'shot', 'accept_alert', 'dismiss_alert',
+       'switch_to_default_content', 'enter', 'login'].includes(name))
+    return { by: false, value: false, data: name === 'login' }
+  if (['input', 'select_by_text', 'select_by_value', 'upload', 'assert_text',
+       'assert_alert_text', 'get_attribute'].includes(name))
+    return { by: true, value: true, data: true }
+  if (['assert_url', 'assert_title'].includes(name)) return { by: false, value: false, data: true }
+  return { by: true, value: true, data: false }
+}
+
+const navGroups = [
+  { group: '', items: [
+    { key: 'dash', label: '工作台', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z' } ] },
+  { group: '用例', items: [
+    { key: 'api', label: '接口用例', icon: 'M8 6l-5 6 5 6M16 6l5 6-5 6' },
+    { key: 'ui', label: 'UI 用例', icon: 'M3 5h18v13H3zM3 9h18M8 21h8' } ] },
+  { group: '执行', items: [
+    { key: 'run', label: '执行记录', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM10 8l6 4-6 4z' },
+    { key: 'suites', label: '套件', icon: 'M4 6h16M4 12h16M4 18h10' },
+    { key: 'schedules', label: '定时任务', icon: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18zM12 7v5l3 3' } ] },
+  { group: '数据', items: [
+    { key: 'vars', label: '变量管理', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9' },
+    { key: 'assertTemplates', label: '断言模板', icon: 'm5 13 4 4L19 7' },
+    { key: 'keywords', label: '关键字', icon: 'M8 6 3 12l5 6M16 6l5 6-5 6' },
+    { key: 'caseTemplates', label: '用例模板', icon: 'M6 3h9l5 5v13H6zM14 3v6h6' } ] },
+  { group: '环境', items: [
+    { key: 'env', label: '环境与数据库', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' } ] },
+  { group: '工具', items: [
+    { key: 'tools', label: '工具', icon: 'M14 7a4 4 0 0 1 5.6-3.6L16 7l1 1 3.6-3.6A4 4 0 0 1 17 10l-8.5 8.5a2.1 2.1 0 0 1-3-3z' } ] },
+  { group: '系统', items: [
+    { key: 'users', label: '用户与成员', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5' },
+    { key: 'logs', label: '操作日志', icon: 'M5 4h14v16H5zM9 8h6M9 12h6M9 16h4' },
+    { key: 'backup', label: '备份恢复', icon: 'M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3' },
+    { key: 'guide', label: '填写说明', icon: 'M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 1 2-2h13M9 7h6' } ] },
 ]
 </script>
 
@@ -666,10 +1043,13 @@ const nav = [
       <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
     </select>
     <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[myRole] || '—' }}</div>
-    <button v-for="n in nav" :key="n.key" :class="{ on: page === n.key }" @click="page = n.key">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="n.icon" /></svg>
-      <span>{{ n.label }}</span>
-    </button>
+    <template v-for="g in navGroups" :key="g.group">
+      <div class="navgroup" v-if="g.group">{{ g.group }}</div>
+      <button v-for="n in g.items" :key="n.key" :class="{ on: page === n.key }" @click="page = n.key">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="n.icon" /></svg>
+        <span>{{ n.label }}</span>
+      </button>
+    </template>
     <button @click="dark = !dark"><span>{{ dark ? '浅色模式' : '深色模式' }}</span></button>
     <div class="foot">{{ currentUser?.username }} · {{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[currentUser?.role] || '' }}<br>
       <button class="chip" @click="logout()">退出登录</button><br>
@@ -758,7 +1138,12 @@ const nav = [
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
-        <tr v-for="c in filteredApi" :key="c.id" class="clickable" @click="editApi(c)">
+        <tr v-for="c in filteredApi" :key="c.id" class="clickable dragrow"
+          :data-drag-id="c.id"
+          :class="{ dragging: dragState?.kind === 'api' && dragState.id === c.id,
+                    'drag-over': dragState?.kind === 'api' && dragState.overId === c.id && dragState.id !== c.id }"
+          @pointerdown="rowPointerDown('api', c, $event)"
+          @click="rowClick(() => editApi(c))">
           <td><input type="checkbox" :checked="selectedApi.includes(c.id)" @click.stop
             @change="toggleSelect('api', c.id, ($event.target as HTMLInputElement).checked)"></td>
           <td class="mono">{{ c.fields.id }}</td><td>{{ c.fields.title }}</td>
@@ -770,69 +1155,174 @@ const nav = [
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap"><button class="chip" @click.stop="runApi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('api', c.id)">复制</button>
+            <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('api', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('api', c)">删除</button></td></tr>
       </table></div>
       <div class="card" v-if="editingApi">
-        <div class="sect">{{ editingApi.id ? '编辑用例' : '新建用例' }} · {{ editingApi.fields.title || '未命名' }}</div>
-        <div class="sect">基本信息</div>
-        <div class="form">
-          <div class="field"><label>编号 id</label><input v-model="editingApi.fields.id"></div>
-          <div class="field"><label>标题 title</label><input v-model="editingApi.fields.title"></div>
-          <div class="field"><label>模块 feature</label><input v-model="editingApi.fields.feature"></div>
-          <div class="field"><label>场景 story</label><input v-model="editingApi.fields.story"></div>
-          <div class="field"><label>执行顺序 order</label><input type="number" v-model.number="editingApi.fields.order"></div>
-          <div class="field"><label>请求方式 method</label>
-            <select v-model="editingApi.fields.method"><option>get</option><option>post</option><option>put</option><option>delete</option><option>patch</option></select></div>
-          <div class="field full"><label>路径 path <FieldHelp :entry="guideEntry('api','path')" /></label><input class="mono" v-model="editingApi.fields.path"></div>
+        <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新建接口用例' }} · {{ editingApi.fields.title || '未命名' }}
+          <button class="chip" style="float:right" @click="advancedMode = !advancedMode">
+            {{ advancedMode ? '傻瓜模式' : '高级模式（原始22字段）' }}</button></div>
+        <div class="wizardsteps" v-if="!advancedMode">
+          <button :class="{ on: wizardStep === 1 }" @click="wizardStep = 1">① 基本信息</button>
+          <button :class="{ on: wizardStep === 2 }" @click="wizardStep = 2">② 请求</button>
+          <button :class="{ on: wizardStep === 3 }" @click="wizardStep = 3">③ 断言与提取（可跳过）</button>
         </div>
-        <div class="sect" style="margin-top:18px">请求</div>
-        <div class="form">
-          <div class="field full"><label>请求头 headers <FieldHelp :entry="guideEntry('api','headers')" /></label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
-          <div class="field full"><label>URL 参数 params <FieldHelp :entry="guideEntry('api','params')" /></label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
-          <div class="field full"><label>表单参数 data（原样保存） <FieldHelp :entry="guideEntry('api','data')" /></label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
-          <div class="field full"><label>JSON 参数 json <FieldHelp :entry="guideEntry('api','json')" /></label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
-          <div class="field full"><label>文件参数 files（{"字段名":"服务器本地文件路径"}，multipart 上传；路径不存在执行时报错） <FieldHelp :entry="guideEntry('api','files')" /></label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
+        <div class="toolbar" v-if="!advancedMode && wizardStep === 1 && !editingApi.id">
+          <span class="mut">套用模板：</span>
+          <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'api')" :key="t.id"
+            :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
+          <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'api').length">暂无模板，去「数据-用例模板」建</span>
         </div>
-        <div class="sect" style="margin-top:18px">断言</div>
-        <div class="form">
-          <div class="field full"><label>校验 check（多重断言填 <FieldHelp :entry="guideEntry('api','check')" /> {"status_code":200,"code":200,"str":(...),"type":(...)}，单字段填字段名）</label>
-            <textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
-          <div class="field full"><label>预期 expected（单字段校验的预期值） <FieldHelp :entry="guideEntry('api','expected')" /></label>
-            <textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea></div>
-          <div class="field full"><label>数据库校验 sql_check（单条 SQL，或元组多条如 ("SQL1","SQL2")；须与 sql_expected 同时填写，执行时连环境数据库校验） <FieldHelp :entry="guideEntry('api','sql_check')" /></label>
-            <textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
-          <div class="field full"><label>数据库预期 sql_expected（预期值包含在查询结果中即通过；多条时填元组与 sql_check 一一对应） <FieldHelp :entry="guideEntry('api','sql_expected')" /></label>
-            <textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
+        <div v-if="advancedMode || wizardStep === 1">
+          <div class="form">
+            <div class="field"><label>模块 feature（选已有或直接输入新建）</label>
+              <input v-model="editingApi.fields.feature" list="api-features"
+                @input="onFeatureInput(editingApi.fields.feature)">
+              <datalist id="api-features"><option v-for="f in features" :key="f" :value="f" /></datalist>
+              <div class="help">用例归属的大模块，如 登录/商品中心</div></div>
+            <div class="field"><label>场景 story（选已有或直接输入新建）</label>
+              <input v-model="editingApi.fields.story" list="api-stories">
+              <datalist id="api-stories"><option v-for="st in allStories" :key="st" :value="st" /></datalist>
+              <div class="help">模块下面的小分类</div></div>
+            <div class="field"><label>用例名称 title</label><input v-model="editingApi.fields.title">
+              <div class="help">一句话说清测什么</div></div>
+            <div class="field"><label>编号 id（系统自增，不可手填）</label>
+              <input class="mono" :value="editingApi.id ? editingApi.fields.id : '保存时系统生成'"
+                readonly>
+              <div class="help">格式 模块英文名_四位数字，如 login_0001；删除不复用</div></div>
+            <div class="field" v-if="!editingApi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
+              <input class="mono" v-model="moduleEn" placeholder="如 login / order">
+              <div class="help">编号前缀，如填 order 生成 order_0001</div></div>
+            <div class="field"><label>执行顺序 order</label>
+              <input type="number" v-model.number="editingApi.fields.order"></div>
+            <div class="field"><label>启用 is_true</label>
+              <select v-model="editingApi.fields.is_true"><option :value="true">启用</option>
+                <option :value="false">停用</option></select></div>
+          </div>
         </div>
-        <div class="sect" style="margin-top:18px">提取</div>
-        <div class="form">
-          <div class="field"><label>JSON 提取 jsonExData <FieldHelp :entry="guideEntry('api','jsonExData')" /></label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
-          <div class="field"><label>SQL 提取 sqlExData（{"变量名":"SQL"}，执行时查库提取整行） <FieldHelp :entry="guideEntry('api','sqlExData')" /></label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
-          <div class="field"><label>正则提取 reExData <FieldHelp :entry="guideEntry('api','reExData')" /></label><input class="mono" v-model="editingApi.fields.reExData"></div>
+        <div v-if="advancedMode || wizardStep === 2">
+          <div class="form">
+            <div class="field"><label>请求方式 method</label>
+              <select v-model="editingApi.fields.method"><option>get</option><option>post</option>
+                <option>put</option><option>delete</option><option>patch</option></select></div>
+            <div class="field"><label>地址 path
+              <button class="varbtn" type="button"
+                @click="openVarPicker(n => editingApi!.fields.path += '{{' + n + '}}')">插入变量</button></label>
+              <input class="mono" v-model="editingApi.fields.path">
+              <div class="help">相对地址即可，前面自动拼环境地址</div></div>
+            <div class="field"><label>重试 reruns</label>
+              <input type="number" v-model.number="editingApi.fields.reruns">
+              <div class="help">失败后重试次数，0 不重试</div></div>
+            <div class="field"><label>Mock is_mock</label>
+              <select v-model="editingApi.fields.is_mock"><option :value="true">是（走 mock_url）</option>
+                <option :value="false">否</option></select></div>
+          </div>
+          <template v-if="!advancedMode">
+            <div v-for="grp in [['headers','请求头 headers','如 Authorization'],['params','URL 参数 params','如 page'],['data','表单参数 data','如 username']]"
+              :key="grp[0]">
+              <div class="sect" style="margin-top:16px">{{ grp[1] }}</div>
+              <div class="kvrow" v-for="(row, i) in easy[grp[0]]" :key="i">
+                <div><label>参数名</label><input class="mono" v-model="row.key" :placeholder="grp[2]"></div>
+                <div><label>参数值
+                  <button class="varbtn" type="button"
+                    @click="openVarPicker(n => row.value = (row.value || '') + '{{' + n + '}}')">插入变量</button></label>
+                  <input class="mono" v-model="row.value"></div>
+                <button class="xbtn" @click="easy[grp[0]].splice(i, 1)">×</button>
+              </div>
+              <button class="addrow" @click="easy[grp[0]].push({ key: '', value: '' })">＋ 加一行</button>
+            </div>
+            <div class="field full" style="margin-top:12px"><label>JSON 请求体 json（可选）</label>
+              <textarea class="mono" rows="3" v-model="editingApi.fields.json"
+                placeholder='{"name": "测试仓库"}'></textarea>
+              <div class="help">填 JSON 对象；与表单参数二选一常用</div></div>
+            <div class="sect" style="margin-top:16px">文件上传 files（可选多行）</div>
+            <div class="kvrow files" v-for="(row, i) in easy.files" :key="i">
+              <div><label>字段名</label><input class="mono" v-model="row.field" placeholder="file"></div>
+              <div><label>文件名（可空）</label><input class="mono" v-model="row.filename"></div>
+              <div><label>服务器本地路径</label><input class="mono" v-model="row.path"></div>
+              <button class="xbtn" @click="easy.files.splice(i, 1)">×</button>
+            </div>
+            <button class="addrow" @click="easy.files.push({ field: '', filename: '', path: '' })">＋ 加一个文件</button>
+          </template>
+          <div class="form" v-else style="margin-top:12px">
+            <div class="field full"><label>headers 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
+            <div class="field full"><label>params 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
+            <div class="field full"><label>data 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
+            <div class="field full"><label>json 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
+            <div class="field full"><label>files 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
+          </div>
         </div>
-        <div class="sect" style="margin-top:18px">执行</div>
-        <div class="form">
-          <div class="field"><label>重试 reruns（失败后重试次数，0 不重试） <FieldHelp :entry="guideEntry('api','reruns')" /></label><input type="number" v-model.number="editingApi.fields.reruns"></div>
-          <div class="field"><label>Mock is_mock <FieldHelp :entry="guideEntry('api','is_mock')" /></label>
-            <select v-model="editingApi.fields.is_mock"><option :value="true">是（走 mock_url）</option><option :value="false">否</option></select></div>
-          <div class="field"><label>启用 is_true <FieldHelp :entry="guideEntry('api','is_true')" /></label>
-            <select v-model="editingApi.fields.is_true"><option :value="true">启用</option><option :value="false">停用</option></select></div>
+        <div v-if="advancedMode || wizardStep === 3">
+          <template v-if="!advancedMode">
+            <div class="sect" style="margin-top:8px">断言（可加多行 = 多重断言）
+              <span class="mut" style="font-weight:400">套用断言模板：</span>
+              <button class="chip" v-for="t in assertionTemplates" :key="t.id"
+                :class="{ on: appliedAssertionId === t.id }"
+                @click="applyAssertionTemplate(t)">{{ t.name }}</button></div>
+            <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
+              <div><label>断言类型</label>
+                <select v-model="row.type"><option v-for="t in ASSERT_TYPES" :key="t.value"
+                  :value="t.value">{{ t.label }}</option></select></div>
+              <div v-if="row.type === 'field_equals' || row.type === 'field_type'">
+                <label>字段名</label><input class="mono" v-model="row.field" placeholder="如 name"></div>
+              <div><label>{{ assertMeta(row.type).title }}</label>
+                <input class="mono" v-model="row.value" :placeholder="assertMeta(row.type).ph"></div>
+              <button class="xbtn" @click="easy.assertions.splice(i, 1)">×</button>
+            </div>
+            <button class="addrow" @click="easy.assertions.push({ type: 'code', value: '200' })">＋ 加一条断言</button>
+            <div class="sect" style="margin-top:16px">SQL 断言（可选多行，执行时连环境数据库校验）</div>
+            <div class="kvrow" v-for="(row, i) in easy.sql_assertions" :key="i">
+              <div><label>SQL 查询</label><input class="mono" v-model="row.sql"
+                placeholder="select name from ..."></div>
+              <div><label>期望包含</label><input class="mono" v-model="row.expected"></div>
+              <button class="xbtn" @click="easy.sql_assertions.splice(i, 1)">×</button>
+            </div>
+            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '' })">＋ 加一条 SQL 断言</button>
+            <div class="sect" style="margin-top:16px">提取变量（可加多行，类型可混搭）</div>
+            <p class="mut">执行后存进变量池，后面用例用双花括号变量名引用；同一条用例可同时提取多个。</p>
+            <div v-for="(row, i) in easy.extracts" :key="i" class="extractrow">
+              <div class="kvrow">
+                <div><label>提取方式</label>
+                  <select v-model="row.type"><option v-for="t in EXTRACT_TYPES" :key="t.value"
+                    :value="t.value">{{ t.label }}</option></select></div>
+                <div><label>变量名</label><input class="mono" v-model="row.name" placeholder="如 token"></div>
+                <button class="xbtn" @click="easy.extracts.splice(i, 1)">×</button>
+              </div>
+              <div class="field"><label>{{ extractMeta(row.type).title }}</label>
+                <input class="mono" v-model="row.expression" :placeholder="extractMeta(row.type).ph"></div>
+            </div>
+            <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 加一个提取（任意类型）</button>
+          </template>
+          <div class="form" v-else>
+            <div class="field full"><label>check 原始</label><textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
+            <div class="field full"><label>expected 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea></div>
+            <div class="field full"><label>sql_check 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
+            <div class="field full"><label>sql_expected 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
+            <div class="field"><label>jsonExData 原始</label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
+            <div class="field"><label>sqlExData 原始</label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
+            <div class="field"><label>reExData 原始</label><input class="mono" v-model="editingApi.fields.reExData"></div>
+          </div>
+        </div>
+        <div class="varrefs" v-if="editingVarRefs().length">
+          <span class="mut">引用变量：</span>
+          <span v-for="name in editingVarRefs()" :key="name" class="varchip"
+            :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn" @click="saveApi">保存</button>
+          <button class="btn ghost" v-if="!advancedMode && wizardStep > 1" @click="wizardStep--">上一步</button>
+          <button class="btn" v-if="!advancedMode && wizardStep < 3" @click="wizardStep++">
+            {{ wizardStep === 1 ? '下一步：填请求' : '下一步：断言与提取' }}</button>
+          <button class="btn" :disabled="!canWrite" @click="saveApi">保存</button>
           <button class="btn ghost" @click="editingApi = null">取消</button>
           <span class="sp" style="flex:1"></span>
           <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-          <button class="btn ghost" :disabled="debugBusy" @click="debugApi">{{ debugBusy ? '试运行中…' : '▶ 试运行' }}</button></div>
-        <p class="mut" style="margin-top:6px">试运行直接执行当前表单内容（不保存、不建执行记录，只执行一次）；未保存的修改也会生效。</p>
-        <p class="mut" style="margin-top:6px">变量引用（双花括号变量名）说明 <FieldHelp :entry="guideEntry('api','variables')" />
-          · 函数调用 / OCR 验证码 get_res_sn_text() 说明 <FieldHelp :entry="guideEntry('api','function_call')" />
-          · 全部字段见「填写说明」页</p>
+          <button class="btn ghost" :disabled="debugBusy || !canWrite" @click="debugApi">{{ debugBusy ? '试运行中…' : '▶ 试运行' }}</button></div>
+        <p class="mut" style="margin-top:6px">保存时后台把多行填写组装回 Excel 原 22 列格式；试运行执行当前表单（不保存、只跑一次）。函数调用/OCR 说明见填写说明页。</p>
         <div v-if="debugResult" style="margin-top:12px">
           <div class="sect">试运行结果
             <span class="tag" :class="debugResult.status === 'passed' ? 'ok' : 'bad'">{{ debugResult.status }}</span>
             <span class="mut" v-if="debugResult.status_code">HTTP {{ debugResult.status_code }} · {{ debugResult.duration_ms }} ms</span></div>
-          <p class="mut" v-for="(f, i) in debugResult.failures" :key="i" style="color:var(--bad, #c0392b)">断言失败：{{ f }}</p>
+          <p class="mut" v-for="(f, i) in debugResult.failures" :key="i" style="color:var(--bad)">断言失败：{{ f }}</p>
           <div v-if="debugResult.extracted && Object.keys(debugResult.extracted).length">
             <div class="sect" style="font-size:13.5px">提取变量</div>
             <div class="log">{{ JSON.stringify(debugResult.extracted, null, 2) }}</div></div>
@@ -859,12 +1349,25 @@ const nav = [
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','delete')">批量删除</button>
         <span class="mut">login 关键字打开所选环境的 base_url；open 相对路径也拼 base_url。</span></div>
+      <div class="toolbar"><input class="search" v-model="uiQuery" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库">
+        <button class="chip" :class="{ on: !uiFeatureFilter }" @click="uiFeatureFilter = ''; uiStoryFilter = ''">全部模块</button>
+        <button v-for="f in uiFeatures" :key="f" class="chip" :class="{ on: uiFeatureFilter === f }"
+          @click="uiFeatureFilter = f; uiStoryFilter = ''">{{ f }}</button></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部</button>
+        <button class="chip" :class="{ on: !uiStoryFilter }" @click="uiStoryFilter = ''">全部场景</button>
+        <button v-for="st in uiStories" :key="st" class="chip" :class="{ on: uiStoryFilter === st }"
+          @click="uiStoryFilter = st">{{ st }}</button>
+        <span class="mut">Sheet：</span>
+        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
-        <tr v-for="c in filteredUi" :key="c.id" class="clickable" @click="editUi(c)">
+        <tr v-for="c in filteredUi" :key="c.id" class="clickable dragrow"
+          :data-drag-id="c.id"
+          :class="{ dragging: dragState?.kind === 'ui' && dragState.id === c.id,
+                    'drag-over': dragState?.kind === 'ui' && dragState.overId === c.id && dragState.id !== c.id }"
+          @pointerdown="rowPointerDown('ui', c, $event)"
+          @click="rowClick(() => editUi(c))">
           <td><input type="checkbox" :checked="selectedUi.includes(c.id)" @click.stop
             @change="toggleSelect('ui', c.id, ($event.target as HTMLInputElement).checked)"></td>
           <td class="mono">{{ c.fields.id }}</td><td>{{ c.fields.title }}</td>
@@ -873,36 +1376,90 @@ const nav = [
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap"><button class="chip" @click.stop="runUi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('ui', c.id)">复制</button>
+            <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('ui', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('ui', c)">删除</button></td></tr>
       </table></div>
       <div class="card" v-if="editingUi">
-        <div class="sect">{{ editingUi.id ? '编辑用例' : '新建用例' }} · {{ editingUi.fields.title || '未命名' }}</div>
-        <div class="form">
-          <div class="field"><label>标题 title</label><input v-model="editingUi.fields.title"></div>
-          <div class="field"><label>编号 id</label><input v-model="editingUi.fields.id"></div>
-          <div class="field"><label>模块 feature</label><input v-model="editingUi.fields.feature"></div>
-          <div class="field"><label>场景 story</label><input v-model="editingUi.fields.story"></div>
-          <div class="field"><label>Sheet</label><input v-model="editingUi.sheet"></div>
-          <div class="field"><label>启用 is_true <FieldHelp :entry="guideEntry('ui','is_true')" /></label>
-            <select v-model="editingUi.fields.is_true"><option :value="true">启用</option><option :value="false">停用</option></select></div>
+        <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新建 UI 用例' }} · {{ editingUi.fields.title || '未命名' }}</div>
+        <div class="wizardsteps">
+          <button :class="{ on: wizardStep === 1 }" @click="wizardStep = 1">① 基本信息</button>
+          <button :class="{ on: wizardStep === 2 }" @click="wizardStep = 2">② 步骤</button>
+          <button :class="{ on: wizardStep === 3 }" @click="wizardStep = 3">③ 检查断言（可跳过）</button>
         </div>
-        <div class="sect" style="margin-top:18px">步骤
-          <span class="mut" style="font-weight:400">index 组元素索引说明 <FieldHelp :entry="guideEntry('ui','index')" />
-          · login 业务关键字 <FieldHelp :entry="guideEntry('ui','login')" />
-          · get_attribute <FieldHelp :entry="guideEntry('ui','get_attribute')" /></span></div>
-        <div style="overflow-x:auto"><table>
-          <tr><th>步</th><th>步骤名称 step_name</th><th>关键字 keyword <FieldHelp :entry="guideEntry('ui','keyword')" /></th><th>定位 by <FieldHelp :entry="guideEntry('ui','by')" /></th><th>元素 value <FieldHelp :entry="guideEntry('ui','value')" /></th><th>数据 data <FieldHelp :entry="guideEntry('ui','data')" /></th><th>索引 index</th></tr>
-          <tr v-for="(s, i) in editingUi.steps" :key="i">
-            <td><input class="mono" style="width:56px" v-model="s.fields.step_num"></td>
-            <td><input v-model="s.fields.step_name"></td>
-            <td><select v-model="s.fields.keyword"><option v-for="k in keywordNames" :key="k">{{ k }}</option></select></td>
-            <td><select v-model="s.fields.by"><option value="">—</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></td>
-            <td><input class="mono" v-model="s.fields.value"></td>
-            <td><input class="mono" v-model="s.fields.data"></td>
-            <td><input class="mono" style="width:64px" v-model="s.fields.index" placeholder="留空"></td></tr>
-        </table></div>
-        <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveUi">保存</button>
+        <div class="toolbar" v-if="wizardStep === 1 && !editingUi.id">
+          <span class="mut">套用模板：</span>
+          <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'ui')" :key="t.id"
+            :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
+          <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'ui').length">暂无 UI 模板，可在列表「存模板」或去「数据-用例模板」建</span>
+        </div>
+        <div class="form" v-if="wizardStep === 1">
+          <div class="field"><label>模块 feature（选已有或直接输入新建）</label>
+            <input v-model="editingUi.fields.feature" list="ui-features"
+              @input="onFeatureInput(editingUi.fields.feature)">
+            <datalist id="ui-features"><option v-for="f in uiFeatures" :key="f" :value="f" /></datalist></div>
+          <div class="field"><label>场景 story（选已有或直接输入新建）</label>
+            <input v-model="editingUi.fields.story" list="ui-stories">
+            <datalist id="ui-stories"><option v-for="st in uiStories" :key="st" :value="st" /></datalist></div>
+          <div class="field"><label>用例名称 title</label><input v-model="editingUi.fields.title"></div>
+          <div class="field"><label>编号 id（系统自增，不可手填）</label>
+            <input class="mono" :value="editingUi.id ? editingUi.fields.id : '保存时系统生成'" readonly>
+            <div class="help">格式 模块英文名_四位数字，删除不复用</div></div>
+          <div class="field" v-if="!editingUi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
+            <input class="mono" v-model="moduleEn" placeholder="如 warehouse">
+            <div class="help">编号前缀，如填 warehouse 生成 warehouse_0001</div></div>
+          <div class="field"><label>Sheet</label><input v-model="editingUi.sheet" list="ui-sheets">
+            <datalist id="ui-sheets"><option v-for="s in sheets" :key="s" :value="s" /></datalist></div>
+          <div class="field"><label>启用 is_true</label>
+            <select v-model="editingUi.fields.is_true"><option :value="true">启用</option>
+              <option :value="false">停用</option></select></div>
+        </div>
+        <div v-if="wizardStep === 2">
+          <p class="mut" style="margin-bottom:10px">关键字下拉带中文说明；选完只露这步要填的项。业务关键字执行/导出时展开为原始步骤。</p>
+          <div v-for="(s, i) in editingUi.steps" :key="i" class="extractrow">
+            <div class="kvrow assert">
+              <div><label>第 {{ i + 1 }} 步 · 步骤名称</label><input v-model="s.fields.step_name"></div>
+              <div><label>关键字（{{ keywordHint(s.fields.keyword) }}）</label>
+                <select v-model="s.fields.keyword">
+                  <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option>
+                </select></div>
+              <button class="xbtn" @click="editingUi.steps.splice(i, 1)">×</button>
+            </div>
+            <div class="form" style="margin-top:8px">
+              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>定位方式 by</label>
+                <select v-model="s.fields.by"><option value="">—</option>
+                  <option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></div>
+              <div class="field" v-if="stepNeeds(s.fields.keyword).value"><label>元素信息 value</label>
+                <input class="mono" v-model="s.fields.value"></div>
+              <div class="field" v-if="stepNeeds(s.fields.keyword).data"><label>数据 data
+                <button class="varbtn" type="button"
+                  @click="openVarPicker(n => s.fields.data = (s.fields.data || '') + '{{' + n + '}}')">插入变量</button></label>
+                <input class="mono" v-model="s.fields.data"></div>
+              <div class="field"><label>组元素索引 index（可空）</label>
+                <input class="mono" v-model="s.fields.index" placeholder="留空"></div>
+            </div>
+          </div>
+          <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
+        </div>
+        <div v-if="wizardStep === 3">
+          <p class="mut">断言步一览（关键字分类为「断言」的步骤）：</p>
+          <table><tr><th>步</th><th>步骤名称</th><th>关键字</th><th>说明</th></tr>
+            <tr v-for="(s, i) in editingUi.steps.filter((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))" :key="i">
+              <td>{{ s.fields.step_num }}</td><td>{{ s.fields.step_name }}</td>
+              <td class="mono">{{ s.fields.keyword }}</td><td class="mut">{{ keywordHint(s.fields.keyword) }}</td></tr>
+          </table>
+          <p class="mut" v-if="!editingUi.steps.some((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))">
+            还没有断言步，回第②步加 assert_text 等断言关键字。</p>
+        </div>
+        <div class="varrefs" v-if="editingVarRefs().length">
+          <span class="mut">引用变量：</span>
+          <span v-for="name in editingVarRefs()" :key="name" class="varchip"
+            :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
+        </div>
+        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn ghost" v-if="wizardStep > 1" @click="wizardStep--">上一步</button>
+          <button class="btn" v-if="wizardStep < 3" @click="wizardStep++">
+            {{ wizardStep === 1 ? '下一步：填步骤' : '下一步：检查断言' }}</button>
+          <button class="btn" :disabled="!canWrite" @click="saveUi">保存</button>
           <button class="btn ghost" @click="editingUi = null">取消</button></div>
       </div>
     </section>
@@ -970,51 +1527,7 @@ const nav = [
     </section>
 
     <section v-if="page === 'env'">
-      <div class="top"><h1>环境</h1><div class="sub">环境与数据库配置增删改；密钥脱敏显示（****** 表示不修改），不写入用例与 Excel。</div></div>
-      <div class="card c2card">
-        <div class="c2group">环境与数据库<span class="c2line"></span></div>
-        <div class="c2item" v-for="(e, i) in envs" :key="e.id">
-          <div class="c2tile" :class="ENV_TILES[i % ENV_TILES.length]">
-            <svg viewBox="0 0 24 24"><path :d="i % 2 ? ICONS.server : ICONS.db" /></svg></div>
-          <div class="c2grow"><span class="c2name">{{ e.name }} 环境</span>
-            <span class="tag ok" v-if="e.name === envName">当前</span>
-            <div class="c2meta">{{ e.base_url || '未配置 base_url' }} · {{ e.db_host || '未配置数据库' }}<template v-if="e.db_host">:{{ e.db_port }}/{{ e.db_name }}</template>
-              <template v-if="dbTestResult[e.id]"> · {{ dbTestResult[e.id].message }}</template></div></div>
-          <button class="c2icon test" title="测试连接" @click="testDb(e)">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></button>
-          <button class="c2icon edit" title="编辑" :disabled="!canWrite" @click="editEnv(e)">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon del" title="删除" :disabled="!canWrite" @click="deleteEnv(e)">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.trash" /></svg></button>
-        </div>
-        <p class="mut" v-if="!envs.length" style="padding:12px 4px">暂无环境，点下方新增。</p>
-        <button class="c2add" :disabled="!canWrite" @click="newEnv">
-          <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
-        <div class="c2form" v-if="envEdit">
-          <div class="sect">{{ envEdit.id ? '编辑环境 · ' + envEdit.name : '新增环境' }}</div>
-          <div class="form">
-            <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test"></div>
-            <div class="field"><label>接口地址 base_url</label><input class="mono" v-model="envEdit.base_url"></div>
-            <div class="field"><label>数据库主机</label><input class="mono" v-model="envEdit.db_host"></div>
-            <div class="field"><label>端口</label><input type="number" v-model.number="envEdit.db_port"></div>
-            <div class="field"><label>库名</label><input v-model="envEdit.db_name"></div>
-            <div class="field"><label>用户名</label><input v-model="envEdit.db_user"></div>
-            <div class="field"><label>密码（****** 表示不修改）</label>
-              <input type="password" v-model="envEdit.db_password"></div>
-            <div class="field"><label>Mock 地址（填 builtin 指向内建 Mock）</label>
-              <input class="mono" v-model="envEdit.mock_url" placeholder="builtin 或 https://mock.example.com"></div>
-          </div>
-          <div style="margin-top:14px;display:flex;gap:8px">
-            <button class="btn" @click="saveEnvEdit">保存</button>
-            <button class="btn ghost" @click="envEdit = null">取消</button></div>
-          <p class="mut" style="margin-top:8px">删除二次确认；被套件/定时引用的环境删除时后端会拦截并提示影响。</p>
-        </div>
-      </div>
-    </section>
-
-    <section v-if="page === 'db'">
-      <div class="top"><h1>数据库</h1>
-        <div class="sub">各环境 MySQL 配置增删改，密码脱敏；闪电图标测试连接（后端实际连接，超时 5 秒），失败如实报错。SQL 断言/提取执行时使用此配置。</div></div>
+      <div class="top"><h1>环境与数据库</h1><div class="sub">环境与数据库配置增删改；密钥脱敏显示（****** 表示不修改），不写入用例与 Excel。</div></div>
       <div class="card c2card">
         <div class="c2group">环境与数据库<span class="c2line"></span></div>
         <div class="c2item" v-for="(e, i) in envs" :key="e.id">
@@ -1099,7 +1612,7 @@ const nav = [
     </section>
 
     <section v-if="page === 'suites'">
-      <div class="top"><h1>执行套件与定时任务</h1><span class="sp"></span>
+      <div class="top"><h1>套件</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button>
         <div class="sub">套件按模块 feature / 场景 story / 勾选用例组合（取并集），一键执行；定时任务用 5 段 cron（分 时 日 月 周，服务器本地时区）自动触发套件。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
@@ -1162,6 +1675,11 @@ const nav = [
           <button class="btn" @click="saveSuite">保存套件</button>
           <button class="btn ghost" @click="suiteEdit = null">取消</button></div>
       </div>
+    </section>
+
+    <section v-if="page === 'schedules'">
+      <div class="top"><h1>定时任务</h1>
+        <div class="sub">5 段 cron（分 时 日 月 周，服务器本地时区）自动触发套件。</div></div>
       <div class="card"><div class="sect">定时任务</div>
         <table v-if="schedules.length">
           <tr><th>套件</th><th>cron</th><th>状态</th><th>下次执行</th><th>上次执行</th><th></th></tr>
@@ -1194,19 +1712,24 @@ const nav = [
     </section>
 
     <section v-if="page === 'vars'">
-      <div class="top"><h1>全局变量</h1><span class="sp"></span>
+      <div class="top"><h1>变量管理</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newVariable">＋ 新建变量</button>
-        <div class="sub">执行时注入变量池，用例里用双花括号变量名引用；secret 变量接口返回脱敏，注入时用真实值。</div></div>
-      <div class="card" style="padding:4px 6px"><table>
-        <tr><th>变量名</th><th>值</th><th>说明</th><th>类型</th><th></th></tr>
-        <tr v-for="v in variables" :key="v.id">
+        <div class="sub">注入顺序：提取变量 &gt; 环境变量（当前 {{ envName }}）&gt; 全局变量；secret 脱敏显示，注入用真实值。填写用例时可点「插入变量」选择。</div></div>
+      <div class="toolbar">
+        <button class="chip" :class="{ on: varTab === 'global' }" @click="varTab = 'global'">全局变量</button>
+        <button class="chip" :class="{ on: varTab === 'env' }" @click="varTab = 'env'">环境变量</button>
+        <button class="chip" :class="{ on: varTab === 'extracted' }" @click="varTab = 'extracted'">最近提取</button>
+      </div>
+      <div class="card" style="padding:4px 6px" v-if="varTab !== 'extracted'"><table>
+        <tr><th>变量名</th><th>值</th><th>说明</th><th>来源</th><th></th></tr>
+        <tr v-for="v in variables.filter(x => (x.scope || 'global') === varTab)" :key="v.id">
           <td class="mono">{{ v.name }}</td><td class="mono mut">{{ v.value }}</td>
           <td class="mut">{{ v.description }}</td>
-          <td><span class="tag" :class="v.is_secret ? 'warn' : 'ok'">{{ v.is_secret ? 'secret' : '普通' }}</span></td>
+          <td><span class="tag" :class="v.is_secret ? 'warn' : 'ok'">{{ v.scope === 'env' ? '环境 · ' + v.env_name : '全局' }}{{ v.is_secret ? ' · secret' : '' }}</span></td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="variableEdit = { ...v }">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteVariable(v)">删除</button></td></tr>
-      </table><p class="mut" v-if="!variables.length" style="padding:12px">暂无全局变量。</p></div>
+      </table><p class="mut" v-if="!variables.filter(x => (x.scope || 'global') === varTab).length" style="padding:12px">暂无变量，点「新建变量」。</p></div>
       <div class="card" v-if="variableEdit">
         <div class="sect">{{ variableEdit.id ? '编辑变量' : '新建变量' }}</div>
         <div class="form">
@@ -1214,6 +1737,12 @@ const nav = [
           <div class="field"><label>值{{ variableEdit.is_secret ? '（****** 表示不修改）' : '' }}</label>
             <input class="mono" v-model="variableEdit.value"></div>
           <div class="field"><label>说明</label><input v-model="variableEdit.description"></div>
+          <div class="field"><label>作用域</label>
+            <select v-model="variableEdit.scope"><option value="global">全局变量</option>
+              <option value="env">环境变量</option></select></div>
+          <div class="field" v-if="variableEdit.scope === 'env'"><label>所属环境</label>
+            <select v-model="variableEdit.env_name">
+              <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
           <div class="field"><label>secret（脱敏显示）</label>
             <select v-model="variableEdit.is_secret"><option :value="false">否</option>
               <option :value="true">是</option></select></div>
@@ -1222,7 +1751,7 @@ const nav = [
           <button class="btn" @click="saveVariable">保存</button>
           <button class="btn ghost" @click="variableEdit = null">取消</button></div>
       </div>
-      <div class="card"><div class="sect">最近一次执行提取变量
+      <div class="card" v-if="varTab === 'extracted'"><div class="sect">最近一次执行提取变量
         <span class="mut" v-if="latestExtracted.run_id">· 执行 #{{ latestExtracted.run_id }}
           · {{ latestExtracted.env_name }} 环境</span></div>
         <p class="mut" v-if="!latestExtracted.run_id">还没有已完成执行。</p>
@@ -1234,6 +1763,7 @@ const nav = [
 
     <section v-if="page === 'mock'">
       <div class="top"><h1>Mock 规则</h1><span class="sp"></span>
+        <button class="btn ghost" @click="page = 'tools'; toolTab = 'mock'">← 工具</button>
         <button class="btn" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button>
         <div class="sub">内置 Mock 服务：请求 /mock/路径 按规则返回（路径支持 {参数} 单段与 * 通配）。is_mock 用例把环境 mock_url 填 builtin 即指向本服务（按当前项目隔离）。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
@@ -1278,7 +1808,7 @@ const nav = [
         <div class="sub">当前项目内用例/环境/套件等增删改记录（含操作人），最近 100 条。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: !logFilter }" @click="logFilter = ''; loadLogs()">全部</button>
-        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['mock_rule','Mock'],['project','项目'],['project_member','成员']]"
+        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['keyword','关键字'],['assertion_template','断言模板'],['case_template','用例模板'],['mock_rule','Mock'],['project','项目'],['project_member','成员']]"
           :key="t[0]" :class="{ on: logFilter === t[0] }"
           @click="logFilter = t[0]; loadLogs()">{{ t[1] }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
@@ -1358,16 +1888,23 @@ const nav = [
 
     <section v-if="page === 'tools'">
       <div class="top"><h1>工具</h1>
-        <div class="sub">工具配置增删改；点编辑图标展开对应配置，未实现的能力如实标注。</div></div>
-      <div class="card c2card">
+        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Redis / CI 触发 / 模板下载。</div></div>
+      <div class="toolbar">
+        <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'">通知</button>
+        <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'">Mock</button>
+        <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'">Redis</button>
+        <button class="chip" :class="{ on: toolTab === 'ci' }" @click="toolTab = 'ci'">CI 触发</button>
+        <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'">模板下载</button>
+      </div>
+      <div class="card c2card" v-if="false">
         <div class="c2group">工具配置<span class="c2line"></span></div>
         <div class="c2item">
           <div class="c2tile orange"><svg viewBox="0 0 24 24"><path :d="ICONS.bell" /></svg></div>
           <div class="c2grow"><span class="c2name">通知 · 钉钉/企微/邮件</span>
             <div class="c2meta">webhook 脱敏 · 执行完自动发送</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'notify' ? '' : 'notify'">
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolOpen === 'notify' ? '' : 'notify'">
+          <button class="c2icon chev" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
           <div class="c2tile purple"><svg viewBox="0 0 24 24"><path :d="ICONS.cube" /></svg></div>
@@ -1381,26 +1918,26 @@ const nav = [
           <div class="c2tile pink"><svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></div>
           <div class="c2grow"><span class="c2name">Redis 工具</span>
             <div class="c2meta">连接配置 · 测试连接 · key 查看</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'redis' ? '' : 'redis'">
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolOpen === 'redis' ? '' : 'redis'">
+          <button class="c2icon chev" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
           <div class="c2tile green"><svg viewBox="0 0 24 24"><path :d="ICONS.key" /></svg></div>
           <div class="c2grow"><span class="c2name">CI 触发</span>
             <div class="c2meta">POST /api/ci/run · token 脱敏</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolOpen === 'ci' ? '' : 'ci'">
+          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'ci' ? '' : 'ci'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolOpen === 'ci' ? '' : 'ci'">
+          <button class="c2icon chev" @click="toolOpen = toolTab === 'ci' ? '' : 'ci'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
           <div class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
           <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywordTotal }}</span>
-            <div class="c2meta">基础/断言/业务分组 · Excel 模板下载</div></div>
-          <button class="c2icon chev" @click="toolOpen = toolOpen === 'keywords' ? '' : 'keywords'">
+            <div class="c2meta">操作/断言/业务分组 · Excel 模板下载</div></div>
+          <button class="c2icon chev" @click="toolOpen = toolTab === 'templates' ? '' : 'keywords'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
       </div>
-      <div class="card" v-if="notify && toolOpen === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
+      <div class="card" v-if="notify && toolTab === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
         <p class="mut" style="margin-bottom:12px">钉钉 / 企业微信 webhook 与邮件 SMTP。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。</p>
         <div class="sect" style="font-size:13.5px">钉钉
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.dingtalk_enabled"> 启用</label></div>
@@ -1437,18 +1974,12 @@ const nav = [
         </div>
         <p class="mut" v-if="notifyMsg" style="margin-top:8px">{{ notifyMsg }}</p>
       </div>
-      <div class="card" v-if="toolOpen === 'keywords'"><div class="sect">Excel 模板下载</div>
+      <div class="card" v-if="toolTab === 'templates'"><div class="sect">Excel 模板下载</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">接口用例模板（22 列）</button>
           <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">UI 用例模板（12 列）</button></div>
         <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入 Excel」即可。</p></div>
-      <div class="card" v-if="toolOpen === 'keywords'"><div class="sect">UI 关键字清单（共 {{ keywordTotal }} 个）</div>
-        <div v-for="g in keywordGroups" :key="g.group" style="margin-bottom:14px">
-          <div class="sect" style="font-size:13.5px">{{ g.group }}（{{ g.keywords.length }}）</div>
-          <table><tr v-for="k in g.keywords" :key="k.name">
-            <td class="mono" style="width:240px">{{ k.name }}</td><td class="mut">{{ k.description }}</td></tr></table>
-        </div></div>
-      <div class="card" v-if="redisCfg && toolOpen === 'redis'"><div class="sect">Redis 工具</div>
+      <div class="card" v-if="redisCfg && toolTab === 'redis'"><div class="sect">Redis 工具</div>
         <p class="mut" style="margin-bottom:12px">连接配置与简单 key 查看（SCAN 匹配，上限 50 条展示）。配置保存需管理员，密码脱敏。</p>
         <div class="form">
           <div class="field"><label>主机</label><input class="mono" v-model="redisCfg.redis_host" placeholder="127.0.0.1"></div>
@@ -1472,7 +2003,7 @@ const nav = [
             <td class="mut">{{ k.ttl }}</td><td class="mono mut">{{ k.value_preview }}</td></tr>
         </table>
       </div>
-      <div class="card" v-if="ciToken && toolOpen === 'ci'"><div class="sect">CI 触发</div>
+      <div class="card" v-if="ciToken && toolTab === 'ci'"><div class="sect">CI 触发</div>
         <p class="mut">CI 调用 <code class="mono">POST /api/ci/run</code>，请求头
           <code class="mono">X-CI-Token: &lt;token&gt;</code>，body
           <code class="mono">{"suite_id": 套件id}</code>，返回 run_id 后轮询
@@ -1487,6 +2018,173 @@ const nav = [
           <button class="btn ghost" :disabled="!isGlobalAdmin || !ciToken.configured"
             @click="revokeCiToken">撤销</button></div>
       </div>
+    </section>
+    <section v-if="page === 'keywords'">
+      <div class="top"><h1>关键字</h1><span class="sp"></span>
+        <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
+        <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
+        <div class="sub">全部可增删改查，不分内置/自定义；删除/改名前查引用并提示影响用例编号+名称+步号。业务关键字可编排已有步骤组合，执行/导出时展开。</div></div>
+      <div class="toolbar"><input class="search" v-model="keywordQuery" placeholder="搜索关键字，如 login / 点击">
+        <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
+        <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"
+          :class="{ on: keywordCategory === c }" @click="keywordCategory = c">
+          {{ c }} {{ keywords.filter(k => k.category === c).length }}</button></div>
+      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+        <tr><th>关键字</th><th>分类</th><th>说明</th><th>引用</th><th></th></tr>
+        <tr v-for="k in filteredKeywords" :key="k.id">
+          <td class="mono"><b>{{ k.name }}</b><span class="mut" v-if="k.steps?.length"> · 组合 {{ k.steps.length }} 步</span></td>
+          <td><span class="tag">{{ k.category }}</span></td>
+          <td class="mut">{{ k.description }}</td>
+          <td class="mut">被 {{ k.ref_case_count }} 条用例引用</td>
+          <td style="white-space:nowrap">
+            <button class="chip" :disabled="!canWrite" @click="editKeyword(k)">编辑</button>
+            <button class="chip" :disabled="!canWrite" @click="deleteKeyword(k)">删除</button></td></tr>
+      </table><p class="mut" v-if="!filteredKeywords.length" style="padding:12px">暂无关键字。</p></div>
+      <div class="card" v-if="keywordEdit">
+        <div class="sect">{{ keywordEdit.id ? '编辑关键字' : '新增关键字' }}</div>
+        <div class="form">
+          <div class="field"><label>关键字名称</label><input class="mono" v-model="keywordEdit.name">
+            <div class="help">改名会提示影响用例，并可同步更新引用</div></div>
+          <div class="field"><label>分类</label>
+            <select v-model="keywordEdit.category"><option>操作</option><option>断言</option><option>业务</option></select></div>
+          <div class="field full"><label>中文说明（填写用例时下拉显示）</label>
+            <input v-model="keywordEdit.description"></div>
+        </div>
+        <div class="sect" style="margin-top:16px">业务组合步骤（可选；填了即为组合关键字，执行/导出展开）</div>
+        <div v-for="(st, i) in keywordEdit.steps" :key="i" class="extractrow">
+          <div class="kvrow assert">
+            <div><label>步骤名称</label><input v-model="st.step_name"></div>
+            <div><label>关键字</label>
+              <select v-model="st.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
+            <button class="xbtn" @click="keywordEdit.steps.splice(i, 1)">×</button>
+          </div>
+          <div class="form" style="margin-top:8px">
+            <div class="field"><label>定位方式 by</label>
+              <select v-model="st.by"><option value="">—</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></div>
+            <div class="field"><label>元素信息 value</label><input class="mono" v-model="st.value"></div>
+            <div class="field"><label>数据 data</label><input class="mono" v-model="st.data"></div>
+          </div>
+        </div>
+        <button class="addrow" @click="keywordEdit.steps.push({ step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null })">＋ 加组合步</button>
+        <div style="margin-top:14px;display:flex;gap:8px">
+          <button class="btn" @click="saveKeyword">保存</button>
+          <button class="btn ghost" @click="keywordEdit = null">取消</button></div>
+      </div>
+    </section>
+
+    <section v-if="page === 'assertTemplates'">
+      <div class="top"><h1>断言模板</h1><span class="sp"></span>
+        <button class="btn" :disabled="!canWrite" @click="newAssertionTemplate">＋ 新增断言模板</button>
+        <div class="sub">常用多重断言组合存模板，填写接口用例第③步一键套用再微调；删除查套用引用。</div></div>
+      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+        <tr><th>模板</th><th>断言组合</th><th>套用</th><th></th></tr>
+        <tr v-for="t in assertionTemplates" :key="t.id">
+          <td><b>{{ t.name }}</b><div class="mut">{{ t.description }}</div></td>
+          <td class="mut">{{ t.assertions.map((a: AnyObj) => assertMeta(a.type).label + ' ' + a.value).join(' · ') }}
+            <span v-if="t.sql_assertions?.length">· SQL 断言 {{ t.sql_assertions.length }} 条</span></td>
+          <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
+          <td style="white-space:nowrap">
+            <button class="chip" :disabled="!canWrite" @click="assertionEdit = JSON.parse(JSON.stringify(t))">编辑</button>
+            <button class="chip" :disabled="!canWrite" @click="deleteTemplate('assertion', t)">删除</button></td></tr>
+      </table><p class="mut" v-if="!assertionTemplates.length" style="padding:12px">暂无断言模板。</p></div>
+      <div class="card" v-if="assertionEdit">
+        <div class="sect">{{ assertionEdit.id ? '编辑断言模板' : '新增断言模板' }}</div>
+        <div class="form">
+          <div class="field"><label>模板名称</label><input v-model="assertionEdit.name"></div>
+          <div class="field"><label>说明</label><input v-model="assertionEdit.description"></div>
+        </div>
+        <div class="sect" style="margin-top:16px">断言行（多行 = 多重断言）</div>
+        <div class="kvrow assert" v-for="(row, i) in assertionEdit.assertions" :key="i">
+          <div><label>断言类型</label>
+            <select v-model="row.type"><option v-for="t in ASSERT_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
+          <div v-if="row.type === 'field_equals' || row.type === 'field_type'">
+            <label>字段名</label><input class="mono" v-model="row.field"></div>
+          <div><label>{{ assertMeta(row.type).title }}</label>
+            <input class="mono" v-model="row.value" :placeholder="assertMeta(row.type).ph"></div>
+          <button class="xbtn" @click="assertionEdit.assertions.splice(i, 1)">×</button>
+        </div>
+        <button class="addrow" @click="assertionEdit.assertions.push({ type: 'code', value: '200' })">＋ 加一条断言</button>
+        <div class="sect" style="margin-top:16px">SQL 断言行（可选多行）</div>
+        <div class="kvrow" v-for="(row, i) in assertionEdit.sql_assertions" :key="i">
+          <div><label>SQL 查询</label><input class="mono" v-model="row.sql"></div>
+          <div><label>期望包含</label><input class="mono" v-model="row.expected"></div>
+          <button class="xbtn" @click="assertionEdit.sql_assertions.splice(i, 1)">×</button>
+        </div>
+        <button class="addrow" @click="assertionEdit.sql_assertions.push({ sql: '', expected: '' })">＋ 加一条 SQL 断言</button>
+        <div style="margin-top:14px;display:flex;gap:8px">
+          <button class="btn" @click="saveAssertionTemplate">保存</button>
+          <button class="btn ghost" @click="assertionEdit = null">取消</button></div>
+      </div>
+    </section>
+
+    <section v-if="page === 'caseTemplates'">
+      <div class="top"><h1>用例模板</h1><span class="sp"></span>
+        <button class="btn ghost" :disabled="!canWrite" @click="newCaseTemplate('ui')">＋ UI 模板</button>
+        <button class="btn" :disabled="!canWrite" @click="newCaseTemplate('api')">＋ 接口模板</button>
+        <div class="sub">预置登录/查询/新增可改可删；新增用例第一步套用预填，套用后脱钩，改模板不回写已建用例。也可在用例列表「存模板」。</div></div>
+      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+        <tr><th>模板</th><th>类型</th><th>预填</th><th>套用</th><th></th></tr>
+        <tr v-for="t in caseTemplates" :key="t.id">
+          <td><b>{{ t.name }}</b><div class="mut">{{ t.description }}</div></td>
+          <td><span class="tag">{{ t.kind === 'ui' ? 'UI' : '接口' }}</span></td>
+          <td class="mut mono">{{ t.kind === 'ui' ? (t.steps?.length || 0) + ' 步骨架' :
+            ((t.fields.method || '') + ' ' + (t.fields.path || '')) }}</td>
+          <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
+          <td style="white-space:nowrap">
+            <button class="chip" :disabled="!canWrite" @click="caseTemplateEdit = JSON.parse(JSON.stringify(t))">编辑</button>
+            <button class="chip" :disabled="!canWrite" @click="deleteTemplate('case', t)">删除</button></td></tr>
+      </table><p class="mut" v-if="!caseTemplates.length" style="padding:12px">暂无用例模板。</p></div>
+      <div class="card" v-if="caseTemplateEdit">
+        <div class="sect">{{ caseTemplateEdit.id ? '编辑用例模板' : '新增用例模板' }}</div>
+        <div class="form">
+          <div class="field"><label>模板名称</label><input v-model="caseTemplateEdit.name"></div>
+          <div class="field"><label>类型</label>
+            <select v-model="caseTemplateEdit.kind"><option value="api">接口</option><option value="ui">UI</option></select></div>
+          <div class="field full"><label>说明</label><input v-model="caseTemplateEdit.description"></div>
+          <template v-if="caseTemplateEdit.kind === 'api'">
+            <div class="field"><label>预填方法 method</label>
+              <select v-model="caseTemplateEdit.fields.method"><option>get</option><option>post</option>
+                <option>put</option><option>delete</option><option>patch</option></select></div>
+            <div class="field"><label>预填地址 path</label><input class="mono" v-model="caseTemplateEdit.fields.path"></div>
+            <div class="field"><label>预填模块 feature</label><input v-model="caseTemplateEdit.fields.feature"></div>
+            <div class="field"><label>预填场景 story</label><input v-model="caseTemplateEdit.fields.story"></div>
+            <div class="field full"><label>预填断言 check（原始格式，如 {'code': 200}）</label>
+              <input class="mono" v-model="caseTemplateEdit.fields.check"></div>
+            <div class="field full"><label>预填提取 jsonExData（原始格式，如 {'token': 'token'}）</label>
+              <input class="mono" v-model="caseTemplateEdit.fields.jsonExData"></div>
+          </template>
+          <template v-else>
+            <div class="field"><label>预填模块 feature</label><input v-model="caseTemplateEdit.fields.feature"></div>
+            <div class="field"><label>预填场景 story</label><input v-model="caseTemplateEdit.fields.story"></div>
+          </template>
+        </div>
+        <template v-if="caseTemplateEdit.kind === 'ui'">
+          <div class="sect" style="margin-top:16px">步骤骨架</div>
+          <div v-for="(st, i) in caseTemplateEdit.steps" :key="i" class="extractrow">
+            <div class="kvrow assert">
+              <div><label>步骤名称</label><input v-model="st.fields.step_name"></div>
+              <div><label>关键字</label>
+                <select v-model="st.fields.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
+              <button class="xbtn" @click="caseTemplateEdit.steps.splice(i, 1)">×</button>
+            </div>
+            <div class="form" style="margin-top:8px">
+              <div class="field"><label>定位方式 by</label>
+                <select v-model="st.fields.by"><option value="">—</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></div>
+              <div class="field"><label>元素信息 value</label><input class="mono" v-model="st.fields.value"></div>
+              <div class="field"><label>数据 data</label><input class="mono" v-model="st.fields.data"></div>
+            </div>
+          </div>
+          <button class="addrow" @click="caseTemplateEdit.steps.push({ fields: { step_num: caseTemplateEdit.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
+        </template>
+        <div style="margin-top:14px;display:flex;gap:8px">
+          <button class="btn" @click="saveCaseTemplate">保存</button>
+          <button class="btn ghost" @click="caseTemplateEdit = null">取消</button></div>
+      </div>
+    </section>
+
+    <section v-if="page === 'backup'">
+      <div class="top"><h1>备份恢复</h1>
+        <div class="sub">项目 JSON 备份/恢复与账号密码，一页只干系统维护。</div></div>
       <div class="card"><div class="sect">平台数据备份 / 恢复</div>
         <p class="mut" style="margin-bottom:12px">导出当前项目 JSON 备份（用例含原始单元格层、环境/变量密钥脱敏、套件/变量/Mock/定时/成员）；恢复可选新建项目或覆盖同名项目（覆盖需管理员）。</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -1522,6 +2220,92 @@ const nav = [
             <span class="mut"> 「套件/定时」页 cron 定时触发套件</span></td></tr>
         </table></div>
     </section>
+  </div>
+
+  <div class="mask" v-if="impactModal" @click.self="impactModal = null">
+    <div class="modal">
+      <h3 style="font-size:17px">{{ impactModal.title }}</h3>
+      <div class="impactbox">
+        共影响 <b>{{ impactModal.impact.total_cases }} 条用例</b>
+        <template v-if="impactModal.impact.total_steps">、{{ impactModal.impact.total_steps }} 个步骤</template>，
+        涉及 {{ impactModal.impact.module_count }} 个模块。
+        <div class="mut" style="margin-top:4px">
+          影响最多：{{ impactModal.impact.modules.slice(0, 3)
+            .map((m: AnyObj) => m.feature + ' ' + m.case_count + ' 条').join(' · ') || '无' }}</div>
+      </div>
+      <template v-if="impactModal.impact.tier === 'full'">
+        <ul class="impactlist">
+          <li v-for="r in impactModal.impact.refs" :key="r.case_uid">
+            <span class="mono">{{ r.case_uid }}</span> {{ r.title }}
+            <span class="mut" v-if="r.steps?.length">（第 {{ r.steps.join('、') }} 步）</span></li>
+        </ul>
+      </template>
+      <template v-else-if="impactModal.impact.tier === 'fold'">
+        <div class="toolbar" style="margin-top:10px">
+          <input class="search" v-model="impactSearch" placeholder="按编号/名称过滤">
+          <button class="chip" @click="copyImpactList(impactModal.impact.refs)">复制影响清单</button>
+        </div>
+        <details v-for="(g, gi) in impactGroups(impactModal.impact)" :key="g.feature"
+          :open="gi === 0" class="impactgroup">
+          <summary>{{ g.feature }} · {{ g.refs.length }} 条用例</summary>
+          <ul class="impactlist">
+            <li v-for="r in g.refs.filter((x: AnyObj) => !impactSearch ||
+                  x.case_uid.includes(impactSearch) || x.title.includes(impactSearch)).slice(0, 10)"
+              :key="r.case_uid">
+              <span class="mono">{{ r.case_uid }}</span> {{ r.title }}
+              <span class="mut" v-if="r.steps?.length">（第 {{ r.steps.join('、') }} 步）</span></li>
+          </ul>
+          <p class="mut" v-if="g.refs.length > 10">仅显示前 10 条，其余 {{ g.refs.length - 10 }} 条见复制清单</p>
+        </details>
+      </template>
+      <template v-else>
+        <p class="mut" style="margin-top:10px">影响超过 50 条，全量清单分页查看（每页 50 条）：</p>
+        <div class="toolbar" style="margin-top:8px">
+          <input class="search" v-model="impactSearch" placeholder="搜索编号/名称">
+          <button class="chip" @click="loadImpactPage(1)">搜索</button>
+          <button class="chip" @click="download(impactModal.listPath + '?export=csv', 'impact.csv')">导出清单 CSV</button>
+        </div>
+        <table v-if="impactPage"><tr><th>编号</th><th>名称</th><th>模块</th><th>步号</th></tr>
+          <tr v-for="r in impactPage.refs" :key="r.case_uid">
+            <td class="mono">{{ r.case_uid }}</td><td>{{ r.title }}</td>
+            <td class="mut">{{ r.feature }}</td>
+            <td class="mut">{{ (r.steps || []).join('、') }}</td></tr>
+        </table>
+        <div class="toolbar" style="margin-top:8px" v-if="impactPage">
+          <button class="chip" :disabled="impactPage.page <= 1"
+            @click="loadImpactPage(impactPage.page - 1)">上一页</button>
+          <span class="mut">第 {{ impactPage.page }} 页 · 共 {{ impactPage.total }} 条</span>
+          <button class="chip" :disabled="impactPage.page * impactPage.page_size >= impactPage.total"
+            @click="loadImpactPage(impactPage.page + 1)">下一页</button>
+        </div>
+        <label class="mut" style="display:block;margin-top:10px">
+          <input type="checkbox" v-model="impactChecked"> 我已查看影响清单，确认继续</label>
+      </template>
+      <label class="mut" v-if="impactModal.impact.tier === 'fold' && impactModal.impact.total_cases > 10"
+        style="display:block;margin-top:10px">
+        <input type="checkbox" v-model="impactChecked"> 我已确认影响清单</label>
+      <div style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn ghost" @click="impactModal = null">取消</button>
+        <button class="btn danger" :disabled="impactModal.impact.total_cases > 10 && !impactChecked"
+          @click="confirmImpact">{{ impactModal.confirmLabel }}</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="mask" v-if="varPickerTarget" @click.self="varPickerTarget = null">
+    <div class="modal">
+      <h3 style="font-size:17px">插入变量</h3>
+      <p class="mut" style="margin-top:6px">点选插入双花括号引用；绿色有值（悬浮看值与来源），无值变量先去变量管理新建或执行提取用例。</p>
+      <table style="margin-top:10px"><tr><th>变量</th><th>当前值</th><th>来源</th></tr>
+        <tr v-for="(v, name) in varPool" :key="name" class="clickable" @click="pickVariable(String(name))">
+          <td><span class="varchip has" :title="varChipTitle(String(name))">{{ varLabel(name) }}</span></td>
+          <td class="mono mut">{{ v.value }}</td><td class="mut">{{ v.source }}</td></tr>
+      </table>
+      <p class="mut" v-if="!Object.keys(varPool).length" style="margin-top:10px">
+        变量池为空：先在「数据-变量管理」新建全局/环境变量，或执行带提取的用例。</p>
+      <div style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end">
+        <button class="btn ghost" @click="varPickerTarget = null">关闭</button></div>
+    </div>
   </div>
 
   <div class="mask" v-if="showImport" @click.self="showImport = false">

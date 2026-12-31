@@ -22,7 +22,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone as dj_timezone
@@ -30,6 +30,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from app.excel_io import (API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook,
                           parse_workbook, template_workbook)
+from app.easy_fill import assemble_easy
 from app.field_guide import FIELD_GUIDE
 from app.notify import MASK, make_summary, mask_webhook, send_notifications
 from app.report import build_html_report, run_stats
@@ -38,6 +39,7 @@ from app.scheduler import next_run as cron_next_run
 from app.ui_runner import run_ui_case
 
 from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase,
+                     CaseIdCounter,
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
                      OperationLog, PlatformConfig, Project, ProjectMember, Run,
                      RunResult, Schedule, Suite, UiCase, UiStep, UserProfile)
@@ -146,12 +148,12 @@ def project_out(p, user=None):
 
 def api_out(c):
     return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
-            "sheet": c.sheet, "fields": c.fields}
+            "sheet": c.sheet, "fields": c.fields, "sort_order": c.row_order}
 
 
 def ui_out(c):
     return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
-            "sheet": c.sheet, "fields": c.fields,
+            "sheet": c.sheet, "fields": c.fields, "sort_order": c.row_order,
             "steps": [{"id": s.id, "fields": s.fields} for s in c.steps.all()]}
 
 
@@ -509,14 +511,72 @@ def list_ui_cases(request):
         return denied
     q = request.GET.get("q", "")
     sheet = request.GET.get("sheet", "")
+    feature = request.GET.get("feature", "")
+    story = request.GET.get("story", "")
     out = []
     for c in in_project_qs(UiCase, p).order_by("sheet", "row_order", "id"):
+        f = c.fields or {}
         if sheet and c.sheet != sheet:
             continue
-        if q and q not in str((c.fields or {}).get("title", "")):
+        if feature and f.get("feature") != feature:
+            continue
+        if story and f.get("story") != story:
+            continue
+        if q and q not in (str(f.get("title", "")) + str(f.get("id", ""))
+                           + str(f.get("feature", "")) + str(f.get("story", ""))):
             continue
         out.append(ui_out(c))
     return JsonResponse(out, safe=False)
+
+
+
+# --- 用例编号：系统自增 模块英文名_四位，永不复用 -------------------------------
+MODULE_EN_MAP = {"登录": "login", "商品中心": "product", "商品": "product",
+                 "基础信息管理": "basedata", "系统管理": "system",
+                 "仓库": "warehouse", "库区": "warehouse_area",
+                 "物料分类管理": "item_type", "物料管理": "item"}
+
+
+def module_en_of(feature, provided=""):
+    """模块英文名：前端新建模块时填/改；缺省按已知映射或英文 slug 自动生成。"""
+    raw = str(provided or "").strip().lower()
+    raw = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
+    if raw:
+        return raw
+    feature = str(feature or "").strip()
+    if feature in MODULE_EN_MAP:
+        return MODULE_EN_MAP[feature]
+    slug = re.sub(r"[^a-z0-9_]+", "_", feature.lower()).strip("_")
+    return slug or "case"
+
+
+def _bump_counter(project, uid):
+    m = re.fullmatch(r"(.+)_(\d{4,})", str(uid or ""))
+    if not m:
+        return
+    counter, _ = CaseIdCounter.objects.get_or_create(
+        project=project, module_en=m.group(1))
+    if counter.next_value <= int(m.group(2)):
+        counter.next_value = int(m.group(2)) + 1
+        counter.save(update_fields=["next_value"])
+
+
+def allocate_case_id(project, feature, provided_en=""):
+    """分配新编号：计数器只增不减，删除不回收；同时避开存量/导入编号。"""
+    module_en = module_en_of(feature, provided_en)
+    with transaction.atomic():
+        counter, _ = CaseIdCounter.objects.select_for_update().get_or_create(
+            project=project, module_en=module_en)
+        n = counter.next_value
+        existing = set(ApiCase.objects.filter(project=project)
+                       .values_list("case_uid", flat=True)) | set(
+            UiCase.objects.filter(project=project)
+            .values_list("case_uid", flat=True))
+        while f"{module_en}_{n:04d}" in existing:
+            n += 1
+        counter.next_value = n + 1
+        counter.save(update_fields=["next_value"])
+    return f"{module_en}_{n:04d}"
 
 
 @csrf_exempt
@@ -525,11 +585,13 @@ def create_api_case(request):
     p, denied = resolve_project(request, data.get("project_id"), level=2)
     if denied:
         return denied
-    fields_in = data.get("fields") or {}
-    uid = str(fields_in.get("id") or "")
-    if uid and ApiCase.objects.filter(project=p, case_uid=uid).exists():
-        return err(f"编号 {uid} 在本项目已存在", 409)
+    fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
+    # 编号系统自增，不许手填：忽略传入 id，按模块英文名分配
+    uid = allocate_case_id(p, fields_in.get("feature"), data.get("module_en"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
+    fields["id"] = uid
+    if fields.get("order") in (None, ""):
+        fields["order"] = ApiCase.objects.filter(project=p).count() + 1
     c = ApiCase.objects.create(
         project=p, case_uid=uid, sheet="Sheet1",
         row_order=10000 + ApiCase.objects.filter(project=p).count(),
@@ -550,11 +612,10 @@ def update_api_case(request, case_id):
     _, denied = resolve_project(request, c.project_id, level=2)
     if denied:
         return denied
-    fields_in = body_of(request).get("fields") or {}
-    if "id" in fields_in and str(fields_in["id"]) != c.case_uid:
-        if ApiCase.objects.filter(project_id=c.project_id,
-                                  case_uid=str(fields_in["id"])).exists():
-            return err(f"编号 {fields_in['id']} 在本项目已存在", 409)
+    _data = body_of(request)
+    fields_in = assemble_easy({**(c.fields or {}), **(_data.get("fields") or {})},
+                              _data.get("easy"))
+    fields_in["id"] = c.case_uid  # 编号系统生成，编辑不许改
     edited = set(c.edited or [])
     new_fields = dict(c.fields or {})
     for k, v in fields_in.items():
@@ -563,8 +624,6 @@ def update_api_case(request, case_id):
             edited.add(k)
     c.fields = new_fields
     c.edited = sorted(edited)
-    if "id" in fields_in:
-        c.case_uid = str(fields_in["id"])
     c.save()
     op_log(c.project_id, "api_case", c.id, new_fields.get("title") or c.case_uid,
            "update", actor=actor_of(request))
@@ -578,9 +637,8 @@ def create_ui_case(request):
     if denied:
         return denied
     f = data.get("fields") or {}
-    uid = str(f.get("id") or "")
-    if uid and UiCase.objects.filter(project=p, case_uid=uid).exists():
-        return err(f"编号 {uid} 在本项目已存在", 409)
+    uid = allocate_case_id(p, f.get("feature"), data.get("module_en"))
+    f = {**f, "id": uid}
     c = UiCase.objects.create(
         project=p, case_uid=uid, sheet=f.get("sheet") or "Sheet1",
         row_order=10000 + UiCase.objects.filter(project=p).count(),
@@ -588,7 +646,8 @@ def create_ui_case(request):
         raw={"cells": {}, "header_row": []},
         edited=["id", "feature", "story", "title", "is_true"])
     for i, s in enumerate(f.get("steps") or []):
-        sf = {k: s.get(k) for k in
+        src = s.get("fields") or s
+        sf = {k: src.get(k) for k in
               ("step_num", "step_name", "keyword", "by", "value", "data", "index")}
         UiStep.objects.create(case=c, row_order=10000 + i, fields=sf,
                               raw={"cells": {}}, edited=list(sf.keys()))
@@ -608,11 +667,7 @@ def update_ui_case(request, case_id):
     if denied:
         return denied
     fields_in = body_of(request).get("fields") or {}
-    if "id" in fields_in and str(fields_in["id"]) != c.case_uid:
-        if UiCase.objects.filter(project_id=c.project_id,
-                                 case_uid=str(fields_in["id"])).exists():
-            return err(f"编号 {fields_in['id']} 在本项目已存在", 409)
-        c.case_uid = str(fields_in["id"])
+    fields_in["id"] = c.case_uid  # 编号系统生成，编辑不许改
     edited = set(c.edited or [])
     new_fields = dict(c.fields or {})
     for k in ("id", "feature", "story", "title", "is_true"):
@@ -622,19 +677,33 @@ def update_ui_case(request, case_id):
     c.fields = new_fields
     c.edited = sorted(edited)
     c.save()
-    for step_data in fields_in.get("steps") or []:
-        s = UiStep.objects.filter(id=step_data.get("id"), case=c).first() \
-            if step_data.get("id") else None
-        if s:
-            se = set(s.edited or [])
-            sf = dict(s.fields or {})
-            for k, v in (step_data.get("fields") or {}).items():
-                if sf.get(k) != v:
-                    sf[k] = v
-                    se.add(k)
-            s.fields = sf
-            s.edited = sorted(se)
-            s.save()
+    if fields_in.get("steps") is not None:
+        keep_ids = []
+        for i, step_data in enumerate(fields_in.get("steps") or []):
+            src = step_data.get("fields") or step_data
+            s = UiStep.objects.filter(id=step_data.get("id"), case=c).first() \
+                if step_data.get("id") else None
+            sf = {k: src.get(k) for k in
+                  ("step_num", "step_name", "keyword", "by", "value", "data", "index")}
+            if sf.get("step_num") in (None, ""):
+                sf["step_num"] = i + 1
+            if s:
+                se = set(s.edited or [])
+                for k, v in sf.items():
+                    if (s.fields or {}).get(k) != v:
+                        se.add(k)
+                s.fields = {**(s.fields or {}), **sf}
+                s.edited = sorted(se)
+                s.row_order = 10000 + i
+                s.save()
+            else:
+                s = UiStep.objects.create(case=c, row_order=10000 + i, fields=sf,
+                                          raw={"cells": {}}, edited=list(sf.keys()))
+            keep_ids.append(s.id)
+        c.steps.exclude(id__in=keep_ids).delete()
+    if fields_in.get("sheet"):
+        c.sheet = fields_in["sheet"]
+        c.save()
     op_log(c.project_id, "ui_case", c.id, new_fields.get("title") or c.case_uid,
            "update", actor=actor_of(request))
     return JsonResponse(ui_out(c))
@@ -656,11 +725,7 @@ def copy_case(request, kind, case_id):
     _, denied = resolve_project(request, c.project_id, level=2)
     if denied:
         return denied
-    base = c.case_uid or "case"
-    candidate, n = f"{base}_copy", 2
-    while model.objects.filter(project_id=c.project_id, case_uid=candidate).exists():
-        candidate = f"{base}_copy{n}"
-        n += 1
+    candidate = allocate_case_id(c.project, (c.fields or {}).get("feature"))
     fields = copy.deepcopy(c.fields or {})
     fields["id"] = candidate
     edited = sorted(set(c.edited or []) | {"id"})
@@ -719,6 +784,51 @@ def batch_cases(request, kind):
 
 
 @csrf_exempt
+def reorder_cases(request, kind):
+    """拖拽排序持久化：按传入 id 顺序占用原有排序槽位（筛选子集拖拽不扰动其余）。
+    接口同步写 fields.order（Excel order 列），UI 写 row_order；ID 不变。"""
+    model = _case_model(kind)
+    if model is None:
+        return err("kind 只能是 api/ui", 404)
+    data = body_of(request)
+    ids = [i for i in (data.get("ids") or []) if isinstance(i, int)]
+    if not ids:
+        return err("ids 不能为空", 422)
+    cases = {c.id: c for c in model.objects.filter(id__in=ids)}
+    if len(cases) != len(set(ids)):
+        return err("存在不存在的用例", 404)
+    project_id = next(iter(cases.values())).project_id
+    if any(c.project_id != project_id for c in cases.values()):
+        return err("不能跨项目排序", 422)
+    _, denied = resolve_project(request, project_id, level=2)
+    if denied:
+        return denied
+    slots = sorted(c.row_order or 0 for c in cases.values())
+    if len(set(slots)) != len(slots):
+        base = min(slots) if slots else 10000
+        slots = [base + i for i in range(len(ids))]
+    order_slots = []
+    if kind == "api":
+        order_slots = sorted(
+            (c.fields or {}).get("order") if isinstance(
+                (c.fields or {}).get("order"), (int, float)) else 0
+            for c in cases.values())
+        if len(set(order_slots)) != len(order_slots):
+            order_slots = list(range(1, len(ids) + 1))
+    with transaction.atomic():
+        for i, case_id in enumerate(ids):
+            case = cases[case_id]
+            case.row_order = slots[i]
+            if kind == "api":
+                case.fields = {**(case.fields or {}), "order": order_slots[i]}
+                case.edited = sorted(set(case.edited or []) | {"order"})
+            case.save()
+    op_log(project_id, f"{kind}_case", "", "", "reorder",
+           f"拖拽排序 {len(ids)} 条", actor=actor_of(request))
+    return JsonResponse({"ok": True, "ids": ids})
+
+
+@csrf_exempt
 def delete_case(request, kind, case_id):
     model = _case_model(kind)
     if model is None:
@@ -751,7 +861,8 @@ def import_excel(request):
     upload = request.FILES.get("file")
     if not upload:
         return err("未上传文件", 422)
-    parsed = parse_workbook(upload.read())
+    from .assets import known_keywords
+    parsed = parse_workbook(upload.read(), keywords=known_keywords(p))
     conflicts = []
     for item in parsed["api_cases"]:
         if ApiCase.objects.filter(project=p, case_uid=item["case_uid"]).exists():
@@ -815,6 +926,8 @@ def import_excel(request):
         for st in steps:
             UiStep.objects.create(case=target, **st)
         imported["ui"] += 1
+    for item in parsed["api_cases"] + parsed["ui_cases"]:
+        _bump_counter(p, item["case_uid"])
     op_log(p.id, "api_case" if parsed["kind"] == "api" else "ui_case", "",
            upload.name, "import",
            f"导入接口 {imported['api']} / UI {imported['ui']}，跳过 {skipped}，覆盖 {overwritten}",
@@ -823,6 +936,21 @@ def import_excel(request):
                          "skipped": skipped, "overwritten": overwritten,
                          "conflicts": conflicts, "errors": parsed["errors"],
                          "sheets": parsed["sheet_order"]})
+
+
+def _export_steps(project, case):
+    """业务关键字导出时展开为原始步骤行（Excel 12 列不变）；普通步保留原始层。"""
+    from .assets import expand_steps
+    raw_steps = list(case.steps.all())
+    plain = [dict(s.fields or {}) for s in raw_steps]
+    expanded = expand_steps(project, plain)
+    if len(expanded) == len(plain) and all(
+            a.get("keyword") == b.get("keyword")
+            for a, b in zip(expanded, plain)):
+        return [{"row_order": s.row_order, "fields": s.fields,
+                 "raw": s.raw, "edited": s.edited} for s in raw_steps]
+    return [{"row_order": 10000 + i, "fields": f, "raw": {"cells": {}},
+             "edited": list(f.keys())} for i, f in enumerate(expanded)]
 
 
 @csrf_exempt
@@ -839,9 +967,7 @@ def export_excel(request, kind):
     else:
         cases = [{"sheet": c.sheet, "row_order": c.row_order, "fields": c.fields,
                   "raw": c.raw, "edited": c.edited,
-                  "steps": [{"row_order": s.row_order, "fields": s.fields,
-                             "raw": s.raw, "edited": s.edited}
-                            for s in c.steps.all()]}
+                  "steps": _export_steps(p, c)}
                  for c in in_project_qs(UiCase, p)]
     data = build_workbook(kind, cases, p.extra_sheets, p.sheet_order)
     response = HttpResponse(
@@ -967,12 +1093,8 @@ def environment_db_test(request, env_id):
 # --- 工具：关键字 / 填写说明 / 通知 -----------------------------------------------------
 @csrf_exempt
 def tools_keywords(request):
-    groups = {}
-    for name, (group, desc) in KEYWORD_INFO.items():
-        groups.setdefault(group, []).append({"name": name, "description": desc})
-    return JsonResponse({"total": len(KEYWORD_INFO),
-                         "groups": [{"group": g, "keywords": groups[g]}
-                                    for g in ("基础", "断言", "业务") if g in groups]})
+    from .assets import keywords_view
+    return keywords_view(request)
 
 
 @csrf_exempt
@@ -1083,9 +1205,14 @@ def run_out(r):
                         for x in results]}
 
 
-def _global_vars(project_id):
-    return {v.name: v.value for v in
-            GlobalVariable.objects.filter(project_id=project_id)}
+def _global_vars(project_id, env_name=""):
+    """注入顺序：全局变量 -> 环境变量覆盖同名（提取变量执行中再覆盖）。"""
+    out = {v.name: v.value for v in GlobalVariable.objects.filter(
+        project_id=project_id, scope="global")}
+    if env_name:
+        out.update({v.name: v.value for v in GlobalVariable.objects.filter(
+            project_id=project_id, scope="env", env_name=env_name)})
+    return out
 
 
 def _resolve_env(env, project_id):
@@ -1115,9 +1242,9 @@ def debug_api_case(request):
     if not env:
         return err(f"环境「{env_name}」不存在，请先在环境页创建", 404)
     env = _resolve_env(env, p.id)
-    fields_in = data.get("fields") or {}
+    fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
-    variables = {**_global_vars(p.id), **dict(data.get("variables") or {})}
+    variables = {**_global_vars(p.id, env_name), **dict(data.get("variables") or {})}
     result = run_api_case_detailed(fields, env, variables, force=True, retries=0)
     if fields.get("reruns"):
         result["log"] = [f"试运行只执行一次，忽略 reruns={fields['reruns']}"] + result["log"]
@@ -1277,8 +1404,9 @@ def _execute_ui(run_id, case_ids, env_name, variables=None,
             lines.append("⚠ " + run.warning)
         seq_base = run.total
         for seq, c in enumerate(cases):
-            steps = [{"row_order": st.row_order, **(st.fields or {})}
-                     for st in c.steps.all()]
+            from .assets import expand_steps
+            steps = expand_steps(
+                run.project, [dict(st.fields or {}) for st in c.steps.all()])
             try:
                 result = run_ui_case(c.fields or {}, steps, env, variables,
                                      screenshot_dir=shot_dir)
@@ -1329,7 +1457,7 @@ def _start_run(*, project_id, kind, api_ids, ui_ids, env_name, concurrency=1,
     run = Run.objects.create(kind=kind, env_name=env_name, concurrency=concurrency,
                              warning=warning, project_id=project_id,
                              suite_id=suite_id, trigger=trigger)
-    variables = _global_vars(project_id)
+    variables = _global_vars(project_id, env_name)
     if kind == "ui":
         threading.Thread(target=_execute_ui, args=(run.id, ui_ids, env_name),
                          kwargs={"variables": variables}, daemon=True).start()
@@ -1733,7 +1861,8 @@ def start_scheduler():
 def variable_out(v):
     return {"id": v.id, "project_id": v.project_id, "name": v.name,
             "value": MASK if (v.is_secret and v.value) else (v.value or ""),
-            "description": v.description or "", "is_secret": bool(v.is_secret)}
+            "description": v.description or "", "is_secret": bool(v.is_secret),
+            "scope": v.scope or "global", "env_name": v.env_name or ""}
 
 
 @csrf_exempt
@@ -1743,8 +1872,14 @@ def variables_view(request):
                                     level=1)
         if denied:
             return denied
-        return JsonResponse([variable_out(v) for v in
-                             GlobalVariable.objects.filter(project=p).order_by("id")],
+        qs = GlobalVariable.objects.filter(project=p)
+        scope = request.GET.get("scope") or ""
+        if scope:
+            qs = qs.filter(scope=scope)
+        env_name = request.GET.get("env_name") or ""
+        if env_name:
+            qs = qs.filter(env_name=env_name)
+        return JsonResponse([variable_out(v) for v in qs.order_by("id")],
                             safe=False)
     if request.method == "POST":
         data = body_of(request)
@@ -1754,12 +1889,18 @@ def variables_view(request):
         name = str(data.get("name") or "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
-        if GlobalVariable.objects.filter(project=p, name=name).exists():
+        scope = data.get("scope") if data.get("scope") in ("global", "env") else "global"
+        env_name = str(data.get("env_name") or "") if scope == "env" else ""
+        if scope == "env" and not env_name:
+            return err("环境变量必须选择所属环境", 422)
+        if GlobalVariable.objects.filter(project=p, name=name, scope=scope,
+                                         env_name=env_name).exists():
             return err(f"变量 {name} 已存在", 409)
         v = GlobalVariable.objects.create(
             project=p, name=name, value=data.get("value") or "",
             description=data.get("description") or "",
-            is_secret=bool(data.get("is_secret")))
+            is_secret=bool(data.get("is_secret")), scope=scope,
+            env_name=env_name)
         op_log(p.id, "variable", v.id, v.name, "create", actor=actor_of(request))
         return JsonResponse(variable_out(v))
     return err("方法不允许", 405)
@@ -1778,10 +1919,16 @@ def variable_detail(request, variable_id):
         name = str(data.get("name") or "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
-        if GlobalVariable.objects.filter(project_id=v.project_id, name=name) \
+        scope = data.get("scope") if data.get("scope") in ("global", "env") else (v.scope or "global")
+        env_name = str(data.get("env_name") or "") if scope == "env" else ""
+        if scope == "env" and not env_name:
+            return err("环境变量必须选择所属环境", 422)
+        if GlobalVariable.objects.filter(project_id=v.project_id, name=name,
+                                         scope=scope, env_name=env_name) \
                 .exclude(id=variable_id).exists():
             return err(f"变量 {name} 已存在", 409)
         v.name = name
+        v.scope, v.env_name = scope, env_name
         v.description = data.get("description") or ""
         v.is_secret = bool(data.get("is_secret"))
         if not (v.is_secret and data.get("value") == MASK):

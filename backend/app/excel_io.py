@@ -14,19 +14,19 @@ UI_FIELDS = ["id","feature","story","title","step_num","step_name","keyword","by
 UI_HEADERS = ["编号","模块","场景","标题","步骤序号","步骤名称","关键动作","定位方式","元素信息","数据","组元素索引","是否执行"]
 # UI 关键字清单（与 kdt-ui-auto-framework 对应）：名称 -> (分组, 用途说明)
 KEYWORD_INFO = {
-    "open": ("基础", "打开 URL"), "click": ("基础", "点击元素"),
-    "input": ("基础", "向输入框输入文本"), "clear": ("基础", "清空输入框"),
-    "wait": ("基础", "等待指定秒数"), "shot": ("基础", "截图"),
-    "refresh": ("基础", "刷新页面"), "forward": ("基础", "浏览器前进"),
-    "back": ("基础", "浏览器后退"), "switch_to_window": ("基础", "切换窗口"),
-    "select_by_text": ("基础", "下拉框按文本选择"), "select_by_value": ("基础", "下拉框按 value 选择"),
-    "accept_alert": ("基础", "接受弹窗"), "dismiss_alert": ("基础", "取消弹窗"),
-    "scroll_to": ("基础", "滚动到元素"), "execute_js": ("基础", "执行 JavaScript"),
-    "double_click": ("基础", "双击元素"), "right_click": ("基础", "右键点击元素"),
-    "move_to_element": ("基础", "鼠标移动到元素"), "drag_and_drop": ("基础", "拖拽元素"),
-    "enter": ("基础", "回车"), "upload": ("基础", "文件上传"),
-    "switch_to_frame": ("基础", "切入 iframe"), "switch_to_default_content": ("基础", "切回主文档"),
-    "find": ("基础", "查找元素"), "locate": ("基础", "定位元素"),
+    "open": ("操作", "打开 URL"), "click": ("操作", "点击元素"),
+    "input": ("操作", "向输入框输入文本"), "clear": ("操作", "清空输入框"),
+    "wait": ("操作", "等待指定秒数"), "shot": ("操作", "截图"),
+    "refresh": ("操作", "刷新页面"), "forward": ("操作", "浏览器前进"),
+    "back": ("操作", "浏览器后退"), "switch_to_window": ("操作", "切换窗口"),
+    "select_by_text": ("操作", "下拉框按文本选择"), "select_by_value": ("操作", "下拉框按 value 选择"),
+    "accept_alert": ("操作", "接受弹窗"), "dismiss_alert": ("操作", "取消弹窗"),
+    "scroll_to": ("操作", "滚动到元素"), "execute_js": ("操作", "执行 JavaScript"),
+    "double_click": ("操作", "双击元素"), "right_click": ("操作", "右键点击元素"),
+    "move_to_element": ("操作", "鼠标移动到元素"), "drag_and_drop": ("操作", "拖拽元素"),
+    "enter": ("操作", "回车"), "upload": ("操作", "文件上传"),
+    "switch_to_frame": ("操作", "切入 iframe"), "switch_to_default_content": ("操作", "切回主文档"),
+    "find": ("操作", "查找元素"), "locate": ("操作", "定位元素"),
     "assert_url": ("断言", "断言当前 URL"), "assert_title": ("断言", "断言页面标题"),
     "assert_text": ("断言", "断言元素文本"), "assert_alert_text": ("断言", "断言弹窗文本"),
     "assert_element_exist": ("断言", "断言元素存在"),
@@ -47,7 +47,7 @@ def decode(e):
     if e["t"] == "datetime": return datetime.fromisoformat(e["v"])
     return e["v"]
 
-def parse_workbook(data: bytes):
+def parse_workbook(data: bytes, keywords=None):
     """Return dict(kind, sheets, api_cases, ui_cases, extra_sheets, errors)."""
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
     result = {"api_cases": [], "ui_cases": [], "extra_sheets": [], "errors": [], "sheet_order": []}
@@ -88,7 +88,7 @@ def parse_workbook(data: bytes):
                     "fields": vals, "raw": {"cells": cells, "header_row": header_row}})
             else:
                 kw = vals.get("keyword")
-                if kw is not None and kw not in KEYWORDS:
+                if kw is not None and kw not in (keywords if keywords is not None else KEYWORDS):
                     err("keyword", f"未知关键字: {kw}"); continue
                 if vals["id"] is not None:
                     uid = str(vals["id"])
