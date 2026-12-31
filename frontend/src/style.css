@@ -17,7 +17,7 @@ input,select,textarea{font:inherit;color:inherit}
 .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
 .top h1{font-size:22px}.top .sub{color:var(--mut);font-size:12.5px;width:100%}
 .sp{flex:1}
-.btn{padding:8px 16px;border-radius:999px;background:var(--acc);color:#fff;font-weight:600;text-decoration:none;display:inline-block}
+.btn{padding:8px 16px;min-width:96px;height:38px;border-radius:999px;background:var(--acc);color:#fff;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;text-align:center}
 .btn.ghost{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
 .btn:disabled{opacity:.5;cursor:default}
 .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}
@@ -50,7 +50,7 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .modal{background:var(--panel);color:var(--ink);border-radius:20px;max-width:620px;width:100%;padding:22px;max-height:88vh;overflow:auto}
 .drop{border:1.5px dashed var(--line);border-radius:var(--radius);padding:26px;text-align:center;color:var(--mut);margin:14px 0;background:var(--soft);cursor:pointer}
 .envsel{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 12px}
-@media(max-width:760px){.nav{width:58px;padding:14px 8px}.nav button span,.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
+@media(max-width:760px){.nav{width:132px;padding:14px 8px}.logo b,.nav .foot{display:none}.grid{grid-template-columns:1fr 1fr}.cols,.form{grid-template-columns:1fr}.main{padding:14px}}
 .helpbtn{display:inline-grid;place-items:center;width:16px;height:16px;border-radius:50%;border:1px solid var(--line);color:var(--mut);font-size:11px;line-height:1;vertical-align:middle;margin-left:2px;background:var(--panel)}
 .helpbtn:hover{color:var(--acc);border-color:var(--acc)}
 .fieldhelp{position:relative}
@@ -86,8 +86,9 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--soft)}
 .c2form{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px;background:var(--soft)}
 
 /* 傻瓜式填写整包：分组导航/向导/多行/变量状态/影响清单 */
-.navgroup{font-size:11px;color:var(--mut);padding:12px 10px 4px;font-weight:600;letter-spacing:.04em}
-@media(max-width:760px){.navgroup{display:none}}
+.navgroup{display:flex;gap:10px;align-items:center;font-size:13px;color:var(--ink);padding:14px 10px 4px;font-weight:700}
+.navgroup svg{width:18px;height:18px;flex:none;color:var(--mut)}
+.nav button.navitem{padding-left:38px}
 .wizardsteps{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}
 .wizardsteps button{flex:1;min-width:140px;text-align:center;padding:9px 6px;border-radius:10px;background:var(--soft);color:var(--mut);font-size:13px}
 .wizardsteps button.on{background:var(--acc);color:#fff;font-weight:700;box-shadow:0 2px 8px rgba(0,113,227,.35)}
@@ -189,8 +190,6 @@ tr.drag-over td:last-child{border-right:2px dashed var(--acc)}
 .comboitem{display:block;width:100%;text-align:left;padding:8px 10px;border-radius:8px;font-size:13.5px}
 .comboitem.on{background:var(--acc);color:#fff;font-weight:600}
 .comboitem:hover{background:var(--soft)}
-.comboitem.new{color:var(--acc);font-weight:600}
-.comboempty{padding:9px 10px;color:var(--mut);font-size:12.5px}
 
 /* 只读/禁用控件：光标不定位、不可聚焦选改 */
 input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disabled{cursor:default;caret-color:transparent;user-select:none;-webkit-user-select:none;background:var(--soft);color:var(--mut)}
@@ -222,3 +221,13 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .dslist{margin:0 0 8px 52px;border-left:2px solid var(--line);padding-left:14px}
 .dsitem{padding:9px 4px}
 @media(max-width:760px){.dslist{margin-left:8px}}
+
+/* 接口蓝/UI紫选项卡（与首页一致，选中高对比） */
+.chip.kind-api{color:#0071e3;border-color:#bcd9f7;background:#e8f4ff}
+.chip.kind-ui{color:#7d2ae8;border-color:#ddc8f7;background:#f3eaff}
+.chip.kind-api.on{background:#0071e3;border-color:#0071e3;color:#fff;box-shadow:0 2px 8px rgba(0,113,227,.35)}
+.chip.kind-ui.on{background:#7d2ae8;border-color:#7d2ae8;color:#fff;box-shadow:0 2px 8px rgba(125,42,232,.35)}
+.dark .chip.kind-api{background:#0a2a4a;border-color:#1c4a7a;color:#409cff}
+.dark .chip.kind-ui{background:#2a1450;border-color:#4a2a7a;color:#bf8bff}
+.dark .chip.kind-api.on{background:#0a84ff;border-color:#0a84ff;color:#fff}
+.dark .chip.kind-ui.on{background:#8e4de8;border-color:#8e4de8;color:#fff}
