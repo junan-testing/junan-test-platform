@@ -797,7 +797,13 @@ const sheetEdits = ref<AnyObj>({})      // key -> 新值（改黄）
 const sheetErrors = ref<AnyObj>({})     // key -> 错误信息（标红）
 const sheetDeletedSteps = ref<AnyObj>({})  // caseId -> [stepId]
 const sheetCollapsed = ref<AnyObj>({})
-const sheetCell = ref<AnyObj | null>(null)  // 当前选中格（右侧提示卡）
+const sheetCell = ref<AnyObj | null>(null)  // 当前选中格（表格右上角提示卡）
+const sheetHintOpen = ref(false)
+const sheetHintFlash = ref(false)  // 提示弹出时右上角感叹号闪烁，点它停闪
+function sheetHintToggle() {
+  sheetHintFlash.value = false
+  sheetHintOpen.value = !sheetHintOpen.value
+}
 const sheetEditing = ref<string>('')
 const sheetEditValue = ref<any>('')
 const sheetUndo = ref<AnyObj | null>(null)
@@ -839,6 +845,8 @@ function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, ste
 function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
   sheetCell.value = { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
     header: col[1], simple: !!col[2], stepId: step?.id, stepIdx }
+  sheetHintOpen.value = true
+  sheetHintFlash.value = true
 }
 async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
   sheetSelect(kind, c, col, step, stepIdx)
@@ -2254,7 +2262,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
                 {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
             </div></details>
-          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看右侧提示。</span>
+          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看右上角提示。</span>
         </template>
       </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
@@ -2286,10 +2294,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </tr>
         </table>
         <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例</div></div>
-        <aside v-if="sheetCell?.kind === 'api'" class="hintcard">
-          <button class="xbtn" style="float:right" @click="sheetCell = null">×</button>
+        <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'api' }"
+          title="填写提示" @click="sheetHintToggle">!</button>
+        <aside v-if="sheetHintOpen && sheetCell?.kind === 'api'" class="hintcard">
+          <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击跳第③步改' }}</p>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去第③步改' }}</p>
           <p>{{ guideEntry('api', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetCell.field)?.example || '—' }}</span></p>
           <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
@@ -2639,10 +2649,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </template>
         </table>
         <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例</div></div>
-        <aside v-if="sheetCell?.kind === 'ui'" class="hintcard">
-          <button class="xbtn" style="float:right" @click="sheetCell = null">×</button>
+        <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'ui' }"
+          title="填写提示" @click="sheetHintToggle">!</button>
+        <aside v-if="sheetHintOpen && sheetCell?.kind === 'ui'" class="hintcard">
+          <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击跳步骤编辑' }}</p>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去步骤里改' }}</p>
           <p>{{ guideEntry('ui', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetCell.field)?.example || '—' }}</span></p>
           <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">

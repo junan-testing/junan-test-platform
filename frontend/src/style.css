@@ -272,7 +272,7 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 @media(max-width:760px){.dslist{margin-left:0}.envhead{align-items:flex-start}}
 
 /* Excel 表格视图 */
-.sheetwrap{display:flex;gap:14px;align-items:flex-start}
+.sheetwrap{position:relative}
 .sheetwrap.desktop{min-width:1180px}
 .sheetcard{flex:1;min-width:0;padding:4px 6px;overflow-x:auto}
 .sheetgrid{border-collapse:collapse;min-width:760px;width:100%;font-size:12.5px}
@@ -285,8 +285,11 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .sheetgrid td.complex{color:var(--mut)}
 .sheetgrid tr.casehead td{background:var(--panel);font-size:13px}
 .sheetgrid input,.sheetgrid select{width:100%;min-width:90px;padding:4px 6px}
-.hintcard{width:280px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;position:sticky;top:16px;animation:hintin .25s ease;font-size:13px;line-height:1.65}
-@keyframes hintin{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:none}}
+.hintcard{width:280px;max-width:calc(100% - 24px);background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;position:absolute;top:44px;right:10px;z-index:40;box-shadow:0 10px 32px rgba(0,0,0,.14);animation:hintin .22s ease;font-size:13px;line-height:1.65}
+@keyframes hintin{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+.hintbang{position:absolute;top:8px;right:10px;z-index:41;width:28px;height:28px;border-radius:50%;border:2px solid var(--mut);background:var(--panel);color:var(--mut);font-weight:800;font-size:15px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.hintbang.flash{border-color:#e8930c;color:#e8930c;animation:hintflash .7s ease-in-out infinite}
+@keyframes hintflash{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(1.14)}}
 .colpick{position:relative}
 .colpickbox{position:absolute;z-index:30;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;min-width:320px;box-shadow:0 8px 28px rgba(0,0,0,.12)}
-@media (max-width:760px){.sheetwrap{flex-direction:column}.hintcard{width:100%;position:static}.sheetwrap.desktop{min-width:1180px}}
+@media (max-width:760px){.hintcard{width:min(280px,calc(100% - 20px))}.sheetwrap.desktop{min-width:1180px}}
