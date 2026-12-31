@@ -45,7 +45,7 @@ def _member_client(client, username, role, project_role=None):
 
 def test_readonly_can_view_export_not_modify(client):
     created = client.post("/api/cases/api", json={"fields": {
-        "id": "ro1", "feature": "模块", "story": "场景", "title": "只读可见",
+        "id": "ro1", "feature": "模块", "story": "场景", "title": "仅查看可见",
         "method": "get", "path": "/a", "is_true": True}}).json()
     _, readonly = _member_client(client, "viewer", "readonly", "readonly")
     assert readonly.get("/api/cases/api").status_code == 200
@@ -88,7 +88,7 @@ def test_admin_manages_users_and_members(client):
         "username": "newbie", "password": "x-pass-1234"}).status_code == 409
     users = client.get("/api/users").json()
     assert {u["username"] for u in users} == {"admin", "newbie"}
-    # 加入项目为只读后可查看
+    # 加入项目为仅查看后可查看
     member = client.post(f"/api/projects/{client.project.id}/members",
                          json={"user_id": user_id, "role": "readonly"})
     assert member.status_code == 200

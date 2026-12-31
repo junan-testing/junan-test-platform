@@ -3,7 +3,7 @@ dict，DRF serializer 反而要多维护一层；少一个依赖、行为完全�
 
 路径与响应结构与 FastAPI 版兼容 /api/...；新增登录/用户/项目成员接口。
 权限：全局角色 admin/editor/readonly + 项目成员角色；非全局管理员只能访问
-自己加入的项目。只读可查看与导出，编辑者可维护与执行，管理员管用户与平台配置。
+自己加入的项目。仅查看的账号可查看与导出，编辑者可维护与执行，管理员管用户与平台配置。
 """
 import copy
 import hashlib
@@ -85,8 +85,8 @@ def global_role(user):
 
 
 def effective_level(user, project):
-    """0 无权 / 1 只读 / 2 编辑 / 3 管理。全局管理员全项目管理；
-    其余以项目成员角色为准，全局只读封顶只读。"""
+    """0 无权 / 1 查看 / 2 编辑 / 3 管理。全局管理员全项目管理；
+    其余以项目成员角色为准，全局查看角色在项目里也只能查看。"""
     role = global_role(user)
     if role == ROLE_ADMIN:
         return 3
@@ -381,7 +381,7 @@ def projects_view(request):
                             safe=False)
     if request.method == "POST":
         if global_role(request.user) == ROLE_READONLY:
-            return err("只读用户不能创建项目", 403)
+            return err("当前账号只能查看，不能创建项目", 403)
         data = body_of(request)
         name = str(data.get("name") or "").strip()
         if not name:
@@ -415,7 +415,7 @@ def project_detail(request, project_id):
         return JsonResponse(project_out(p, request.user))
     if request.method == "DELETE":
         if p.name == "默认项目":
-            return err("默认项目不可删除", 409)
+            return err("默认项目不能删除", 409)
         counts = {"接口用例": ApiCase.objects.filter(project=p).count(),
                   "UI用例": UiCase.objects.filter(project=p).count(),
                   "环境": Environment.objects.filter(project=p).count(),
@@ -435,7 +435,7 @@ def project_detail(request, project_id):
 
 @csrf_exempt
 def project_members(request, project_id):
-    """项目成员：查看需项目只读以上；增删改需项目管理员（或全局管理员）。"""
+    """项目成员：查看需项目查看权限以上；增删改需项目管理员（或全局管理员）。"""
     if request.method == "GET":
         p, denied = resolve_project(request, project_id, level=1)
         if denied:
@@ -610,7 +610,7 @@ def list_ui_cases(request):
 
 
 
-# --- 用例编号：系统自增 模块英文名_四位，永不复用 -------------------------------
+# --- 用例编号：模块英文名_四位自增，永不复用 -------------------------------
 MODULE_EN_MAP = {"登录": "login", "商品中心": "product", "商品": "product",
                  "基础信息管理": "basedata", "系统管理": "system",
                  "仓库": "warehouse", "库区": "warehouse_area",
@@ -618,7 +618,7 @@ MODULE_EN_MAP = {"登录": "login", "商品中心": "product", "商品": "produc
 
 
 def module_en_of(feature, provided=""):
-    """模块英文名：前端新建模块时填/改；缺省按已知映射或英文 slug 自动生成。"""
+    """模块英文名：前端新建模块时填/改；缺省按已知映射或英文 slug 取。"""
     raw = str(provided or "").strip().lower()
     raw = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
     if raw:
@@ -659,6 +659,25 @@ def allocate_case_id(project, feature, provided_en=""):
     return f"{module_en}_{n:04d}"
 
 
+def preview_case_id(request):
+    """选模块即预览将分配的编号（不占号）：与 allocate_case_id 同口径。"""
+    p, denied = resolve_project(request, request.GET.get("project_id"), level=1)
+    if denied:
+        return denied
+    module_en = module_en_of(request.GET.get("feature"),
+                             request.GET.get("module_en"))
+    counter = CaseIdCounter.objects.filter(
+        project=p, module_en=module_en).first()
+    n = counter.next_value if counter else 1
+    existing = set(ApiCase.objects.filter(project=p)
+                   .values_list("case_uid", flat=True)) | set(
+        UiCase.objects.filter(project=p).values_list("case_uid", flat=True))
+    while f"{module_en}_{n:04d}" in existing:
+        n += 1
+    return JsonResponse({"case_uid": f"{module_en}_{n:04d}",
+                         "module_en": module_en})
+
+
 @csrf_exempt
 def create_api_case(request):
     data = body_of(request)
@@ -666,7 +685,7 @@ def create_api_case(request):
     if denied:
         return denied
     fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
-    # 编号系统自增，不许手填：忽略传入 id，按模块英文名分配
+    # 编号按模块英文名分配，忽略传入 id
     uid = allocate_case_id(p, fields_in.get("feature"), data.get("module_en"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
     fields["id"] = uid
@@ -695,7 +714,7 @@ def update_api_case(request, case_id):
     _data = body_of(request)
     fields_in = assemble_easy({**(c.fields or {}), **(_data.get("fields") or {})},
                               _data.get("easy"))
-    fields_in["id"] = c.case_uid  # 编号系统生成，编辑不许改
+    fields_in["id"] = c.case_uid  # 编辑保留原编号
     edited = set(c.edited or [])
     new_fields = dict(c.fields or {})
     for k, v in fields_in.items():
@@ -747,7 +766,7 @@ def update_ui_case(request, case_id):
     if denied:
         return denied
     fields_in = body_of(request).get("fields") or {}
-    fields_in["id"] = c.case_uid  # 编号系统生成，编辑不许改
+    fields_in["id"] = c.case_uid  # 编辑保留原编号
     edited = set(c.edited or [])
     new_fields = dict(c.fields or {})
     for k in ("id", "feature", "story", "title", "is_true"):
@@ -2490,7 +2509,7 @@ def backup_import(request):
         if denied:
             return denied
     elif global_role(request.user) == ROLE_READONLY:
-        return err("只读用户不能恢复备份", 403)
+        return err("当前账号只能查看，不能恢复备份", 403)
     restored, warnings = [], []
     for item in backup["projects"]:
         name = str(item.get("name") or "恢复的项目")

@@ -4,7 +4,7 @@
 删除/改名前查引用，提示受影响用例编号+名称+步号；影响分级
 （≤10 列全 / 11–50 按模块折叠 / >50 汇总+影响清单分页导出）。
 删除前把定义+引用关系备份进操作日志，可按日志恢复。
-只读角色不能改（resolve_project level=2）。
+仅查看的角色不能改（resolve_project level=2）。
 """
 import csv
 import io
@@ -517,7 +517,7 @@ def assertion_method_out(m, refs=None):
            "enabled": m.enabled, "sort_order": m.sort_order,
            "keyword_id": m.keyword_id,
            "enabled_note": ("启用：填写时可选" if m.enabled else
-                            "已停用：填写时不可选，存量用例照常执行"),
+                            "已停用：填写时不出现，存量用例照常执行"),
            "combo_ref_count": m.combo_items.count()}
     if refs is not None:
         out["ref_case_count"] = len(refs)
@@ -567,7 +567,7 @@ def _validate_assertion_method(data, project, exclude_id=None):
     if not kind:
         return None, err("适用范围只能是 api/ui", 422)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", code):
-        return None, err("断言方式编码只能是英文/数字/下划线（系统生成，不用手改）", 422)
+        return None, err("断言方式编码只能是英文/数字/下划线", 422)
     qs = AssertionMethod.objects.filter(project=project, kind=kind, code=code)
     if exclude_id:
         qs = qs.exclude(id=exclude_id)

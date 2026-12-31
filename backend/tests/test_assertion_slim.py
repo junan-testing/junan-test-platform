@@ -125,5 +125,5 @@ def test_disabled_semantics_note(client):
         "operator": "less_than", "enabled": False, "params": m["params"]})
     got = next(x for x in _methods(client) if x["code"] == "time")
     assert got["enabled"] is False
-    assert "填写时不可选" in got["enabled_note"]
+    assert "填写时不出现" in got["enabled_note"]
     assert "存量用例照常执行" in got["enabled_note"]

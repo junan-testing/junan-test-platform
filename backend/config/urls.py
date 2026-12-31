@@ -26,6 +26,7 @@ urlpatterns = [
     path("api/cases/api", views.list_api_cases),
     path("api/cases/ui", views.list_ui_cases),
     path("api/cases/api/debug", views.debug_api_case),
+    path("api/cases/id-preview", views.preview_case_id),
     path("api/cases/api/create", views.create_api_case),
     path("api/cases/ui/create", views.create_ui_case),
     # 兼容 FastAPI 版 POST /api/cases/api 建用例（前端新版用 /create 区分列表）

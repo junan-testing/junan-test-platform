@@ -543,7 +543,7 @@ def test_parallel_api_run_and_dependency_warning(client):
         assert "顺序依赖" in run["warning"] and "变量" in run["warning"]
         finished = wait_run(client, run["id"])
         assert finished["total"] == 3 and finished["passed"] == 3, finished["log"]
-        assert [r["case_uid"] for r in finished["results"]] == ["case_0001", "case_0002", "case_0003"]  # 系统自增编号
+        assert [r["case_uid"] for r in finished["results"]] == ["case_0001", "case_0002", "case_0003"]  # 编号自增
         bad = client.post("/api/runs", json={"case_ids": [], "env_name": "test",
                                              "concurrency": 99})
         assert bad.status_code == 422

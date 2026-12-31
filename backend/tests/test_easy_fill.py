@@ -1,4 +1,4 @@
-"""傻瓜式填写整包：组装往返 / 关键字引用分级 / 模板 / 环境变量 / 只读。"""
+"""傻瓜式填写整包：组装往返 / 关键字引用分级 / 模板 / 环境变量 / 仅查看权限。"""
 import ast
 
 from app.easy_fill import assemble_easy, parse_easy
@@ -206,7 +206,7 @@ def test_ui_list_filters_and_readonly_cannot_modify_assets(client):
     assert [r["case_uid"] for r in rows] == ["warehouse_0001"]
     rows = client.get(f"/api/cases/ui?project_id={pid}&sheet=物料管理&q=物料").json()
     assert [r["case_uid"] for r in rows] == [created2["case_uid"]]
-    # 只读不能改资产
+    # 仅查看不能改资产
     user, readonly = make_user("viewer2", role="readonly")
     ProjectMember.objects.create(project=client.project, user=user,
                                  role="readonly")
@@ -247,7 +247,7 @@ def test_case_id_auto_increment_never_reused(client):
     r = client.put(f"/api/cases/api/{first['id']}", json={
         "fields": {**first["fields"], "id": "hacked_9999", "title": "改名"}})
     assert r.json()["case_uid"] == "login_0001"
-    # Excel 导出 id 列写系统 ID
+    # Excel 导出 id 列写用例编号
     exported = client.get(f"/api/export/api?project_id={pid}")
     assert exported.status_code == 200
     import io as _io
@@ -255,6 +255,31 @@ def test_case_id_auto_increment_never_reused(client):
     wb = _op.load_workbook(_io.BytesIO(exported.content))
     ids = [row[0] for row in wb.active.iter_rows(min_row=3, values_only=True)]
     assert "login_0001" in ids and "hand_typed_id" not in ids
+
+
+def test_case_id_preview_matches_next_allocation(client):
+    pid = client.project.id
+    # 选模块即预览：不占号，连看两次一样
+    for _ in range(2):
+        r = client.get(f"/api/cases/id-preview?project_id={pid}&feature=登录")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"case_uid": "login_0001", "module_en": "login"}
+    # 建一条后预览随之进一位，与实际分配一致
+    r = client.post("/api/cases/api/create", json={"project_id": pid, "fields": {
+        "feature": "登录", "story": "登录", "title": "第一条",
+        "method": "post", "path": "/auth/login", "is_true": True}})
+    assert r.json()["case_uid"] == "login_0001"
+    r = client.get(f"/api/cases/id-preview?project_id={pid}&feature=登录")
+    assert r.json()["case_uid"] == "login_0002"
+    # 换模块预览换前缀；自定义英文名优先
+    r = client.get(f"/api/cases/id-preview?project_id={pid}&feature=订单中心"
+                   "&module_en=order")
+    assert r.json() == {"case_uid": "order_0001", "module_en": "order"}
+    # UI 用例同计数器：预览与建 UI 用例分配一致
+    r = client.post("/api/cases/ui/create", json={"project_id": pid, "fields": {
+        "feature": "登录", "story": "登录", "title": "UI一条", "is_true": True,
+        "steps": []}})
+    assert r.json()["case_uid"] == "login_0002"
 
 
 def test_drag_reorder_persisted_api_and_ui(client):
@@ -382,7 +407,7 @@ def test_assertion_methods_presets_crud_and_delete_impact(client):
     enabled = client.get(
         f"/api/assertion-methods?project_id={pid}&kind=api&enabled=1").json()
     assert "msg" not in {m["code"] for m in enabled["methods"]}
-    # 只读不能改方式
+    # 仅查看不能改方式
     ro_user, ro_client = make_user("ro_methods", role="readonly")
     ProjectMember.objects.create(project_id=pid, user=ro_user, role="readonly")
     assert ro_client.post("/api/assertion-methods", json={

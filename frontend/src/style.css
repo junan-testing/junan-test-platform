@@ -195,7 +195,7 @@ tr.drag-over td:last-child{border-right:2px dashed var(--acc)}
 .comboitem.on{background:var(--acc);color:#fff;font-weight:600}
 .comboitem:hover{background:var(--soft)}
 
-/* 只读/禁用控件：光标不定位、不可聚焦选改 */
+/* 展示型/禁用控件：光标不定位、不可聚焦选改 */
 input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disabled{cursor:default;caret-color:transparent;user-select:none;-webkit-user-select:none;background:var(--soft);color:var(--mut)}
 .readonlymode .field input:not(.search),.readonlymode .field select,.readonlymode .field textarea,
 .readonlymode .kvrow input,.readonlymode .kvrow select,

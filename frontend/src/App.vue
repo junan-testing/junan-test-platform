@@ -78,7 +78,7 @@ const users = ref<AnyObj[]>([])
 const members = ref<AnyObj[]>([])
 const suiteEdit = ref<AnyObj | null>(null)
 const scheduleForm = ref<AnyObj>({ id: null, suite_id: null, cron_expr: '0 9 * * 1-5', enabled: true })
-// 定时傻瓜点选：频率/时间/星期点选生成 cron，表达式默认只读，高级才手写
+// 定时傻瓜点选：频率/时间/星期点选出 cron，高级才手写表达式
 const cronPick = ref<AnyObj>({ mode: 'weekday', hour: 9, minute: 0,
   weekdays: [1, 2, 3, 4, 5], monthDay: 1, everyHours: 2, everyMinutes: 30,
   advanced: false, parseNote: '' })
@@ -219,7 +219,7 @@ const PickChips = defineComponent({
     ]) : null
   },
 })
-// 定位模板：选模板 + 只填关键词，自动生成 by/value；选「自定义」则手写下面两框
+// 定位模板：选模板 + 只填关键词，下面定位随之填好；选「自定义」则手写下面两框
 const LOCATOR_TEMPLATES: { value: string, label: string, kwLabel: string, kwPh: string,
   gen: ((kw: string) => [string, string]) | null }[] = [
   { value: '', label: '自定义（手写下面定位）', kwLabel: '', kwPh: '', gen: null },
@@ -258,7 +258,7 @@ const LocatorTpl = defineComponent({
     return () => {
       const t = LOCATOR_TEMPLATES.find(x => x.value === tpl.value)
       return h('div', { class: 'field full' }, [
-        h('label', '定位模板（选模板只填关键词，自动生成下面定位）'),
+        h('label', '定位模板（选模板只填关键词，下面定位随之填好）'),
         h('div', { class: 'loctpl' }, [
           h('select', { value: tpl.value, onChange: (e: Event) => {
             tpl.value = (e.target as HTMLSelectElement).value; apply() } },
@@ -1034,9 +1034,6 @@ const varTab = ref('global')
 const keywordCategory = ref('')
 const keywordQuery = ref('')
 const keywordEdit = ref<AnyObj | null>(null)
-const assertionEdit = ref<AnyObj | null>(null)
-const methodEdit = ref<AnyObj | null>(null)
-const assertTab = ref('methods')  // methods ①断言方式 / combos ②多重断言组合
 const uiAssertDraft = ref<AnyObj>({ type: 'assert_text', by: 'xpath', element: '', value: '' })
 const comboSaveName = ref('')  // 用例第③步「存为组合」名称（可选）
 const caseTemplateEdit = ref<AnyObj | null>(null)
@@ -1056,9 +1053,33 @@ function suggestModuleEn(feature: string) {
   return slug
 }
 function onFeatureInput(feature: string) {
-  const suggested = suggestModuleEn(feature)
-  if (suggested) moduleEn.value = suggested
+  moduleEn.value = suggestModuleEn(feature)
 }
+// 选模块即显示编号：新建按模块预览下一个编号，编辑显示现有编号
+const apiIdPreview = ref(''); const uiIdPreview = ref('')
+let idPreviewTimer: any = null
+async function refreshIdPreview() {
+  const jobs: Promise<void>[] = []
+  const fetchPreview = async (feature: string) => {
+    const qs = new URLSearchParams({ feature: feature || '',
+      module_en: moduleEn.value || '' })
+    if (currentProjectId.value) qs.set('project_id', String(currentProjectId.value))
+    const r = await api(`/api/cases/id-preview?${qs}`)
+    return r.case_uid as string
+  }
+  if (editingApi.value && !editingApi.value.id)
+    jobs.push(fetchPreview(editingApi.value.fields.feature)
+      .then(v => { apiIdPreview.value = v }).catch(() => {}))
+  if (editingUi.value && !editingUi.value.id)
+    jobs.push(fetchPreview(editingUi.value.fields.feature)
+      .then(v => { uiIdPreview.value = v }).catch(() => {}))
+  await Promise.all(jobs)
+}
+watch([() => editingApi.value?.fields.feature, () => editingUi.value?.fields.feature,
+       moduleEn, currentProjectId], () => {
+  clearTimeout(idPreviewTimer)
+  idPreviewTimer = setTimeout(refreshIdPreview, 250)
+})
 // 长按拖拽排序：触摸长按 350ms 触发，鼠标按下移动触发；虚线占位，松手保存 order
 const dragState = ref<AnyObj | null>(null)
 let dragTimer: any = null
@@ -1115,7 +1136,7 @@ function blankEasy(): AnyObj {
            sql_assertions: [], files: [] }
 }
 const easy = ref<AnyObj>(blankEasy())
-// ①断言方式来自「数据-断言字典」方式层（可增删改/启停），下拉只出启用方式
+// 断言方式下拉数据来自后端，下拉只出启用方式；断言在单个用例第③步配
 const methodOptions = (kind: string, current = '') => assertionMethods.value
   .filter(m => m.kind === kind && (m.enabled || m.code === current))
   .map(m => ({ id: m.id, value: m.code, label: m.name, operator: m.operator,
@@ -1140,14 +1161,6 @@ function onAssertMethodChange(row: AnyObj, kind = 'api') {
   for (const param of meta.params || [])
     if (row[param.key] === undefined) row[param.key] = param.key === 'by' ? 'xpath' : ''
 }
-function onComboMethodChange(row: AnyObj, kind: string, ev: Event) {
-  const id = Number((ev.target as HTMLSelectElement).value)
-  const hit = assertionMethods.value.find(m => m.id === id)
-  if (!hit) return
-  row.method_id = hit.id; row.type = hit.code; row.missing = false
-  row.method_name = hit.name
-  onAssertMethodChange(row, kind)
-}
 // UI 断言与接口断言分开：UI 只出断言关键字类型，接口只出响应断言类型
 const UI_ASSERT_TYPES = computed(() => methodOptions('ui'))
 function uiAssertMeta(t: string) {
@@ -1156,9 +1169,6 @@ function uiAssertMeta(t: string) {
   return { value: t, label: t, operator: 'contains', needsElement: false,
            params: [{ key: 'value', label: '期望值', placeholder: '', required: true }] }
 }
-const assertKindFilter = ref('')
-const filteredAssertionTemplates = computed(() => assertionTemplates.value
-  .filter((t: AnyObj) => !assertKindFilter.value || (t.kind || 'api') === assertKindFilter.value))
 function distPct(dist: AnyObj[] | undefined, count: number) {
   const max = Math.max(...(dist || []).map((d: AnyObj) => d.count || 0), 1)
   return Math.max(4, Math.round(count / max * 100))
@@ -1172,9 +1182,7 @@ function goUiModule(feature: string) {
   uiFeatureFilter.value = feature === '未分模块' ? '' : feature
   uiStoryFilter.value = ''; page.value = 'ui'
 }
-function goAssertionTemplates(kind: string) {
-  assertKindFilter.value = kind; assertTab.value = 'methods'; page.value = 'assertTemplates'
-}
+function goAssertionTemplates(kind: string) { page.value = kind === 'ui' ? 'ui' : 'api' }
 function addUiAssertStep() {
   if (!editingUi.value) return
   const d = uiAssertDraft.value
@@ -1418,179 +1426,6 @@ async function restoreKeyword() {
   })
 }
 
-// ①断言方式增删改查
-const OPERATOR_LABELS: AnyObj = { equals: '等于', contains: '包含', less_than: '小于',
-  type: '类型为', exists: '存在', sql_contains: 'SQL 包含' }
-
-// 断言方式傻瓜设置：点模板带出运算符+参数，参数勾选生成定义，code 后台生成只读
-const PARAM_CATALOG: AnyObj[] = [
-  { key: 'value', label: '期望值', placeholder: '期望值', kinds: ['api', 'ui'] },
-  { key: 'field', label: '字段名', placeholder: '如 name', kinds: ['api'] },
-  { key: 'sql', label: 'SQL 查询', placeholder: 'select name from ...', kinds: ['api'] },
-  { key: 'expected', label: '期望包含', placeholder: '期望包含的值', kinds: ['api'] },
-  { key: 'by', label: '定位方式', placeholder: 'xpath', kinds: ['ui'] },
-  { key: 'element', label: '元素信息', placeholder: '元素定位', kinds: ['ui'] },
-]
-const METHOD_TEMPLATES: AnyObj[] = [
-  { code: 'status_code', name: '状态码等于', kind: 'api', operator: 'equals', params: ['value'],
-    labels: { value: '期望状态码' }, placeholders: { value: '200' }, description: 'HTTP 状态码等于期望值' },
-  { code: 'code', name: 'code 等于', kind: 'api', operator: 'equals', params: ['value'],
-    labels: { value: '期望 code' }, placeholders: { value: '200' }, description: '响应业务 code 等于期望值' },
-  { code: 'contains', name: '响应包含', kind: 'api', operator: 'contains', params: ['value'],
-    labels: { value: '期望包含的文字' }, placeholders: { value: 'success' }, description: '响应内容包含期望文字' },
-  { code: 'time', name: '耗时小于', kind: 'api', operator: 'less_than', params: ['value'],
-    labels: { value: '耗时上限(ms)' }, placeholders: { value: '1000' }, description: '请求耗时小于上限毫秒' },
-  { code: 'field_equals', name: '字段等于', kind: 'api', operator: 'equals', params: ['field', 'value'],
-    description: '响应字段等于期望值' },
-  { code: 'field_type', name: '字段类型', kind: 'api', operator: 'type', params: ['field', 'value'],
-    labels: { value: '期望类型' }, placeholders: { value: 'str/int/list/dict/bool/float' },
-    description: '响应字段类型符合期望' },
-  { code: 'sql_contains', name: 'SQL 包含', kind: 'api', operator: 'sql_contains', params: ['sql', 'expected'],
-    description: '执行 SQL 查库，结果包含期望值' },
-  { code: 'assert_text', name: '文本断言', kind: 'ui', operator: 'contains', params: ['by', 'element', 'value'],
-    labels: { value: '期望包含的文字' }, placeholders: { value: '保存成功' }, description: '元素文本包含期望文字' },
-  { code: 'assert_element_exist', name: '元素存在', kind: 'ui', operator: 'exists', params: ['by', 'element'],
-    description: '页面元素存在' },
-  { code: 'assert_url', name: 'URL 断言', kind: 'ui', operator: 'contains', params: ['value'],
-    labels: { value: '期望包含的 URL 片段' }, placeholders: { value: '/home' }, description: '当前 URL 包含期望片段' },
-  { code: 'assert_title', name: '标题断言', kind: 'ui', operator: 'contains', params: ['value'],
-    labels: { value: '期望包含的标题' }, placeholders: { value: '首页' }, description: '页面标题包含期望文字' },
-  { code: 'assert_alert_text', name: '弹窗文本', kind: 'ui', operator: 'contains', params: ['value'],
-    labels: { value: '期望包含的文字' }, placeholders: { value: '确定' }, description: '弹窗文字包含期望文字' },
-]
-const methodTemplate = ref('')
-function catalogParam(key: string, tpl?: AnyObj, old?: AnyObj) {
-  const c = PARAM_CATALOG.find(x => x.key === key) ||
-    { key, label: old?.label || key, placeholder: old?.placeholder || '' }
-  return { key, label: tpl?.labels?.[key] || old?.label || c.label,
-    placeholder: tpl?.placeholders?.[key] || old?.placeholder || c.placeholder,
-    required: old ? !!old.required : true }
-}
-function genMethodCode(base: string, kind: string) {
-  const used = new Set(assertionMethods.value.filter(m => m.kind === kind).map(m => m.code))
-  if (!used.has(base)) return base
-  let i = 2; while (used.has(`${base}_${i}`)) i++
-  return `${base}_${i}`
-}
-function applyMethodTemplate(tpl: AnyObj) {
-  const m = methodEdit.value; if (!m) return
-  methodTemplate.value = tpl.code
-  m.kind = tpl.kind; m.operator = tpl.operator
-  if (!m.id) { m.name = tpl.name; m.description = tpl.description; m.code = genMethodCode(tpl.code, tpl.kind) }
-  const old = Object.fromEntries((m.params || []).map((x: AnyObj) => [x.key, x]))
-  m.params = tpl.params.map((k: string) => catalogParam(k, tpl, m.id ? old[k] : undefined))
-}
-function editMethod(m: AnyObj) {
-  methodEdit.value = JSON.parse(JSON.stringify(m))
-  methodTemplate.value = METHOD_TEMPLATES.some(t => t.code === m.code && t.kind === m.kind) ? m.code : ''
-}
-function methodParamChecked(key: string) {
-  return (methodEdit.value?.params || []).some((x: AnyObj) => x.key === key)
-}
-function toggleMethodParam(key: string) {
-  const m = methodEdit.value; if (!m) return
-  const tpl = METHOD_TEMPLATES.find(t => t.code === methodTemplate.value)
-  if (methodParamChecked(key)) m.params = m.params.filter((x: AnyObj) => x.key !== key)
-  else m.params = [...(m.params || []), catalogParam(key, tpl)]
-}
-function onMethodKind(kind: string) {
-  const m = methodEdit.value; if (!m || m.kind === kind) return
-  if (!m.id) { const tpl = METHOD_TEMPLATES.find(t => t.kind === kind); if (tpl) applyMethodTemplate(tpl) }
-  else m.kind = kind
-}
-const filteredMethods = computed(() => assertionMethods.value
-  .filter(m => !assertKindFilter.value || m.kind === assertKindFilter.value))
-const assertCounts = (kind: string) => ({
-  methods: assertionMethods.value.filter(m => m.kind === kind).length,
-  combos: assertionTemplates.value.filter(t => (t.kind || 'api') === kind).length })
-const OPERATORS_BY_KIND: AnyObj = {
-  api: ['equals', 'contains', 'less_than', 'type', 'sql_contains'],
-  ui: ['contains', 'exists', 'equals'] }
-function newMethod(kind = 'api') {
-  methodEdit.value = { id: null, name: '', code: '', kind, operator: 'equals',
-    description: '', enabled: true, params: [] }
-  const tpl = METHOD_TEMPLATES.find(t => t.kind === kind)
-  if (tpl) applyMethodTemplate(tpl)
-}
-async function saveMethod() {
-  await guard(async () => {
-    const m = methodEdit.value!
-    const body = pidBody(m)
-    try {
-      await api(m.id ? `/api/assertion-methods/${m.id}` : '/api/assertion-methods',
-        { method: m.id ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    } catch (err: any) {
-      if (!m.id) throw err
-      const detail = await api(`/api/assertion-methods/${m.id}`)
-      if (detail.impact?.total_cases) {
-        await showImpact(`改断言方式「${detail.name}」编码/适用范围？`, detail.impact,
-          '确认修改，影响上述用例', async () => {
-            await api(`/api/assertion-methods/${m.id}`, { method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...body, confirm_rename: true }) })
-            message.value = '断言方式已保存'; methodEdit.value = null; await loadAll()
-          }, `/api/assertion-methods/${m.id}/impact`)
-        return
-      }
-      throw err
-    }
-    message.value = '断言方式已保存'; methodEdit.value = null; await loadAll()
-  })
-}
-async function deleteMethod(m: AnyObj) {
-  await guard(async () => {
-    const detail = await api(`/api/assertion-methods/${m.id}`)
-    const doDelete = async (viewed: boolean) => {
-      const r = await api(`/api/assertion-methods/${m.id}`, { method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
-      message.value = `断言方式「${m.name}」已删除（删前备份已存操作日志）`
-      ;(window as any).__lastMethodBackup = r.backup
-      await loadAll()
-    }
-    if (!detail.impact?.total_cases) {
-      if (confirm(`删除断言方式「${m.name}」？没有用例断言在用。`)) await doDelete(false)
-      return
-    }
-    await showImpact(`删除断言方式「${m.name}」？`, detail.impact,
-      `确认删除，影响上述 ${detail.impact.total_cases} 条用例`, doDelete,
-      `/api/assertion-methods/${m.id}/impact`)
-  })
-}
-async function restoreMethod() {
-  await guard(async () => {
-    const backup = (window as any).__lastMethodBackup
-    await api('/api/assertion-methods/restore', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(pidBody(backup ? { backup } : {})) })
-    message.value = '断言方式已按删前备份恢复'; await loadAll()
-  })
-}
-
-// ②多重断言组合 / 用例模板增删改查
-function newAssertionTemplate(kind = 'api') {
-  assertionEdit.value = { id: null, name: '', kind, description: '',
-    assertions: [kind === 'ui'
-      ? { type: 'assert_text', value: '', by: 'xpath', element: '' }
-      : { type: 'code', value: '200' }], sql_assertions: [] }
-}
-function onAssertionKindChange() {
-  const t = assertionEdit.value; if (!t) return
-  t.assertions = [t.kind === 'ui'
-    ? { type: 'assert_text', value: '', by: 'xpath', element: '' }
-    : { type: 'code', value: '200' }]
-  if (t.kind === 'ui') t.sql_assertions = []
-}
-async function saveAssertionTemplate() {
-  await guard(async () => {
-    const t = assertionEdit.value!
-    await api(t.id ? `/api/assertion-templates/${t.id}` : '/api/assertion-templates',
-      { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(pidBody(t)) })
-    message.value = '多重断言组合已保存'; assertionEdit.value = null; await loadAll()
-  })
-}
 function newCaseTemplate(kind = 'api') {
   caseTemplateEdit.value = { id: null, name: '', kind, description: '',
     fields: kind === 'api' ? { method: 'get', path: '' } : {}, steps: [] }
@@ -1616,7 +1451,7 @@ async function saveAsTemplate(kind: string, c: AnyObj) {
 }
 async function deleteTemplate(entity: string, t: AnyObj) {
   await guard(async () => {
-    const base = entity === 'assertion' ? '/api/assertion-templates' : '/api/case-templates'
+    const base = '/api/case-templates'
     const detail = await api(`${base}/${t.id}`)
     const doDelete = async (viewed: boolean) => {
       await api(`${base}/${t.id}`, { method: 'DELETE',
@@ -1769,7 +1604,6 @@ const navGroups = [
     { key: 'schedules', label: '定时任务' } ] },
   { group: '数据', color: 'pink', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
     { key: 'vars', label: '变量管理' },
-    { key: 'assertTemplates', label: '断言字典' },
     { key: 'keywords', label: '关键字' },
     { key: 'caseTemplates', label: '用例模板' } ] },
   { group: '环境', color: 'teal', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
@@ -1864,7 +1698,7 @@ watch(pageSize, () => { apiPage.value = uiPage.value = kwPage.value = 1
   runPage.value = logPage.value = 1 })
 // 编辑表单打开时自动聚焦首字段
 watch([editingApi, editingUi, suiteEdit, variableEdit, mockEdit, envEdit,
-       keywordEdit, assertionEdit, methodEdit, caseTemplateEdit], async () => {
+       keywordEdit, caseTemplateEdit], async () => {
   await nextTick()
   const forms = document.querySelectorAll('.card .form input, .c2form input')
   const el = Array.from(forms).find((x: any) => x.offsetParent !== null &&
@@ -1877,8 +1711,6 @@ function saveCurrentEdit() {
   if (editingApi.value) return guard(saveApi)
   if (editingUi.value) return guard(saveUi)
   if (keywordEdit.value) return saveKeyword()
-  if (methodEdit.value) return saveMethod()
-  if (assertionEdit.value) return saveAssertionTemplate()
   if (caseTemplateEdit.value) return saveCaseTemplate()
   if (suiteEdit.value) return saveSuite()
   if (variableEdit.value) return saveVariable()
@@ -1975,7 +1807,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       @change="switchProject(Number(($event.target as HTMLSelectElement).value))">
       <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
     </select>
-    <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[myRole] || '—' }}</div>
+    <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[myRole] || '—' }}</div>
     <template v-for="g in navGroups" :key="g.group">
       <div class="navgroup">
         <span class="c2tile navtile" :class="g.color">
@@ -1988,7 +1820,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </button>
     </template>
     <button @click="dark = !dark"><span>{{ dark ? '浅色模式' : '深色模式' }}</span></button>
-    <div class="foot">{{ currentUser?.username }} · {{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[currentUser?.role] || '' }}<br>
+    <div class="foot">{{ currentUser?.username }} · {{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[currentUser?.role] || '' }}<br>
       <button class="chip" @click="logout()">退出登录</button><br>
       Django + Vue3<br>Excel 无损导入导出</div>
   </nav>
@@ -1998,7 +1830,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.text }}</div></div>
     <div v-if="pendingWrites" class="busybar"></div>
     <p v-if="myRole === 'readonly'" class="mut" style="margin-bottom:10px;color:var(--warn)">
-      当前项目为只读角色：可查看与导出，不能新建/修改/执行。</p>
+      当前项目你只能查看与导出，新建、修改、执行需要编辑权限。</p>
 
     <section v-if="page === 'dash'">
       <div class="top"><h1>工作台</h1><span class="sp"></span>
@@ -2051,11 +1883,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="card"><h3>断言概览（接口 / UI 分开）</h3>
         <div class="assertsplit">
-          <div class="clickcard" role="button" tabindex="0" title="进入断言字典（接口方式）"
+          <div class="clickcard" role="button" tabindex="0" title="查看接口用例，在用例里配断言"
             @click="goAssertionTemplates('api')" @keydown="cardKey($event, () => goAssertionTemplates('api'))"><span class="tag api">接口断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.api.cases_with_assert ?? 0 }} 条用例带断言</div>
             <p class="mut">SQL 断言 {{ dash.assertion_stats?.api.sql_cases ?? 0 }} 条 · 接口多重组合 {{ dash.assertion_stats?.api.templates ?? 0 }} 个</p></div>
-          <div class="clickcard" role="button" tabindex="0" title="进入断言字典（UI 方式）"
+          <div class="clickcard" role="button" tabindex="0" title="查看 UI 用例，在用例里配断言"
             @click="goAssertionTemplates('ui')" @keydown="cardKey($event, () => goAssertionTemplates('ui'))"><span class="tag ui">UI 断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.ui.cases_with_assert ?? 0 }} 条用例带断言</div>
             <p class="mut">断言步 {{ dash.assertion_stats?.ui.assert_steps ?? 0 }} 步 · UI 多重组合 {{ dash.assertion_stats?.ui.templates ?? 0 }} 个</p></div>
@@ -2179,11 +2011,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 :disabled="!canWrite" placeholder="搜索场景" /></div>
             <div class="field"><label>用例名称</label><input v-model="editingApi.fields.title">
               <div class="help">一句话说清测什么</div></div>
-            <div class="field"><label>用例编号（系统生成，不可手填）</label>
-              <input class="mono" :value="editingApi.id ? editingApi.fields.id : '保存时系统生成'"
+            <div class="field"><label>用例编号</label>
+              <input class="mono" :value="editingApi.id ? editingApi.fields.id : (apiIdPreview || '选模块后显示')"
                 readonly tabindex="-1" aria-readonly="true">
-              <div class="help">格式 模块英文名_四位数字，如 login_0001；删除不复用</div></div>
-            <div class="field" v-if="!editingApi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
+              <div class="help">选模块后显示编号，如 login_0009；删掉的编号不会再用</div></div>
+            <div class="field" v-if="!editingApi.id"><label>模块英文名（编号前缀，可改）</label>
               <input class="mono" v-model="moduleEn" placeholder="如 login / order">
               <div class="help">编号前缀，如填 order 生成 order_0001</div></div>
             <div class="field"><label>执行顺序</label>
@@ -2446,10 +2278,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <ComboBox v-model="editingUi.fields.story" :options="allStories" noun="场景"
               :disabled="!canWrite" placeholder="搜索场景" /></div>
           <div class="field"><label>用例名称</label><input v-model="editingUi.fields.title"></div>
-          <div class="field"><label>用例编号（系统生成，不可手填）</label>
-            <input class="mono" :value="editingUi.id ? editingUi.fields.id : '保存时系统生成'" readonly tabindex="-1" aria-readonly="true">
-            <div class="help">格式 模块英文名_四位数字，删除不复用</div></div>
-          <div class="field" v-if="!editingUi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
+          <div class="field"><label>用例编号</label>
+            <input class="mono" :value="editingUi.id ? editingUi.fields.id : (uiIdPreview || '选模块后显示')" readonly tabindex="-1" aria-readonly="true">
+            <div class="help">选模块后显示编号，如 warehouse_0009；删掉的编号不会再用</div></div>
+          <div class="field" v-if="!editingUi.id"><label>模块英文名（编号前缀，可改）</label>
             <input class="mono" v-model="moduleEn" placeholder="如 warehouse">
             <div class="help">编号前缀，如填 warehouse 生成 warehouse_0001</div></div>
           <div class="field"><label>Sheet</label>
@@ -2968,7 +2800,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                     {{ String(m).padStart(2, '0') }} 分</option></select>
               </div></div>
           </template>
-          <div class="field full"><label>执行计划（自动生成，只读）</label>
+          <div class="field full"><label>执行计划</label>
             <div style="font-size:15px;font-weight:600">{{ describeCron(scheduleForm.cron_expr) }}</div>
             <div class="help">下次执行预览：{{ cronNextPreview(scheduleForm.cron_expr) }}（按本机时间，保存后以列表为准）</div>
             <input class="mono" :value="scheduleForm.cron_expr" readonly tabindex="-1" aria-readonly="true"
@@ -3121,15 +2953,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'users'">
       <div class="top"><h1>用户与成员</h1>
-        <div class="sub">全局角色：管理员（全部+用户管理）、编辑者（用例/环境/执行）、只读（查看+导出）。非全局管理员只能访问加入的项目，权限以项目内角色为准。</div></div>
+        <div class="sub">全局角色：管理员（全部+用户管理）、编辑者（用例/环境/执行）、仅查看（查看+导出）。非全局管理员只能访问加入的项目，权限以项目内角色为准。</div></div>
       <div class="card"><div class="sect">当前项目：{{ currentProject?.name }}
-        <span class="tag">{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[myRole] }}</span></div>
+        <span class="tag">{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[myRole] }}</span></div>
         <table v-if="members.length">
           <tr><th>成员</th><th>项目角色</th><th>全局角色</th><th></th></tr>
           <tr v-for="m in members" :key="m.id">
             <td>{{ m.username }}</td>
-            <td>{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[m.role] }}</td>
-            <td class="mut">{{ ({admin:'管理员',editor:'编辑者',readonly:'只读'} as AnyObj)[m.global_role] }}</td>
+            <td>{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[m.role] }}</td>
+            <td class="mut">{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[m.global_role] }}</td>
             <td><button class="chip" :disabled="myRole !== 'admin'" @click="removeMember(m)">移出项目</button></td></tr>
         </table>
         <p class="mut" v-else>暂无成员记录（全局管理员默认可访问全部项目）。</p>
@@ -3139,7 +2971,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <option v-for="u in users" :key="u.id" :value="u.id">{{ u.username }}</option></select></div>
           <div class="field"><label>项目角色</label>
             <select v-model="memberForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">只读</option></select></div>
+              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px" v-if="isGlobalAdmin">
           <button class="btn" :disabled="!memberForm.user_id" @click="addMember">保存</button>
@@ -3162,7 +2994,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <td>{{ u.username }}<span class="mut" v-if="u.is_superuser"> · 超级用户</span></td>
             <td><select :value="u.role" @change="updateUser(u, { role: ($event.target as HTMLSelectElement).value })">
               <option value="admin">管理员</option><option value="editor">编辑者</option>
-              <option value="readonly">只读</option></select></td>
+              <option value="readonly">仅查看</option></select></td>
             <td><span class="tag" :class="u.is_active ? 'ok' : 'warn'">{{ u.is_active ? '启用' : '停用' }}</span></td>
             <td class="mut">{{ u.date_joined?.slice(0,10) }}</td>
             <td style="white-space:nowrap">
@@ -3175,7 +3007,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>初始密码（至少 6 位）</label><input type="password" v-model="userForm.password"></div>
           <div class="field"><label>全局角色</label>
             <select v-model="userForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">只读</option></select></div>
+              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select></div>
           <div class="field"><label>邮箱（可选）</label><input v-model="userForm.email"></div>
         </div>
         <div style="margin-top:12px"><button class="btn" @click="createUser">创建用户</button>
@@ -3370,177 +3202,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="btn" @click="saveKeyword">保存</button>
           <button class="btn ghost" @click="keywordEdit = null">取消</button></div>
       </div>
-    </section>
-
-    <section v-if="page === 'assertTemplates'">
-      <div class="top"><h1>断言字典（方式 + 组合库）</h1><span class="sp"></span>
-        <template v-if="assertTab === 'methods'">
-          <button class="btn ghost" :disabled="!canWrite" @click="restoreMethod">恢复删前备份</button>
-          <button class="btn ghost" :disabled="!canWrite" @click="newMethod('ui')">＋ UI 断言方式</button>
-          <button class="btn" :disabled="!canWrite" @click="newMethod('api')">＋ 接口断言方式</button>
-        </template>
-        <template v-else>
-          <button class="btn ghost" :disabled="!canWrite" @click="newAssertionTemplate('ui')">＋ UI 组合</button>
-          <button class="btn" :disabled="!canWrite" @click="newAssertionTemplate('api')">＋ 接口组合</button>
-        </template>
-        <div class="sub">每条用例的断言在用例编辑第③步按本接口参数单独配（多重断言逐条填）。这里只是字典：方式 = 可选的断法，组合 = 存好的断言行，套用时复制进用例再逐条改，改组合不回写已套用用例。</div></div>
-      <div class="wizardsteps">
-        <button :class="{ on: assertTab === 'methods' }" @click="assertTab = 'methods'">① 方式字典</button>
-        <button :class="{ on: assertTab === 'combos' }" @click="assertTab = 'combos'">② 组合库</button>
-      </div>
-      <div class="assertkindcards">
-        <button class="assertkind api" :class="{ on: assertKindFilter === 'api' }"
-          @click="assertKindFilter = assertKindFilter === 'api' ? '' : 'api'">
-          <span class="assertkindtile">接</span>
-          <span><b>接口断言</b><span class="mut">{{ assertCounts('api').methods }} 种方式 · {{ assertCounts('api').combos }} 个组合</span></span>
-          <span v-if="assertKindFilter === 'api'" class="assertkindcheck">✓</span></button>
-        <button class="assertkind ui" :class="{ on: assertKindFilter === 'ui' }"
-          @click="assertKindFilter = assertKindFilter === 'ui' ? '' : 'ui'">
-          <span class="assertkindtile">UI</span>
-          <span><b>UI 断言</b><span class="mut">{{ assertCounts('ui').methods }} 种方式 · {{ assertCounts('ui').combos }} 个组合</span></span>
-          <span v-if="assertKindFilter === 'ui'" class="assertkindcheck">✓</span></button>
-      </div>
-      <p class="mut" style="margin:-4px 0 12px">点卡片只看这一类，再点一次看全部。停用 = 填写时不可选，存量用例照常执行。</p>
-
-      <template v-if="assertTab === 'methods'">
-      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>断言方式</th><th>适用</th><th>运算符</th><th>要填的参数</th><th>启用</th><th>引用</th><th></th></tr>
-        <tr v-for="m in filteredMethods" :key="m.id">
-          <td><b>{{ m.name }}</b> <span class="mono mut">{{ m.code }}</span>
-            <div class="mut">{{ m.description }}</div></td>
-          <td><span class="tag" :class="m.kind === 'ui' ? 'ui' : 'api'">{{ m.kind === 'ui' ? 'UI' : '接口' }}</span></td>
-          <td>{{ OPERATOR_LABELS[m.operator] || m.operator }}</td>
-          <td class="mut">{{ (m.params || []).map((x: AnyObj) => x.label + (x.required ? ' *' : '')).join('、') || '无' }}</td>
-          <td><span class="tag" :class="m.enabled ? 'ok' : 'warn'">{{ m.enabled ? '启用' : '已停用' }}</span>
-            <div class="mut" v-if="!m.enabled">填写不可选，存量照跑</div></td>
-          <td class="mut">{{ m.ref_case_count }} 条用例 · {{ m.ref_step_count }} 处</td>
-          <td style="white-space:nowrap">
-            <button class="chip" :disabled="!canWrite" @click="editMethod(m)">编辑</button>
-            <button class="chip" :disabled="!canWrite" @click="deleteMethod(m)">删除</button></td></tr>
-      </table><p class="mut" v-if="!filteredMethods.length" style="padding:12px">暂无断言方式。</p></div>
-      <div class="card" v-if="methodEdit">
-        <div class="sect">{{ methodEdit.id ? '编辑' : '新增' }}断言方式</div>
-        <p class="mut" style="margin-bottom:12px">断言方式就是「拿什么和什么比」：先点一个模板，再勾填写断言时要填的项，其余自动生成。</p>
-        <div class="toolbar">
-          <button class="chip kind-api" :class="{ on: methodEdit.kind === 'api' }" @click="onMethodKind('api')">接口</button>
-          <button class="chip kind-ui" :class="{ on: methodEdit.kind === 'ui' }" @click="onMethodKind('ui')">UI</button>
-        </div>
-        <div class="field" style="margin-bottom:12px"><label>断言类型（点选模板）</label>
-          <div class="toolbar" style="margin:0">
-            <button class="chip" v-for="t in METHOD_TEMPLATES.filter(x => x.kind === methodEdit!.kind)" :key="t.code"
-              :class="{ on: methodTemplate === t.code }" @click="applyMethodTemplate(t)">{{ t.name }}</button>
-          </div></div>
-        <div class="form">
-          <div class="field"><label>名称</label><input v-model="methodEdit.name" placeholder="如 状态码等于"></div>
-          <div class="field"><label>运算符</label>
-            <select v-model="methodEdit.operator">
-              <option v-for="value in OPERATORS_BY_KIND[methodEdit.kind]" :key="value" :value="value">{{ OPERATOR_LABELS[value] }}</option>
-            </select><div class="help">只列 runner 能执行的运算符，配得出 = 跑得了</div></div>
-          <div class="field"><label>说明</label><input v-model="methodEdit.description"></div>
-          <div class="field"><label>启用</label>
-            <div class="toolbar" style="margin:0">
-              <button class="chip" :class="{ on: methodEdit.enabled }" @click="methodEdit.enabled = true">启用</button>
-              <button class="chip" :class="{ on: !methodEdit.enabled }" @click="methodEdit.enabled = false">停用</button>
-            </div></div>
-        </div>
-        <div class="sect" style="margin-top:16px">填写断言时要填的项（勾选）</div>
-        <div class="toolbar">
-          <button class="chip" v-for="c in PARAM_CATALOG.filter(x => x.kinds.includes(methodEdit!.kind))" :key="c.key"
-            :class="{ on: methodParamChecked(c.key) }" @click="toggleMethodParam(c.key)">{{ c.label }}</button>
-          <button class="chip on" v-for="param in (methodEdit.params || []).filter((x: AnyObj) => !PARAM_CATALOG.some(c => c.key === x.key))"
-            :key="param.key" @click="toggleMethodParam(param.key)">{{ param.label }}</button>
-        </div>
-        <div class="kvrow assert" v-for="param in methodEdit.params" :key="param.key">
-          <div><label>填写时显示</label><input :value="param.label" readonly tabindex="-1" aria-readonly="true"></div>
-          <div><label>示例</label><input class="mono" :value="param.placeholder" readonly tabindex="-1" aria-readonly="true"></div>
-          <div><label>必填</label>
-            <div class="toolbar" style="margin:0">
-              <button class="chip" :class="{ on: param.required }" @click="param.required = true">必填</button>
-              <button class="chip" :class="{ on: !param.required }" @click="param.required = false">可选</button>
-            </div></div>
-        </div>
-        <p class="mut" v-if="!methodEdit.params?.length">还没勾选要填的项，至少勾一个。</p>
-        <p class="mut" style="margin-top:8px">预览：填写断言时选「{{ methodEdit.name || '未命名' }}」，依次填
-          {{ (methodEdit.params || []).map((x: AnyObj) => x.label).join('、') || '—' }}。
-          编码 <span class="mono">{{ methodEdit.code }}</span> 由系统生成，不用填。</p>
-        <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveMethod">保存</button>
-          <button class="btn ghost" @click="methodEdit = null">取消</button></div>
-      </div>
-      </template>
-
-      <template v-else>
-      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>多重断言组合</th><th>类型</th><th>组合内容</th><th>套用</th><th></th></tr>
-        <tr v-for="t in filteredAssertionTemplates" :key="t.id">
-          <td><b>{{ t.name }}</b><div class="mut">{{ t.description }}</div></td>
-          <td><span class="tag" :class="(t.kind || 'api') === 'ui' ? 'ui' : 'api'">{{ (t.kind || 'api') === 'ui' ? 'UI' : '接口' }}</span></td>
-          <td class="mut"><span v-for="(a, i) in t.assertions" :key="i" :class="{ missingassert: a.missing }">
-              {{ i ? ' · ' : '' }}{{ a.missing ? '⚠ 缺失方式「' + (a.method_name || a.type) + '」' : ((t.kind || 'api') === 'ui' ? uiAssertMeta(a.type).label : assertMeta(a.type).label) + ' ' + (a.value || '') }}</span>
-            <span v-if="t.sql_assertions?.length">· SQL 断言 {{ t.sql_assertions.length }} 条</span>
-            <span v-if="t.missing_count" class="missingassert"> · {{ t.missing_count }} 项方式已删除，请编辑组合换一种方式</span></td>
-          <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
-          <td style="white-space:nowrap">
-            <button class="chip" :disabled="!canWrite" @click="assertionEdit = JSON.parse(JSON.stringify(t))">编辑</button>
-            <button class="chip" :disabled="!canWrite" @click="deleteTemplate('assertion', t)">删除</button></td></tr>
-      </table><p class="mut" v-if="!filteredAssertionTemplates.length" style="padding:12px">暂无多重断言组合。</p></div>
-      <div class="card" v-if="assertionEdit">
-        <div class="sect">{{ assertionEdit.id ? '编辑' : '新增' }}{{ assertionEdit.kind === 'ui' ? ' UI ' : '接口' }}多重断言组合</div>
-        <div class="form">
-          <div class="field"><label>组合名称</label><input v-model="assertionEdit.name"></div>
-          <div class="field"><label>适用</label>
-            <div class="toolbar" style="margin:0">
-              <button class="chip kind-api" :class="{ on: assertionEdit.kind === 'api' }"
-                @click="assertionEdit.kind = 'api'; onAssertionKindChange()">接口</button>
-              <button class="chip kind-ui" :class="{ on: assertionEdit.kind === 'ui' }"
-                @click="assertionEdit.kind = 'ui'; onAssertionKindChange()">UI</button>
-            </div></div>
-          <div class="field"><label>说明</label><input v-model="assertionEdit.description"></div>
-        </div>
-        <div class="sect" style="margin-top:16px">组合的断言行（每行选一种断言方式，多行 = 多重断言）</div>
-        <div class="kvrow assert" v-for="(row, i) in assertionEdit.assertions" :key="i">
-          <div><label>断言方式</label>
-            <select :value="row.method_id || ''" :class="{ missingassert: row.missing }"
-              @change="onComboMethodChange(row, assertionEdit.kind, $event)">
-              <option v-if="row.missing" value="" disabled>⚠ 缺失方式「{{ row.method_name || row.type }}」已删除，请换一种</option>
-              <option v-for="t in methodOptions(assertionEdit.kind, row.type)" :key="t.id"
-                :value="t.id">{{ t.label }}{{ t.enabled ? '' : '（已停用）' }}</option></select>
-            <div class="help missingassert" v-if="row.missing">原方式已删除，这行套用前请换一种方式</div></div>
-          <div v-for="param in methodParams(assertionEdit.kind, row.type)" :key="param.key">
-            <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
-            <input class="mono" v-model="row[param.key]" :placeholder="param.placeholder || ''">
-            <PickChips :options="assertParamPicks(assertionEdit.kind, row.type, param)"
-              @pick="(v: any) => row[param.key] = v" /></div>
-          <button class="xbtn" @click="assertionEdit.assertions.splice(i, 1)">×</button>
-        </div>
-        <button class="addrow" @click="assertionEdit.assertions.push(assertionEdit.kind === 'ui'
-          ? { type: 'assert_text', by: 'xpath', element: '', value: '' }
-          : { type: 'code', operator: 'equals', value: '200' })">＋ 加一条断言</button>
-        <template v-if="assertionEdit.kind !== 'ui'">
-        <div class="sect" style="margin-top:16px">SQL 断言行（可选多行）</div>
-        <div class="kvrow" v-for="(row, i) in assertionEdit.sql_assertions" :key="i">
-          <div><label>数据源</label>
-                <select v-model="row.datasource">
-                  <option value="">默认库</option>
-                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
-                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
-              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
-                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
-              <div><label>SQL 查询</label><input class="mono" v-model="row.sql">
-            <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'sql' })"
-              @pick="(v: any) => row.sql = v" /></div>
-          <div><label>期望包含</label><input class="mono" v-model="row.expected">
-            <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'expected' })"
-              @pick="(v: any) => row.expected = v" /></div>
-          <button class="xbtn" @click="assertionEdit.sql_assertions.splice(i, 1)">×</button>
-        </div>
-        <button class="addrow" @click="assertionEdit.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 加一条 SQL 断言</button>
-        </template>
-        <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveAssertionTemplate">保存</button>
-          <button class="btn ghost" @click="assertionEdit = null">取消</button></div>
-      </div>
-      </template>
     </section>
 
     <section v-if="page === 'caseTemplates'">

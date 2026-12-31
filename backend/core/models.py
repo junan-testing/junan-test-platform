@@ -266,7 +266,7 @@ class PlatformConfig(models.Model):
 ROLE_ADMIN = "admin"
 ROLE_EDITOR = "editor"
 ROLE_READONLY = "readonly"
-ROLE_CHOICES = [(ROLE_ADMIN, "管理员"), (ROLE_EDITOR, "编辑者"), (ROLE_READONLY, "只读")]
+ROLE_CHOICES = [(ROLE_ADMIN, "管理员"), (ROLE_EDITOR, "编辑者"), (ROLE_READONLY, "仅查看")]
 ROLE_LEVEL = {ROLE_READONLY: 1, ROLE_EDITOR: 2, ROLE_ADMIN: 3}
 
 
@@ -282,7 +282,7 @@ class UserProfile(models.Model):
 
 class ProjectMember(models.Model):
     """项目成员关系：非全局管理员只能访问自己加入的项目，权限以项目内角色为准
-    （全局只读封顶只读）。"""
+    （全局仅查看的账号在项目里也只能查看）。"""
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="members")
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
                              related_name="project_memberships")

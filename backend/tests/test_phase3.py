@@ -207,7 +207,7 @@ def test_batch_copy_delete_enable_disable(client):
     a = make_api_case(client, "b1")
     b = make_api_case(client, "b2")
     clone = client.post(f"/api/cases/api/{a['id']}/copy").json()
-    assert clone["case_uid"] == "login_0003" and clone["fields"]["id"] == "login_0003"  # 复制也系统自增
+    assert clone["case_uid"] == "login_0003" and clone["fields"]["id"] == "login_0003"  # 复制也分配新编号
     clone2 = client.post(f"/api/cases/api/{a['id']}/copy").json()
     assert clone2["case_uid"] == "login_0004"
     r = client.post("/api/cases/api/batch", json={

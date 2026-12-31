@@ -47,7 +47,7 @@ API_FIELDS_GUIDE = [
      "description": "填法一【单字段】：直接填响应 JSON 里的字段名（如 code），平台递归查找该字段，与 expected 比较相等。填法二【多重断言】：填字典，可组合 status_code（HTTP 状态码）、code（响应 code 字段）、time（响应耗时上限，毫秒）、str（元组，响应文本须包含每个字符串）、type（元组，每项 {check_name 字段名, check_type 类型 int/str/float/bool/list/dict, index 第几个同名字段，填 \"all\" 表示全部}）。多重断言时 expected 留空。",
      "example": '{"status_code":200,"code":200,"str":("data:image/jpeg;base64","success"),"type":({"check_name":"code","check_type":int,"index":0},)}'},
     {"field": "expected", "group": "断言", "title": "预期",
-     "description": "只在 check 单字段填法时使用：填该字段的预期值。check 填多重断言字典时这里留空；check 留空只填 expected 时，断言响应文本包含 expected。",
+     "description": "只在 check 单字段填法时使用：填该字段的预期值。check 填多重断言时这里留空；check 留空只填 expected 时，断言响应文本包含 expected。",
      "example": "200"},
     {"field": "sql_check", "group": "断言", "title": "数据库校验",
      "description": "执行后连所选数据源校验（环境页一环境多库：主库/订单库/日志库等；向导里下拉选，不选走默认库。Excel 原始写法在 SQL 前加前缀 /*ds:订单库;shard:{{user_id}}*/，分片库按分片键值路由到物理库表，SQL 里写逻辑表名即可）。单条：直接写一条 SQL。 多条：写元组 (\"SQL1\",\"SQL2\")，与 sql_expected 元组一一对应。判定：预期值包含在查询首行结果中即通过；insert/update/delete 写语句按影响行数判定，可用来做数据清理。sql_check 与 sql_expected 必须同时填，只填一个会如实报错。支持 {{变量名}}。",
@@ -226,7 +226,7 @@ LOCATOR_BY_GUIDE = {
 
 EXAMPLES = [
     {"title": "成功获取验证码（多重断言）", "kind": "api",
-     "description": "check 填多重断言字典：同时断言 HTTP 状态码、响应 code、响应包含图片 base64 前缀与 success、code 字段类型为 int。jsonExData 把 sn 与 image 提取出来备用。",
+     "description": "check 填多重断言：同时断言 HTTP 状态码、响应 code、响应包含图片 base64 前缀与 success、code 字段类型为 int。jsonExData 把 sn 与 image 提取出来备用。",
      "fields": {"method": "get", "path": "/auth/captcha",
                 "check": '{"status_code":200,"code":200,"str":("data:image/jpeg;base64","success"),"type":({"check_name":"code","check_type":int,"index":0},)}',
                 "jsonExData": '{"sn":"sn","image":"image"}'}},
