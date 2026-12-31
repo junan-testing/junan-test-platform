@@ -286,7 +286,7 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .sheetgrid td.complex{color:var(--mut)}
 .sheetgrid tr.casehead td{background:var(--panel);font-size:13px}
 .sheetgrid input,.sheetgrid select{width:100%;min-width:90px;padding:4px 6px}
-.hintcard{width:264px;max-height:min(70vh,420px);overflow:auto;max-width:calc(100vw - 24px);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:12px 14px;position:fixed;z-index:60;box-shadow:0 8px 28px rgba(0,0,0,.16);animation:hintin .18s ease;font-size:13px;line-height:1.6}
+.hintcard{width:264px;max-height:min(calc(100vh - 16px),420px);overflow:auto;max-width:calc(100vw - 24px);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:12px 14px;position:fixed;z-index:60;box-shadow:0 8px 28px rgba(0,0,0,.16);animation:hintin .18s ease;font-size:13px;line-height:1.6}
 .sheetgrid tr.draftrow td{background:#fff8e1}
 @keyframes hintin{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
 /* Excel 角标：每格右上角红色三角，悬浮出提示，点击固定/收起 */
@@ -303,3 +303,7 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .iconbtn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
 .sharebox{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:var(--radius);padding:14px 16px;margin:0 0 14px}
 .sharebox input{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px;min-width:0}
+
+.sheetgrid th:first-child,.sheetgrid td:first-child{position:sticky;left:0;z-index:3;background:var(--panel)}
+.sheetgrid th:nth-child(2),.sheetgrid td:nth-child(2){position:sticky;left:44px;z-index:3;background:var(--panel)}
+input.invalid{border-color:var(--bad)!important;outline:1px solid var(--bad)}

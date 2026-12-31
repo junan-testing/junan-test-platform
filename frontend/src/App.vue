@@ -294,7 +294,7 @@ async function apiInner(path: string, opts?: RequestInit) {
   if (r.status === 401) { logout(false); throw new Error('登录已失效，请重新登录') }
   if (!r.ok) {
     const text = await r.text()
-    try { throw new Error(JSON.parse(text).detail || text) } catch (e) {
+    try { throw new Error(String(JSON.parse(text).detail || text).replace(/^[A-Za-z_]+Error:\s*/, '')) } catch (e) {
       if (e instanceof SyntaxError) throw new Error(text); throw e }
   }
   return r.json()
@@ -387,14 +387,14 @@ async function guard(fn: () => Promise<void>) {
 async function copyCase(kind: string, id: number) {
   await guard(async () => {
     const r = await api(`/api/cases/${kind}/${id}/copy`, { method: 'POST' })
-    message.value = `用例已复制，新编号 ${r.case_uid}`; await loadAll()
+    await loadAll(); message.value = `用例已复制，新编号 ${r.case_uid}`; 
   })
 }
 async function deleteCase(kind: string, c: AnyObj) {
   if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/cases/${kind}/${c.id}`, { method: 'DELETE' })
-    message.value = '用例已删除'; await loadAll()
+    await loadAll(); message.value = '用例已删除'; 
   })
 }
 async function batchCases(kind: string, action: string) {
@@ -435,14 +435,14 @@ async function saveSuite() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody(s)) }
     await api(s.id ? `/api/suites/${s.id}` : '/api/suites', opts)
-    message.value = '套件已保存'; suiteEdit.value = null; await loadAll()
+    await loadAll(); message.value = '套件已保存'; suiteEdit.value = null; 
   })
 }
 async function deleteSuite(suite: AnyObj) {
   if (!await askConfirm(`删除套件「${suite.name}」（其定时任务一并删除）？`)) return
   await guard(async () => {
     await api(`/api/suites/${suite.id}`, { method: 'DELETE' })
-    message.value = '套件已删除'; await loadAll()
+    await loadAll(); message.value = '套件已删除'; 
   })
 }
 async function runSuite(suite: AnyObj) {
@@ -598,12 +598,13 @@ function newVariable() {
   variableEdit.value = { id: null, name: '', value: '', description: '', is_secret: false, scope: varTab.value === 'env' ? 'env' : 'global', env_name: envName.value }
 }
 async function saveVariable() {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variableEdit.value?.name || '')) { message.value = '变量名只能用字母、数字、下划线，且不能以数字开头'; return }
   await guard(async () => {
     const v = variableEdit.value!
     await api(v.id ? `/api/variables/${v.id}` : '/api/variables',
       { method: v.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody(v)) })
-    message.value = '变量已保存'; variableEdit.value = null; await loadAll()
+    await loadAll(); message.value = '变量已保存'; variableEdit.value = null; 
   })
 }
 async function deleteVariable(v: AnyObj) {
@@ -630,7 +631,7 @@ async function saveMockRule() {
     await api(r.id ? `/api/mock-rules/${r.id}` : '/api/mock-rules',
       { method: r.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody({ ...r, headers })) })
-    message.value = 'Mock 规则已保存'; mockEdit.value = null; await loadAll()
+    await loadAll(); message.value = 'Mock 规则已保存'; mockEdit.value = null; 
   })
 }
 async function deleteMockRule(r: AnyObj) {
@@ -676,7 +677,7 @@ async function onBackupFile(e: Event) {
     backupResult.value = await api('/api/backup/import', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ backup, mode: backupMode.value }) })
-    message.value = '备份恢复完成'; await loadAll()
+    await loadAll(); message.value = '备份恢复完成'; 
   })
 }
 // 用户与成员/项目
@@ -713,7 +714,7 @@ async function addMember() {
     await api(`/api/projects/${currentProjectId.value}/members`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(memberForm.value) })
-    message.value = '成员已更新'; await loadAll()
+    await loadAll(); message.value = '成员已更新'; 
   })
 }
 async function removeMember(m: AnyObj) {
@@ -825,7 +826,7 @@ function sameSheetCell(a: AnyObj | null, b: AnyObj | null) {
 function placeSheetHint(td: HTMLElement | null) {
   if (!td) return
   const r = td.getBoundingClientRect()
-  const w = 264, h = 280
+  const w = 264, h = Math.min(420, window.innerHeight * 0.7)
   let left = r.right + 6
   if (left + w > window.innerWidth - 8) left = r.left - w - 6
   if (left < 8) left = Math.max(8, window.innerWidth - w - 8)
@@ -1058,6 +1059,7 @@ async function saveSheet(kind: string) {
       errs[sheetKey(kind, e.id, e.field)] = e.message
     }
     sheetErrors.value = errs
+    if ((r.errors || []).length) nextTick(() => document.querySelector('.sheetgrid td.bad')?.scrollIntoView({ block: 'center', inline: 'center' }))
     const savedIds = new Set((r.saved || []).map((c: AnyObj) => c.id))
     const edits = { ...sheetEdits.value }
     for (const key of Object.keys(edits)) {
@@ -1168,7 +1170,7 @@ async function saveApi() {
   const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body }
   const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
   await recordTemplateApply('case', saved)
-  message.value = '接口用例已保存'; editingApi.value = null; await loadAll()
+  await loadAll(); message.value = '接口用例已保存'; editingApi.value = null; 
 }
 function editUi(c: AnyObj) { editingUi.value = JSON.parse(JSON.stringify(c)); wizardStep.value = 1; appliedTemplateId.value = null }
 function newUi() { wizardStep.value = 1; appliedTemplateId.value = null; moduleEn.value = ''
@@ -1182,7 +1184,7 @@ async function saveUi() {
                  body: JSON.stringify(pidBody({ fields, module_en: c.id ? undefined : moduleEn.value })) }
   const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
   await recordTemplateApply('case', saved)
-  message.value = 'UI 用例已保存'; editingUi.value = null; await loadAll()
+  await loadAll(); message.value = 'UI 用例已保存'; editingUi.value = null; 
 }
 async function onImportFile(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0]
@@ -1348,14 +1350,14 @@ async function saveEnvEdit() {
       else await api(`/api/environments/${envId}/datasources`, { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) })
     }
-    message.value = `环境 ${e.name} 已保存`; envEdit.value = null; await loadAll()
+    await loadAll(); message.value = `环境 ${e.name} 已保存`; envEdit.value = null; 
   })
 }
 async function deleteEnv(e: AnyObj) {
   if (!await askConfirm(`删除环境「${e.name}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
-    message.value = `环境 ${e.name} 已删除`; await loadAll()
+    await loadAll(); message.value = `环境 ${e.name} 已删除`; 
   })
 }
 
@@ -1402,14 +1404,14 @@ async function saveDs() {
     else await api(`/api/environments/${d.environment_id}/datasources`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(d) })
-    message.value = `数据源 ${d.name} 已保存`; dsEdit.value = null; await loadAll()
+    await loadAll(); message.value = `数据源 ${d.name} 已保存`; dsEdit.value = null; 
   })
 }
 async function deleteDs(d: AnyObj) {
   if (!await askConfirm(`删除数据源「${d.name}」？被用例引用的会被后端拦截并提示。`)) return
   await guard(async () => {
     await api(`/api/datasources/${d.id}`, { method: 'DELETE' })
-    message.value = `数据源 ${d.name} 已删除`; await loadAll()
+    await loadAll(); message.value = `数据源 ${d.name} 已删除`; 
   })
 }
 async function testDs(d: AnyObj) {
@@ -1821,6 +1823,7 @@ function newKeyword() {
 }
 function editKeyword(k: AnyObj) { keywordEdit.value = JSON.parse(JSON.stringify(k)) }
 async function saveKeyword() {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keywordEdit.value?.name || '')) { message.value = '关键字名只能用字母、数字、下划线，且不能以数字开头'; return }
   await guard(async () => {
     const k = keywordEdit.value!
     const body = pidBody({ name: k.name, category: k.category,
@@ -1845,7 +1848,7 @@ async function saveKeyword() {
       }
       throw err
     }
-    message.value = '关键字已保存'; keywordEdit.value = null; await loadAll()
+    await loadAll(); message.value = '关键字已保存'; keywordEdit.value = null; 
   })
 }
 async function deleteKeyword(k: AnyObj) {
@@ -1874,7 +1877,7 @@ async function restoreKeyword() {
     await api('/api/keywords/restore', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody(backup ? { backup } : {})) })
-    message.value = '关键字已按删前备份恢复'; await loadAll()
+    await loadAll(); message.value = '关键字已按删前备份恢复'; 
   })
 }
 
@@ -1888,7 +1891,7 @@ async function saveCaseTemplate() {
     await api(t.id ? `/api/case-templates/${t.id}` : '/api/case-templates',
       { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody(t)) })
-    message.value = '用例模板已保存'; caseTemplateEdit.value = null; await loadAll()
+    await loadAll(); message.value = '用例模板已保存'; caseTemplateEdit.value = null; 
   })
 }
 async function saveAsTemplate(kind: string, c: AnyObj) {
@@ -1898,7 +1901,7 @@ async function saveAsTemplate(kind: string, c: AnyObj) {
     await api('/api/case-templates/from-case', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ kind, case_id: c.id, name })) })
-    message.value = '已存为用例模板'; await loadAll()
+    await loadAll(); message.value = '已存为用例模板'; 
   })
 }
 async function deleteTemplate(entity: string, t: AnyObj) {
@@ -1909,7 +1912,7 @@ async function deleteTemplate(entity: string, t: AnyObj) {
       await api(`${base}/${t.id}`, { method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
-      message.value = `模板「${t.name}」已删除（已建用例不受影响）`; await loadAll()
+      await loadAll(); message.value = `模板「${t.name}」已删除（已建用例不受影响）`; 
     }
     if (!detail.impact?.total_cases) {
       if (await askConfirm(`删除模板「${t.name}」？`)) await doDelete(false)
@@ -2102,25 +2105,21 @@ function searchClear(kind: string) {
 const FILTER_KEY = 'tp_filters'
 try {
   const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || '{}')
-  query.value = queryInput.value = saved.query || ''
-  uiQuery.value = uiQueryInput.value = saved.uiQuery || ''
-  keywordQuery.value = keywordQueryInput.value = saved.keywordQuery || ''
   featureFilter.value = saved.featureFilter || ''
   uiFeatureFilter.value = saved.uiFeatureFilter || ''
   uiStoryFilter.value = saved.uiStoryFilter || ''
   sheetFilter.value = saved.sheetFilter || ''
   keywordCategory.value = saved.keywordCategory || ''
-  logFilter.value = saved.logFilter || ''
   if (saved.envName) envName.value = saved.envName
   if (saved.pageSize) pageSize.value = saved.pageSize
 } catch { /* 本地记录损坏则用默认 */ }
-watch([query, uiQuery, keywordQuery, featureFilter, uiFeatureFilter, uiStoryFilter,
-       sheetFilter, keywordCategory, logFilter, envName, pageSize], () => {
+watch(page, () => { searchClear('api'); searchClear('ui'); searchClear('kw') })
+watch([featureFilter, uiFeatureFilter, uiStoryFilter,
+       sheetFilter, keywordCategory, envName, pageSize], () => {
   localStorage.setItem(FILTER_KEY, JSON.stringify({
-    query: query.value, uiQuery: uiQuery.value, keywordQuery: keywordQuery.value,
     featureFilter: featureFilter.value, uiFeatureFilter: uiFeatureFilter.value,
     uiStoryFilter: uiStoryFilter.value, sheetFilter: sheetFilter.value,
-    keywordCategory: keywordCategory.value, logFilter: logFilter.value,
+    keywordCategory: keywordCategory.value,
     envName: envName.value, pageSize: pageSize.value }))
 })
 function clearFilters(kind: string) {
@@ -2401,7 +2400,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'api'">
       <div class="top"><h1>接口用例</h1><span class="sp"></span>
         <button class="btn ghost" @click="showImport = true">导入用例</button>
-        <button class="btn ghost" @click="download(`/api/export/api?project_id=${currentProjectId}`, 'api_cases.xlsx')">导出用例</button>
+        <button class="btn ghost" @click="filteredApi.length ? download(`/api/export/api?project_id=${currentProjectId}`, 'api_cases.xlsx') : (message = '当前筛选 0 条，先清空搜索再导出')">导出用例</button>
         <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newApi">＋ 新建用例</button>
         <div class="sub">字段与 kdt-excel-pytest 的 Excel 22 列一一对应，导入导出无损往返</div></div>
@@ -2415,7 +2414,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','delete')">批量删除</button>
         <span class="mut">并发 1 为串行（默认）；并发 &gt;1 时变量不跨用例传递，含变量提取/引用的用例有顺序依赖，执行时会给出提示。</span></div>
-      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空" @click="searchClear('api')">×</button></span>
+      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空" @click="searchClear('api')">×</button></span>
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="toolbar">
@@ -2722,7 +2721,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
-          <span class="mut">引用变量：</span>
+          <span class="mut">引用变量（绿色已有值，红色还没值：先执行提取它的用例，或去变量管理新建）：</span>
           <span v-for="name in editingVarRefs()" :key="name" class="varchip"
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
@@ -2752,7 +2751,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'ui'">
       <div class="top"><h1>UI 用例</h1><span class="sp"></span>
         <button class="btn ghost" @click="showImport = true">导入用例</button>
-        <button class="btn ghost" @click="download(`/api/export/ui?project_id=${currentProjectId}`, 'ui_cases.xlsx')">导出用例</button>
+        <button class="btn ghost" @click="filteredUi.length ? download(`/api/export/ui?project_id=${currentProjectId}`, 'ui_cases.xlsx') : (message = '当前筛选 0 条，先清空搜索再导出')">导出用例</button>
         <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newUi">＋ 新建用例</button>
         <div class="sub">步骤字段与 kdt-ui-auto-framework 的 Excel 12 列对应。勾选后选环境执行：Selenium headless Chrome 跑 33 个关键字，步骤级结果与失败截图在执行详情查看；服务端无 Chrome 时如实报错。</div></div>
@@ -2764,7 +2763,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','delete')">批量删除</button>
         <span class="mut">login 关键字打开所选环境的 base_url；open 相对路径也拼 base_url。</span></div>
-      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空" @click="searchClear('ui')">×</button></span>
+      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空" @click="searchClear('ui')">×</button></span>
         <button class="chip" :class="{ on: !uiFeatureFilter }" @click="uiFeatureFilter = ''; uiStoryFilter = ''">全部模块</button>
         <button v-for="f in uiFeatures" :key="f" class="chip" :class="{ on: uiFeatureFilter === f }"
           @click="uiFeatureFilter = f; uiStoryFilter = ''">{{ f }}</button></div>
@@ -3033,7 +3032,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
-          <span class="mut">引用变量：</span>
+          <span class="mut">引用变量（绿色已有值，红色还没值：先执行提取它的用例，或去变量管理新建）：</span>
           <span v-for="name in editingVarRefs()" :key="name" class="varchip"
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
@@ -3065,7 +3064,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
           <td><button class="iconbtn" title="看报告" aria-label="看报告" @click.stop="openRun(r)">
             <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg></button></td></tr>
-      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告
+      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告。去接口/UI用例页点「运行」或套件页点「运行套件」，跑完报告会出现在这里
         <button class="chip" @click="page = 'api'">去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
         <span class="mut">共 {{ pagedRuns.total }} 条 · 第 {{ pagedRuns.cur }} / {{ pagedRuns.totalPages }} 页</span>
