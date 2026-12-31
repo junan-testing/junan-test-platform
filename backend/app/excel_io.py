@@ -21,7 +21,7 @@ KEYWORD_INFO = {
     "back": ("操作", "浏览器后退"), "switch_to_window": ("操作", "切换窗口"),
     "select_by_text": ("操作", "下拉框按文本选择"), "select_by_value": ("操作", "下拉框按 value 选择"),
     "accept_alert": ("操作", "接受弹窗"), "dismiss_alert": ("操作", "取消弹窗"),
-    "scroll_to": ("操作", "滚动到元素"), "execute_js": ("操作", "执行 JavaScript"),
+    "scroll_to": ("操作", "滚动页面位置"), "execute_js": ("操作", "执行 JavaScript"),
     "double_click": ("操作", "双击元素"), "right_click": ("操作", "右键点击元素"),
     "move_to_element": ("操作", "鼠标移动到元素"), "drag_and_drop": ("操作", "拖拽元素"),
     "enter": ("操作", "回车"), "upload": ("操作", "文件上传"),

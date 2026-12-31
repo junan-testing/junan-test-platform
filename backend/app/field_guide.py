@@ -127,6 +127,103 @@ UI_FIELDS_GUIDE = [
      "example": "{'row_id': 'data-id'}"},
 ]
 
+# 33 个关键字逐步填写说明（语义以 ui_runner.UiKeywords 为准）：
+# needs_locator=False 时编辑表单不露 by/value；data=None 时不露数据框
+# （不用填）；data 有值时给中文标题+说明+真实示例，表单动态显示。
+# locator_title 是 value 框的标题（要定位的是什么元素）。
+def _kw(keyword, needs_locator, locator_title="", data=None):
+    return {"keyword": keyword, "needs_locator": needs_locator,
+            "locator_title": locator_title, "data": data}
+
+
+def _data(title, help_text, example):
+    return {"title": title, "help": help_text, "example": example}
+
+
+KEYWORD_STEP_GUIDE = [
+    _kw("open", False, data=_data(
+        "要打开的地址", "填完整网址，或相对路径（自动拼环境 base_url）。不用填定位。",
+        "/login")),
+    _kw("click", True, "要点击的元素定位"),
+    _kw("input", True, "要输入的元素定位", _data(
+        "要输入的内容", "填要打进输入框的文字，支持 {{变量名}} 引用提取变量。",
+        "admin")),
+    _kw("clear", True, "要清空的元素定位"),
+    _kw("wait", False, data=_data(
+        "等待秒数", "只填数字（可带小数），如 2 表示等 2 秒。不用填定位。", "2")),
+    _kw("shot", False),
+    _kw("refresh", False),
+    _kw("forward", False),
+    _kw("back", False),
+    _kw("switch_to_window", False, data=_data(
+        "要切换到的窗口序号", "只填数字，从 0 开始：0 是第一个窗口，1 是第二个。不用填定位。",
+        "1")),
+    _kw("select_by_text", True, "下拉框元素定位", _data(
+        "要选择的选项文字", "填下拉选项在页面上显示的文字，必须和选项文字完全一致。",
+        "已启用")),
+    _kw("select_by_value", True, "下拉框元素定位", _data(
+        "要选择的选项 value", "填选项的 value 属性值（不是页面显示的文字）。", "1")),
+    _kw("accept_alert", False),
+    _kw("dismiss_alert", False),
+    _kw("scroll_to", False, data=_data(
+        "滚动到的位置", "填字典 {'x': 左右像素, 'y': 上下像素}，如滚到页面下方填 y=1000。不用填定位。",
+        "{'x': 0, 'y': 1000}")),
+    _kw("execute_js", False, data=_data(
+        "要执行的 JavaScript 代码", "直接填 JS 代码，执行时在当前页面运行。不用填定位。",
+        "document.querySelector('.el-button').click()")),
+    _kw("double_click", True, "要双击的元素定位"),
+    _kw("right_click", True, "要右键点击的元素定位"),
+    _kw("move_to_element", True, "鼠标要移到的元素定位"),
+    _kw("drag_and_drop", True, "被拖拽的元素定位", _data(
+        "拖放目标元素", "本步定位（by/value）是被拖的元素；这里填目标元素字典 {'by': '定位方式', 'value': '目标定位'}。",
+        "{'by': 'xpath', 'value': \"//div[text()='目标区域']\"}")),
+    _kw("enter", True, "要按回车的元素定位"),
+    _kw("upload", True, "文件上传框元素定位", _data(
+        "要上传的文件路径", "填服务器本地文件路径，文件必须在运行平台的机器上存在。",
+        "/data/upload/demo.xlsx")),
+    _kw("switch_to_frame", True, "要切入的 iframe 元素定位"),
+    _kw("switch_to_default_content", False),
+    _kw("find", True, "要查找的元素定位"),
+    _kw("locate", True, "要定位的元素定位"),
+    _kw("assert_url", False, data=_data(
+        "期望 URL 包含的文字", "当前网址包含这段文字即通过，不用写完整网址。不用填定位。",
+        "/warehouse/list")),
+    _kw("assert_title", False, data=_data(
+        "期望标题包含的文字", "页面标题包含这段文字即通过。不用填定位。", "仓库管理")),
+    _kw("assert_text", True, "要检查文字的元素定位", _data(
+        "期望元素包含的文字", "定位到的元素文字包含这段即通过，如成功提示。", "新增成功")),
+    _kw("assert_alert_text", False, data=_data(
+        "期望弹窗包含的文字", "浏览器弹窗文字包含这段即通过。不用填定位。", "新增成功")),
+    _kw("assert_element_exist", True, "期望存在的元素定位"),
+    _kw("login", False, data=_data(
+        "登录账号信息",
+        "填字典 {'username': '账号', 'password': '密码', 'code': '验证码'}；登录页不是环境 base_url 时再加 'url'。不用填定位。",
+        "{'username': 'your-username', 'password': 'your-password', 'code': '2'}")),
+    _kw("get_attribute", True, "要提取属性的元素定位", _data(
+        "要提取的属性", "填单组键值对 {'保存到的变量名': '属性名'}，后续步骤用 {{变量名}} 引用。",
+        "{'row_id': 'data-id'}")),
+]
+
+# 定位方式 by -> value 怎么填（说明+示例），表单随所选 by 动态显示
+LOCATOR_BY_GUIDE = {
+    "xpath": {"help": "按 XPath 找元素，旧用例以它为主：按文字、按 placeholder 定位最常用。",
+              "example": "//button[text()='新增']"},
+    "css selector": {"help": "按 CSS 选择器找元素：.类名、#id、标签[属性='值']。",
+                     "example": ".el-button--primary"},
+    "id": {"help": "按元素 id 属性找，只填 id 值本身，不要带 #。",
+           "example": "loginBtn"},
+    "name": {"help": "按元素 name 属性找，只填 name 值本身。",
+             "example": "username"},
+    "class name": {"help": "按单个 class 类名找，只填一个类名，不要带 .。",
+                   "example": "el-button"},
+    "tag name": {"help": "按 HTML 标签名找，如 button/input；多个时配合组元素索引 index。",
+                 "example": "button"},
+    "link text": {"help": "按链接完整文字找，只对 <a> 链接有效，文字要完全一致。",
+                  "example": "新增仓库"},
+    "partial link text": {"help": "按链接文字的一部分找，只对 <a> 链接有效。",
+                          "example": "新增"},
+}
+
 EXAMPLES = [
     {"title": "成功获取验证码（多重断言）", "kind": "api",
      "description": "check 填多重断言字典：同时断言 HTTP 状态码、响应 code、响应包含图片 base64 前缀与 success、code 字段类型为 int。jsonExData 把 sn 与 image 提取出来备用。",
@@ -176,6 +273,8 @@ EXAMPLES = [
 FIELD_GUIDE = {
     "api_fields": API_FIELDS_GUIDE,
     "ui_fields": UI_FIELDS_GUIDE,
+    "keyword_steps": KEYWORD_STEP_GUIDE,
+    "locator_by": LOCATOR_BY_GUIDE,
     "examples": EXAMPLES,
     "notes": [
         "字典类字段（headers/params/data/json/提取）填 Python/JSON 风格字典，字符串用双引号或单引号均可；元组用圆括号，如 str 断言与 SQL 多条。",
