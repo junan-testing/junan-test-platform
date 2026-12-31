@@ -34,6 +34,30 @@ KEYWORD_INFO = {
 }
 KEYWORDS = set(KEYWORD_INFO)
 
+
+METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
+
+def _norm_bool(v):
+    """是/否/true/false/1/0/布尔 -> bool；无法识别返回 None 标记。"""
+    if isinstance(v, bool):
+        return v
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    t = str(v).strip().lower()
+    if t in ("是", "true", "1", "yes", "y", "启用"):
+        return True
+    if t in ("否", "false", "0", "no", "n", "停用"):
+        return False
+    return "invalid"
+
+def _norm_int(v):
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        return int(float(v)) if isinstance(v, (int, float)) else int(str(v).strip())
+    except (TypeError, ValueError):
+        return "invalid"
+
 def encode(v):
     if v is None: return {"t": "none", "v": None}
     if isinstance(v, bool): return {"t": "bool", "v": v}
@@ -48,21 +72,32 @@ def decode(e):
     return e["v"]
 
 def parse_workbook(data: bytes, keywords=None):
-    """Return dict(kind, sheets, api_cases, ui_cases, extra_sheets, errors)."""
+    """Return dict(kind, sheets, api_cases, ui_cases, extra_sheets, errors).
+
+    逐行校验：表头字段名、必填非空、取值枚举；编号可空（导入时按模块
+    自动生成），填了不许重复。错行进 errors（sheet/row/col/message），
+    好行照常返回。说明性 Sheet（断言模版/填写说明）原样保留。
+    """
     wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
     result = {"api_cases": [], "ui_cases": [], "extra_sheets": [], "errors": [], "sheet_order": []}
     seen_api, seen_ui = set(), set()
+    kw_set = keywords if keywords is not None else KEYWORDS
     for st in wb.worksheets:
         result["sheet_order"].append(st.title)
         rows = list(st.iter_rows(values_only=True))
-        keys = list(rows[1]) if len(rows) > 1 else []
-        keys = [k for k in keys if k is not None]
+        keys = [k for k in (rows[1] if len(rows) > 1 else []) if k is not None]
         if set(API_FIELDS) <= set(keys):
             kind, fields = "api", API_FIELDS
         elif set(UI_FIELDS) <= set(keys):
             kind, fields = "ui", UI_FIELDS
+        elif len(set(keys) & set(API_FIELDS + UI_FIELDS)) >= 3:
+            missing = [f for f in (API_FIELDS if "method" in keys else UI_FIELDS)
+                       if f not in keys]
+            result["errors"].append({
+                "sheet": st.title, "row": 2, "col": ",".join(missing),
+                "message": f"表头字段名不完整，缺：{', '.join(missing)}"})
+            continue
         else:
-            # explanatory sheet (e.g. 断言模版): keep raw rows for export
             result["extra_sheets"].append({"name": st.title, "rows": [[encode(c) for c in r] for r in rows]})
             continue
         header_row = [encode(c) for c in rows[0][:len(fields)]]
@@ -70,38 +105,80 @@ def parse_workbook(data: bytes, keywords=None):
         for ri, row in enumerate(rows[2:], start=3):
             cells = {f: encode(row[i] if i < len(row) else None) for i, f in enumerate(fields)}
             vals = {f: decode(cells[f]) for f in fields}
-            if all(v is None for v in vals.values()):
+            if all(v is None or (isinstance(v, str) and not v.strip())
+                   for v in vals.values()):
                 continue
+            row_errors = []
             def err(col, msg):
-                result["errors"].append({"sheet": st.title, "row": ri, "col": col, "message": msg})
-            if vals.get("is_true") is not None and not isinstance(vals["is_true"], bool):
-                err("is_true", f"is_true 应为布尔值，实际为 {type(vals['is_true']).__name__}")
-                continue
+                row_errors.append({"sheet": st.title, "row": ri, "col": col, "message": msg})
+            for bf in ("is_true", "is_mock"):
+                if bf in vals:
+                    nb = _norm_bool(vals[bf])
+                    if nb == "invalid":
+                        err(bf, f"{bf} 只能填是/否或 TRUE/FALSE，实际为 {vals[bf]!r}")
+                    elif nb is not None:
+                        vals[bf] = nb
             if kind == "api":
-                uid = str(vals["id"]) if vals["id"] is not None else ""
-                if not uid:
-                    err("id", "id 为空"); continue
-                if uid in seen_api:
-                    err("id", f"id 重复: {uid}"); continue
-                seen_api.add(uid)
+                for req in ("feature", "title", "method", "path"):
+                    if vals.get(req) is None or not str(vals[req]).strip():
+                        err(req, f"{req} 必填，不能为空")
+                if vals.get("method") and str(vals["method"]).strip().lower() not in METHODS:
+                    err("method", f"请求方式只能是 {'/'.join(sorted(METHODS))}，实际为 {vals['method']!r}")
+                for nf in ("order", "reruns"):
+                    nv = _norm_int(vals.get(nf))
+                    if nv == "invalid" or (nv is not None and nv < 0):
+                        err(nf, f"{nf} 必须是大于等于 0 的整数，实际为 {vals[nf]!r}")
+                    elif nv is not None:
+                        vals[nf] = nv
+                uid = str(vals["id"]).strip() if vals["id"] is not None else ""
+                if uid and uid in seen_api:
+                    err("id", f"编号重复: {uid}")
+                if row_errors:
+                    result["errors"].extend(row_errors); continue
+                if uid:
+                    seen_api.add(uid)
+                vals["id"] = uid or None
                 result["api_cases"].append({"case_uid": uid, "sheet": st.title, "row_order": ri,
                     "fields": vals, "raw": {"cells": cells, "header_row": header_row}})
             else:
                 kw = vals.get("keyword")
-                if kw is not None and kw not in (keywords if keywords is not None else KEYWORDS):
-                    err("keyword", f"未知关键字: {kw}"); continue
-                if vals["id"] is not None:
-                    uid = str(vals["id"])
-                    if uid in seen_ui:
-                        err("id", f"id 重复: {uid}"); current_ui = None; continue
-                    seen_ui.add(uid)
+                if not kw or not str(kw).strip():
+                    err("keyword", "keyword 必填，不能为空")
+                elif kw not in kw_set:
+                    err("keyword", f"未知关键字: {kw}")
+                nv = _norm_int(vals.get("step_num"))
+                if str(vals.get("step_num")).strip() == "debug":
+                    nv = None  # 旧框架调试等待步 step_num 写 debug，保留原值
+                if nv == "invalid":
+                    err("step_num", f"step_num 必须是整数，实际为 {vals['step_num']!r}")
+                elif nv is not None:
+                    vals["step_num"] = nv
+                is_first = any(vals.get(k) is not None and str(vals[k]).strip()
+                               for k in ("id", "feature", "title"))
+                if is_first:
+                    for req in ("feature", "title"):
+                        if vals.get(req) is None or not str(vals[req]).strip():
+                            err(req, f"{req} 必填，不能为空（用例首行）")
+                    uid = str(vals["id"]).strip() if vals["id"] is not None else ""
+                    if uid and uid in seen_ui:
+                        err("id", f"编号重复: {uid}")
+                    if row_errors:
+                        result["errors"].extend(row_errors); current_ui = None; continue
+                    if uid:
+                        seen_ui.add(uid)
                     current_ui = {"case_uid": uid, "sheet": st.title, "row_order": ri,
                         "fields": {k: vals[k] for k in ("id","feature","story","title","is_true")},
                         "raw": {"cells": cells, "header_row": header_row}, "steps": []}
+                    current_ui["fields"]["id"] = uid or None
                     result["ui_cases"].append(current_ui)
-                if current_ui is None:
-                    err("id", "步骤行之前没有用例首行"); continue
+                else:
+                    if current_ui is None:
+                        err("id", "步骤行之前没有用例首行")
+                    if row_errors:
+                        result["errors"].extend(row_errors); continue
                 step_fields = {k: vals[k] for k in ("step_num","step_name","keyword","by","value","data","index")}
+                if step_fields.get("step_num") is None:
+                    step_fields["step_num"] = len(current_ui["steps"]) + 1
                 current_ui["steps"].append({"row_order": ri, "fields": step_fields,
                     "raw": {"cells": cells, "header_row": header_row}})
     wb.close()
@@ -154,7 +231,37 @@ def build_workbook(kind, cases, extra_sheets=None, sheet_order=None):
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
 
 def template_workbook(kind):
+    """带表头+示例行+填写说明页签；接口另带断言模版页签（原框架格式）。"""
     fields, headers = (API_FIELDS, API_HEADERS) if kind == "api" else (UI_FIELDS, UI_HEADERS)
     wb = Workbook(); ws = wb.active; ws.title = "Sheet1"
     ws.append(headers); ws.append(fields)
+    if kind == "api":
+        ws.append(["login_0001", "登录", "正常登录", 1, "正常登录获取令牌",
+                   "post", "/auth/login", None, None, None,
+                   '{"username":"your-username","password":"your-password"}',
+                   None, "code", 200, None, None,
+                   '{"token":"token"}', None, None, 0, False, True])
+        ws2 = wb.create_sheet("断言模版")
+        ws2.append(["断言方式", "check 填法", "expected 填法", "举例"])
+        ws2.append(["单字段", "响应字段名，如 code", "预期值", "code / 200"])
+        ws2.append(["多重断言", "字典组合 status_code/code/time/str/type",
+                    "留空", "{'status_code':200,'code':200}"])
+    else:
+        ws.append(["warehouse_0001", "仓库", "新增仓库", "创建仓库成功",
+                   1, "登录系统", "login", None, None,
+                   "{'username':'your-username','password':'your-password','code':'2'}",
+                   None, True])
+        ws.append([None, None, None, None, 2, "点击仓库菜单", "click",
+                   "xpath", "//span[.='仓库/库区']", None, None, None])
+    guide = wb.create_sheet("填写说明")
+    guide.append(["字段", "中文名", "必填", "格式与举例"])
+    required = {"feature", "title", "method", "path"} if kind == "api" else {"feature", "title", "keyword"}
+    examples = {"id": "可空，空按模块自动生成；填了不能重复，如 login_0001",
+                "method": "get/post/put/delete/patch", "path": "如 /auth/login",
+                "is_true": "是/否或 TRUE/FALSE", "is_mock": "是/否或 TRUE/FALSE",
+                "keyword": "33 个关键字之一，如 click/input/login",
+                "order": "整数，如 1", "reruns": "整数，如 0"}
+    for f, h in zip(fields, headers):
+        guide.append([f, h, "必填" if f in required else "选填",
+                      examples.get(f, "见平台填写说明页")])
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()

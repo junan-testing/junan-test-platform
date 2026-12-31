@@ -760,6 +760,258 @@ const filteredUi = computed(() => uiCases.value.filter(c =>
   (!uiFeatureFilter.value || c.fields.feature === uiFeatureFilter.value) &&
   (!uiStoryFilter.value || c.fields.story === uiStoryFilter.value) &&
   (!uiQuery.value || `${c.fields.id}${c.fields.title}${c.fields.feature}${c.fields.story}`.includes(uiQuery.value))))
+// --- Excel 表格视图（轻量自研网格）-------------------------------------------
+// 简单字段双击编辑改黄保存；复杂字段只展示摘要，双击跳用例第③步。
+const SHEET_COLS: AnyObj = {
+  api: [
+    ['id', '编号', 0], ['feature', '模块', 1], ['story', '场景', 1],
+    ['order', '执行顺序', 1], ['title', '标题', 1], ['method', '请求方式', 1],
+    ['path', '路径', 1], ['headers', '请求头', 0], ['params', '网址参数', 0],
+    ['data', '表单参数', 0], ['json', 'JSON 参数', 0], ['files', '文件参数', 0],
+    ['check', '断言', 0], ['expected', '预期', 0], ['sql_check', '数据库校验', 0],
+    ['sql_expected', '数据库预期', 0], ['jsonExData', 'JSON 提取', 0],
+    ['sqlExData', 'SQL 提取', 0], ['reExData', '正则提取', 0],
+    ['reruns', '重试次数', 1], ['is_mock', '走模拟服务', 1], ['is_true', '是否执行', 1]],
+  ui: [
+    ['id', '编号', 0], ['feature', '模块', 1], ['story', '场景', 1],
+    ['title', '标题', 1], ['step_num', '步骤序号', 0], ['step_name', '步骤名称', 1],
+    ['keyword', '关键动作', 1], ['by', '定位方式', 1], ['value', '元素信息', 1],
+    ['data', '数据', 1], ['index', '组元素索引', 1], ['is_true', '是否执行', 1]],
+}
+const SHEET_DEFAULT: AnyObj = {
+  api: ['id', 'feature', 'story', 'order', 'title', 'method', 'path', 'check', 'is_true'],
+  ui: ['id', 'feature', 'story', 'title', 'step_num', 'step_name', 'keyword', 'data', 'is_true'],
+}
+function sheetColsInit(kind: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(`tp_sheet_cols_${kind}`) || '[]')
+    if (Array.isArray(saved) && saved.length) return saved
+  } catch { /* 忽略损坏的本地选择 */ }
+  return [...SHEET_DEFAULT[kind]]
+}
+const caseView = ref<AnyObj>({
+  api: localStorage.getItem('tp_case_view_api') || 'list',
+  ui: localStorage.getItem('tp_case_view_ui') || 'list' })
+const sheetCols = ref<AnyObj>({ api: sheetColsInit('api'), ui: sheetColsInit('ui') })
+const sheetEdits = ref<AnyObj>({})      // key -> 新值（改黄）
+const sheetErrors = ref<AnyObj>({})     // key -> 错误信息（标红）
+const sheetDeletedSteps = ref<AnyObj>({})  // caseId -> [stepId]
+const sheetCollapsed = ref<AnyObj>({})
+const sheetCell = ref<AnyObj | null>(null)  // 当前选中格（右侧提示卡）
+const sheetEditing = ref<string>('')
+const sheetEditValue = ref<any>('')
+const sheetUndo = ref<AnyObj | null>(null)
+const sheetDesktop = ref(localStorage.getItem('tp_sheet_desktop') === '1')
+function saveSheetDesktop() { localStorage.setItem('tp_sheet_desktop', sheetDesktop.value ? '1' : '0') }
+function setCaseView(kind: string, v: string) {
+  caseView.value[kind] = v
+  localStorage.setItem(`tp_case_view_${kind}`, v)
+}
+function toggleSheetCol(kind: string, field: string, on: boolean) {
+  const list = sheetCols.value[kind]
+  sheetCols.value[kind] = on ? [...list, field] : list.filter((f: string) => f !== field)
+  localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
+}
+function visibleCols(kind: string) {
+  return SHEET_COLS[kind].filter((c: any[]) => sheetCols.value[kind].includes(c[0]))
+}
+function sheetKey(kind: string, caseId: number, field: string, stepId?: number) {
+  return stepId ? `${kind}:${caseId}:s${stepId}:${field}` : `${kind}:${caseId}:${field}`
+}
+function sheetVal(kind: string, c: AnyObj, field: string, step?: AnyObj) {
+  const key = sheetKey(kind, c.id, field, step?.id)
+  if (key in sheetEdits.value) return sheetEdits.value[key]
+  if (kind === 'ui' && step && !['id', 'feature', 'story', 'title', 'is_true'].includes(field)) {
+    return step.fields[field]
+  }
+  return c.fields[field]
+}
+function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, stepIdx?: number) {
+  if (kind === 'ui' && step && field === 'step_num') return (stepIdx ?? 0) + 1
+  if (kind === 'ui' && step && stepIdx !== undefined && stepIdx > 0 &&
+      ['id', 'feature', 'story', 'title', 'is_true'].includes(field)) return ''
+  const v = sheetVal(kind, c, field, step)
+  if (v === null || v === undefined || v === '') return ''
+  if (typeof v === 'boolean') return v ? '是' : '否'
+  const text = typeof v === 'object' ? JSON.stringify(v) : String(v)
+  return text.length > 42 ? text.slice(0, 42) + '…' : text
+}
+function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
+  sheetCell.value = { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
+    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx }
+}
+async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
+  sheetSelect(kind, c, col, step, stepIdx)
+  if (!col[2]) {
+    // 复杂字段/编号：跳回用例编辑第③步（UI 跳步骤步）
+    if (kind === 'api') { await editApi(c); wizardStep.value = 3 }
+    else { editUi(c); wizardStep.value = 2 }
+    return
+  }
+  if (!canWrite.value) { message.value = '当前账号只能查看，不能改表格'; return }
+  const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
+  sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
+  sheetEditValue.value = sheetVal(kind, c, col[0], step) ?? ''
+}
+function sheetCommit(kind: string, c: AnyObj, col: any[], step?: AnyObj) {
+  const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
+  const key = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
+  let v: any = sheetEditValue.value
+  if (['is_true', 'is_mock'].includes(col[0])) v = v === true || v === 'true' || v === '是'
+  if (['order', 'reruns', 'index'].includes(col[0]) && v !== '') v = Number(v)
+  sheetEdits.value = { ...sheetEdits.value, [key]: v }
+  const errs = { ...sheetErrors.value }; delete errs[key]; sheetErrors.value = errs
+  sheetEditing.value = ''
+}
+function sheetPaste(kind: string, ev: ClipboardEvent) {
+  const cell = sheetCell.value
+  if (!cell || cell.kind !== kind) return
+  const text = ev.clipboardData?.getData('text') || ''
+  if (!text.includes('\t') && !text.includes('\n')) return
+  ev.preventDefault()
+  const pool = kind === 'api' ? filteredApi.value : filteredUi.value
+  const startRow = pool.findIndex((c: AnyObj) => c.id === cell.caseId)
+  const cols = visibleCols(kind)
+  const startCol = cols.findIndex((c: any[]) => c[0] === cell.field)
+  if (startRow < 0 || startCol < 0) return
+  const edits = { ...sheetEdits.value }
+  text.replace(/\r/g, '').split('\n').filter(Boolean).forEach((line, ri) => {
+    const target = pool[startRow + ri]
+    if (!target) return
+    line.split('\t').forEach((val, ci) => {
+      const col = cols[startCol + ci]
+      if (col && col[2]) edits[sheetKey(kind, target.id, col[0])] = val
+    })
+  })
+  sheetEdits.value = edits
+  message.value = '已粘贴到表格（黄色为待保存），点保存提交'
+}
+function sheetDirtyCount(kind: string) {
+  return Object.keys(sheetEdits.value).filter(k => k.startsWith(kind + ':')).length +
+    Object.keys(sheetDeletedSteps.value).length
+}
+function buildSheetRows(kind: string) {
+  const pool = kind === 'api' ? apiCases.value : uiCases.value
+  const byCase: AnyObj = {}
+  for (const [key, v] of Object.entries(sheetEdits.value)) {
+    const [k, cid, a, b] = key.split(':')
+    if (k !== kind) continue
+    const row = byCase[cid] ||= { id: Number(cid), fields: {}, steps: {} }
+    if (b !== undefined) {
+      const sid = a.slice(1)
+      ;(row.steps[sid] ||= { id: Number(sid), fields: {} }).fields[b] = v
+    } else row.fields[a] = v
+  }
+  if (kind === 'ui') {
+    for (const [cid, sids] of Object.entries(sheetDeletedSteps.value)) {
+      const row = byCase[cid] ||= { id: Number(cid), fields: {}, steps: {} }
+      row.deleted_step_ids = sids
+    }
+  }
+  return Object.values(byCase).map((row: AnyObj) => {
+    const c = pool.find((x: AnyObj) => x.id === row.id)
+    return { id: row.id, version: c?.version ?? 1, fields: row.fields,
+             steps: Object.values(row.steps),
+             deleted_step_ids: row.deleted_step_ids || [] }
+  })
+}
+function snapshotSheet(kind: string, rows: AnyObj[]) {
+  const pool = kind === 'api' ? apiCases.value : uiCases.value
+  return rows.map(row => {
+    const c = pool.find((x: AnyObj) => x.id === row.id)
+    return { id: row.id,
+      fields: Object.fromEntries(Object.keys(row.fields)
+        .map(f => [f, c?.fields[f] ?? null])),
+      steps: (row.steps || []).map((st: AnyObj) => {
+        const old = c?.steps?.find((s: AnyObj) => s.id === st.id)
+        return { id: st.id, fields: Object.fromEntries(
+          Object.keys(st.fields).map(f => [f, old?.fields[f] ?? null])) }
+      }),
+      deleted_steps: (row.deleted_step_ids || []).map((sid: number) => {
+        const old = c?.steps?.find((s: AnyObj) => s.id === sid)
+        return old ? { fields: { ...old.fields } } : null
+      }).filter(Boolean) }
+  })
+}
+async function saveSheet(kind: string) {
+  const rows = buildSheetRows(kind)
+  if (!rows.length) { message.value = '表格没有待保存的修改'; return }
+  const before = snapshotSheet(kind, rows)
+  await guard(async () => {
+    const r = await api(`/api/cases/${kind}/sheet-save`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ rows })) })
+    const errs: AnyObj = {}
+    for (const e of r.errors || []) {
+      errs[sheetKey(kind, e.id, e.field)] = e.message
+    }
+    sheetErrors.value = errs
+    const savedIds = new Set((r.saved || []).map((c: AnyObj) => c.id))
+    const edits = { ...sheetEdits.value }
+    for (const key of Object.keys(edits)) {
+      if (savedIds.has(Number(key.split(':')[1]))) delete edits[key]
+    }
+    sheetEdits.value = edits
+    if (kind === 'ui') {
+      const del = { ...sheetDeletedSteps.value }
+      for (const id of savedIds) delete del[id as number]
+      sheetDeletedSteps.value = del
+    }
+    sheetUndo.value = { kind, before: before.filter((b: AnyObj) => savedIds.has(b.id)),
+      versions: Object.fromEntries((r.saved || []).map((c: AnyObj) => [c.id, c.version])) }
+    message.value = r.errors?.length
+      ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存`
+      : `表格已保存 ${r.saved.length} 条`
+    await loadAll()
+  })
+}
+async function undoSheet() {
+  const undo = sheetUndo.value
+  if (!undo) return
+  await guard(async () => {
+    const rows = undo.before.map((b: AnyObj) => ({
+      id: b.id, version: undo.versions[b.id], fields: b.fields,
+      steps: [...b.steps, ...(b.deleted_steps || [])] }))
+    const r = await api(`/api/cases/${undo.kind}/sheet-save`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ rows })) })
+    message.value = r.errors?.length ? '撤销时有冲突，请刷新查看' : '已撤销上次表格保存'
+    sheetUndo.value = null
+    await loadAll()
+  })
+}
+function sheetDeleteStep(c: AnyObj, step: AnyObj) {
+  const cur = sheetDeletedSteps.value[c.id] || []
+  sheetDeletedSteps.value = { ...sheetDeletedSteps.value, [c.id]: [...cur, step.id] }
+}
+function uiSheetSteps(c: AnyObj) {
+  const gone = new Set(sheetDeletedSteps.value[c.id] || [])
+  return (c.steps || []).filter((s: AnyObj) => !gone.has(s.id))
+}
+function sheetHintPicks(field: string): string[] {
+  const picks: AnyObj = {
+    method: ['get', 'post', 'put', 'delete', 'patch'],
+    path: ['/auth/login', '/auth/captcha'],
+    feature: allFeatures.value.slice(0, 6),
+    story: allStories.value.slice(0, 6),
+    by: ['xpath', 'css selector', 'id', 'name'],
+    is_true: ['是', '否'], is_mock: ['是', '否'],
+    order: ['1', '2', '3'], reruns: ['0', '1', '3'],
+  }
+  return picks[field] || []
+}
+function sheetPickValue(v: string) {
+  const cell = sheetCell.value
+  if (!cell || !cell.simple) return
+  const pool = cell.kind === 'api' ? apiCases.value : uiCases.value
+  const c = pool.find((x: AnyObj) => x.id === cell.caseId)
+  if (!c) return
+  const col = SHEET_COLS[cell.kind].find((x: any[]) => x[0] === cell.field)
+  sheetEditValue.value = v
+  sheetCommit(cell.kind, c, col,
+    cell.stepId ? c.steps?.find((s: AnyObj) => s.id === cell.stepId) : undefined)
+}
+
 const latest = computed(() => dash.value.latest_run)
 const passRate = computed(() => latest.value && latest.value.total
   ? Math.round(latest.value.passed / latest.value.total * 1000) / 10 + '%' : '—')
@@ -1868,7 +2120,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'dash'">
       <div class="top"><h1>工作台</h1><span class="sp"></span>
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <button class="btn ghost" @click="showImport = true">导入 Excel</button>
+        <button class="btn ghost" @click="showImport = true">导入用例</button>
         <button class="btn" @click="runApi()">▶ 接口全部执行</button>
         <div class="sub">接口 {{ dash.api_cases ?? 0 }} 条 · UI {{ dash.ui_cases ?? 0 }} 条（{{ dash.ui_steps ?? 0 }} 步）</div>
       </div>
@@ -1968,9 +2220,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'api'">
       <div class="top"><h1>接口用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="showImport = true">导入 Excel</button>
-        <button class="btn ghost" @click="download(`/api/export/api?project_id=${currentProjectId}`, 'api_cases.xlsx')">导出 Excel</button>
-        <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">下载模板</button>
+        <button class="btn ghost" @click="showImport = true">导入用例</button>
+        <button class="btn ghost" @click="download(`/api/export/api?project_id=${currentProjectId}`, 'api_cases.xlsx')">导出用例</button>
+        <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newApi">＋ 新建用例</button>
         <div class="sub">字段与 kdt-excel-pytest 的 Excel 22 列一一对应，导入导出无损往返</div></div>
       <div class="toolbar">
@@ -1986,7 +2238,68 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="toolbar"><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空" @click="searchClear('api')">×</button></span>
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
-      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+      <div class="toolbar">
+        <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
+        <button class="chip" :class="{ on: caseView.api === 'sheet' }" @click="setCaseView('api', 'sheet')">表格视图</button>
+        <template v-if="caseView.api === 'sheet'">
+          <button class="btn" :disabled="!canWrite" @click="newApi">＋ 新增一条用例</button>
+          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api')" @click="saveSheet('api')">保存（{{ sheetDirtyCount('api') }} 处修改）</button>
+          <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
+          <label class="mut"><input type="checkbox" v-model="sheetDesktop"
+            @change="saveSheetDesktop"> 电脑版预览</label>
+          <details class="colpick"><summary class="chip">显示列</summary>
+            <div class="colpickbox">
+              <label v-for="col in SHEET_COLS.api" :key="col[0]">
+                <input type="checkbox" :checked="sheetCols.api.includes(col[0])"
+                  @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
+                {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
+            </div></details>
+          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看右侧提示。</span>
+        </template>
+      </div>
+      <div v-if="caseView.api === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
+        @paste="sheetPaste('api', $event)">
+        <div class="card sheetcard"><table class="sheetgrid">
+          <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]">{{ col[1] }}</th></tr>
+          <tr><td class="rn"></td><td v-for="col in visibleCols('api')" :key="col[0]" class="mono mut">{{ col[0] }}</td></tr>
+          <tr v-for="(c, ri) in filteredApi" :key="c.id">
+            <td class="rn">{{ ri + 3 }}</td>
+            <td v-for="col in visibleCols('api')" :key="col[0]"
+              :class="{ dirty: sheetKey('api', c.id, col[0]) in sheetEdits,
+                        bad: sheetErrors[sheetKey('api', c.id, col[0])],
+                        sel: sheetCell?.kind === 'api' && sheetCell.caseId === c.id && sheetCell.field === col[0],
+                        complex: !col[2] }"
+              :title="sheetErrors[sheetKey('api', c.id, col[0])] || ''"
+              @click="sheetSelect('api', c, col)"
+              @dblclick="sheetDblClick('api', c, col)">
+              <template v-if="sheetEditing === sheetKey('api', c.id, col[0])">
+                <select v-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetEditValue"
+                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)">
+                  <option v-for="o in (col[0] === 'method' ? ['get','post','put','delete','patch'] : [true, false])"
+                    :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
+                <input v-else v-model="sheetEditValue" autofocus
+                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)"
+                  @keyup.esc="sheetEditing = ''">
+              </template>
+              <span v-else>{{ sheetDisplay('api', c, col[0]) }}</span>
+            </td>
+          </tr>
+        </table>
+        <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例</div></div>
+        <aside v-if="sheetCell?.kind === 'api'" class="hintcard">
+          <button class="xbtn" style="float:right" @click="sheetCell = null">×</button>
+          <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击跳第③步改' }}</p>
+          <p>{{ guideEntry('api', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
+          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetCell.field)?.example || '—' }}</span></p>
+          <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
+            <span class="mut">点选填入：</span>
+            <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
+              @click="sheetPickValue(v)">{{ v }}</button>
+          </div>
+        </aside>
+      </div>
+      <div v-if="caseView.api === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
         <tr v-for="c in pagedApi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
@@ -2236,9 +2549,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'ui'">
       <div class="top"><h1>UI 用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="showImport = true">导入 Excel</button>
-        <button class="btn ghost" @click="download(`/api/export/ui?project_id=${currentProjectId}`, 'ui_cases.xlsx')">导出 Excel</button>
-        <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">下载模板</button>
+        <button class="btn ghost" @click="showImport = true">导入用例</button>
+        <button class="btn ghost" @click="download(`/api/export/ui?project_id=${currentProjectId}`, 'ui_cases.xlsx')">导出用例</button>
+        <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newUi">＋ 新建用例</button>
         <div class="sub">步骤字段与 kdt-ui-auto-framework 的 Excel 12 列对应。勾选后选环境执行：Selenium headless Chrome 跑 33 个关键字，步骤级结果与失败截图在执行详情查看；服务端无 Chrome 时如实报错。</div></div>
       <div class="toolbar">
@@ -2260,7 +2573,86 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span class="mut">Sheet：</span>
         <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
-      <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
+      <div class="toolbar">
+        <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
+        <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格视图</button>
+        <template v-if="caseView.ui === 'sheet'">
+          <button class="btn" :disabled="!canWrite" @click="newUi">＋ 新增一条用例</button>
+          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui')" @click="saveSheet('ui')">保存（{{ sheetDirtyCount('ui') }} 处修改）</button>
+          <button class="chip" v-if="sheetUndo?.kind === 'ui'" @click="undoSheet">撤销上次保存</button>
+          <label class="mut"><input type="checkbox" v-model="sheetDesktop"
+            @change="saveSheetDesktop"> 电脑版预览</label>
+          <details class="colpick"><summary class="chip">显示列</summary>
+            <div class="colpickbox">
+              <label v-for="col in SHEET_COLS.ui" :key="col[0]">
+                <input type="checkbox" :checked="sheetCols.ui.includes(col[0])"
+                  @change="toggleSheetCol('ui', col[0], ($event.target as HTMLInputElement).checked)">
+                {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
+            </div></details>
+          <span class="mut">按 Sheet 分组、一条用例多步；删步后步号自动重排，关键字只能下拉选。</span>
+        </template>
+      </div>
+      <div v-if="caseView.ui === 'sheet'" class="toolbar">
+        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
+        <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }"
+          @click="sheetFilter = s">{{ s }}</button>
+      </div>
+      <div v-if="caseView.ui === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
+        @paste="sheetPaste('ui', $event)">
+        <div class="card sheetcard"><table class="sheetgrid">
+          <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]">{{ col[1] }}</th><th></th></tr>
+          <tr><td class="rn"></td><td v-for="col in visibleCols('ui')" :key="col[0]" class="mono mut">{{ col[0] }}</td><td></td></tr>
+          <template v-for="c in filteredUi" :key="c.id">
+            <tr class="casehead">
+              <td class="rn"><button class="chip" @click="sheetCollapsed[c.id] = !sheetCollapsed[c.id]">
+                {{ sheetCollapsed[c.id] ? '展开' : '折叠' }}</button></td>
+              <td :colspan="visibleCols('ui').length + 1">
+                <b>{{ c.case_uid }}</b> {{ c.fields.title }}
+                <span class="mut">· {{ c.sheet }} · {{ uiSheetSteps(c).length }} 步</span></td>
+            </tr>
+            <tr v-if="!sheetCollapsed[c.id]" v-for="(step, si) in uiSheetSteps(c)" :key="step.id">
+              <td class="rn">{{ si + 3 }}</td>
+              <td v-for="col in visibleCols('ui')" :key="col[0]"
+                :class="{ dirty: sheetKey('ui', c.id, col[0], step.id) in sheetEdits || sheetKey('ui', c.id, col[0]) in sheetEdits,
+                          bad: sheetErrors[sheetKey('ui', c.id, col[0])],
+                          sel: sheetCell?.kind === 'ui' && sheetCell.caseId === c.id && sheetCell.field === col[0] && sheetCell.stepId === step.id,
+                          complex: !col[2] }"
+                :title="sheetErrors[sheetKey('ui', c.id, col[0])] || ''"
+                @click="sheetSelect('ui', c, col, step, si)"
+                @dblclick="sheetDblClick('ui', c, col, step, si)">
+                <template v-if="sheetEditing === sheetKey('ui', c.id, col[0], step.id) || sheetEditing === sheetKey('ui', c.id, col[0])">
+                  <select v-if="col[0] === 'keyword'" v-model="sheetEditValue"
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
+                    <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select>
+                  <select v-else-if="['by','is_true'].includes(col[0])" v-model="sheetEditValue"
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
+                    <option v-for="o in (col[0] === 'by' ? ['xpath','css selector','id','name','class name','tag name','link text','partial link text'] : [true, false])"
+                      :key="String(o)" :value="o">{{ col[0] === 'by' ? o : (o ? '是' : '否') }}</option></select>
+                  <input v-else v-model="sheetEditValue" autofocus
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)"
+                    @keyup.esc="sheetEditing = ''">
+                </template>
+                <span v-else>{{ sheetDisplay('ui', c, col[0], step, si) }}</span>
+              </td>
+              <td><button class="chip" :disabled="!canWrite" @click="sheetDeleteStep(c, step)">删步</button></td>
+            </tr>
+          </template>
+        </table>
+        <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例</div></div>
+        <aside v-if="sheetCell?.kind === 'ui'" class="hintcard">
+          <button class="xbtn" style="float:right" @click="sheetCell = null">×</button>
+          <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击跳步骤编辑' }}</p>
+          <p>{{ guideEntry('ui', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
+          <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetCell.field)?.example || '—' }}</span></p>
+          <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
+            <span class="mut">点选填入：</span>
+            <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
+              @click="sheetPickValue(v)">{{ v }}</button>
+          </div>
+        </aside>
+      </div>
+      <div v-if="caseView.ui === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
         <tr v-for="c in pagedUi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
@@ -3276,7 +3668,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">接口用例模板（22 列）</button>
           <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">UI 用例模板（12 列）</button></div>
-        <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入 Excel」即可。</p></div>
+        <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入用例」即可。</p></div>
       <div class="card" v-if="redisCfg && toolTab === 'redis'"><div class="sect">Redis 工具</div>
         <p class="mut" style="margin-bottom:12px">连接配置与简单 key 查看（SCAN 匹配，上限 50 条展示）。配置保存需管理员，密码脱敏。</p>
         <div class="form">
@@ -3593,7 +3985,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
   <div class="mask" v-if="showImport" @click.self="showImport = false">
     <div class="modal">
-      <h3 style="font-size:17px">导入 Excel 用例</h3>
+      <h3 style="font-size:17px">导入用例</h3>
       <p class="mut" style="margin-top:6px">自动识别接口（22 列）与 UI（12 列）两种格式；字段、类型、Sheet 与行序无损保留。</p>
       <div class="field" style="margin-top:12px"><label>编号已存在时（导入冲突）</label>
         <select v-model="importConflict">

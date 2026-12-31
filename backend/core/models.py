@@ -26,6 +26,7 @@ class ApiCase(models.Model):
     fields = models.JSONField(default=dict)   # structured current values
     raw = models.JSONField(default=dict)      # raw cells {field:{t,v}} + header row
     edited = models.JSONField(default=list)   # fields edited in platform
+    version = models.IntegerField(default=1)  # 并发版本号，表格保存校验
 
     class Meta:
         db_table = "api_cases"
@@ -39,6 +40,7 @@ class UiCase(models.Model):
     fields = models.JSONField(default=dict)
     raw = models.JSONField(default=dict)
     edited = models.JSONField(default=list)
+    version = models.IntegerField(default=1)
 
     class Meta:
         db_table = "ui_cases"

@@ -31,6 +31,7 @@ urlpatterns = [
     path("api/cases/ui/create", views.create_ui_case),
     # 兼容 FastAPI 版 POST /api/cases/api 建用例（前端新版用 /create 区分列表）
     path("api/cases/<str:kind>/batch", views.batch_cases),
+    path("api/cases/<str:kind>/sheet-save", views.sheet_save_cases),
     path("api/cases/<str:kind>/reorder", views.reorder_cases),
     path("api/cases/<str:kind>/<int:case_id>/copy", views.copy_case),
     re_path(r"^api/cases/api/(?P<case_id>\d+)$", views.update_api_case),

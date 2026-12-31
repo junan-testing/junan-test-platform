@@ -149,12 +149,14 @@ def project_out(p, user=None):
 
 def api_out(c):
     return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
-            "sheet": c.sheet, "fields": c.fields, "sort_order": c.row_order}
+            "sheet": c.sheet, "fields": c.fields, "sort_order": c.row_order,
+            "version": getattr(c, "version", 1)}
 
 
 def ui_out(c):
     return {"id": c.id, "project_id": c.project_id, "case_uid": c.case_uid,
             "sheet": c.sheet, "fields": c.fields, "sort_order": c.row_order,
+            "version": getattr(c, "version", 1),
             "steps": [{"id": s.id, "fields": s.fields} for s in c.steps.all()]}
 
 
@@ -723,6 +725,7 @@ def update_api_case(request, case_id):
             edited.add(k)
     c.fields = new_fields
     c.edited = sorted(edited)
+    c.version = (c.version or 1) + 1
     c.save()
     op_log(c.project_id, "api_case", c.id, new_fields.get("title") or c.case_uid,
            "update", actor=actor_of(request))
@@ -775,6 +778,7 @@ def update_ui_case(request, case_id):
             edited.add(k)
     c.fields = new_fields
     c.edited = sorted(edited)
+    c.version = (c.version or 1) + 1
     c.save()
     if fields_in.get("steps") is not None:
         keep_ids = []
@@ -807,6 +811,126 @@ def update_ui_case(request, case_id):
            "update", actor=actor_of(request))
     return JsonResponse(ui_out(c))
 
+
+
+# --- Excel 表格视图逐行保存 ---------------------------------------------------
+API_SIMPLE = ("feature", "story", "order", "title", "method", "path",
+              "reruns", "is_mock", "is_true")
+UI_SIMPLE = ("feature", "story", "title", "is_true")
+STEP_SIMPLE = ("step_name", "keyword", "by", "value", "data", "index")
+
+
+@csrf_exempt
+def sheet_save_cases(request, kind):
+    """表格视图保存：逐行校验，好行先存、错行标红返回；版本号防并发覆盖。
+
+    只收简单字段，复杂字段（断言/提取/请求头）在用例第③步改。
+    UI 步骤删行传 deleted_step_ids，保存后步号自动重排。
+    """
+    if kind not in ("api", "ui"):
+        return err("kind 只能是 api/ui", 404)
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    from .assets import known_keywords
+    kw_set = known_keywords(p) if kind == "ui" else set()
+    model = ApiCase if kind == "api" else UiCase
+    saved, errors = [], []
+    for row in data.get("rows") or []:
+        c = model.objects.filter(id=row.get("id"), project=p).first()
+        if not c:
+            errors.append({"id": row.get("id"), "field": "id",
+                           "message": "用例不存在或不在当前项目"})
+            continue
+        if row.get("version") is not None and int(row["version"]) != (c.version or 1):
+            errors.append({"id": c.id, "case_uid": c.case_uid, "field": "version",
+                           "message": "这条用例刚被别人改过，请刷新后再改"})
+            continue
+        fields_in = row.get("fields") or {}
+        merged = {**(c.fields or {}), **fields_in}
+        row_errs = []
+        def rerr(field, msg):
+            row_errs.append({"id": c.id, "case_uid": c.case_uid,
+                             "field": field, "message": msg})
+        for req in (("feature", "title", "method", "path") if kind == "api"
+                    else ("feature", "title")):
+            if merged.get(req) is None or not str(merged[req]).strip():
+                rerr(req, f"{req} 必填，不能为空")
+        if kind == "api":
+            if merged.get("method") and str(merged["method"]).strip().lower() not in (
+                    "get", "post", "put", "delete", "patch", "head", "options"):
+                rerr("method", f"请求方式不合法：{merged['method']!r}")
+            for nf in ("order", "reruns"):
+                v = merged.get(nf)
+                if v not in (None, ""):
+                    try:
+                        if int(v) < 0:
+                            raise ValueError
+                        merged[nf] = int(v)
+                    except (TypeError, ValueError):
+                        rerr(nf, f"{nf} 必须是大于等于 0 的整数")
+        steps_in = row.get("steps") or []
+        if kind == "ui":
+            for st in steps_in:
+                kw = (st.get("fields") or {}).get("keyword")
+                if kw is not None and kw not in kw_set:
+                    rerr("keyword", f"未知关键字：{kw}（只能下拉选已有关键字）")
+        if row_errs:
+            errors.extend(row_errs)
+            continue
+        changes = []
+        simple = API_SIMPLE if kind == "api" else UI_SIMPLE
+        edited = set(c.edited or [])
+        for k in simple:
+            if k in fields_in and (c.fields or {}).get(k) != fields_in[k]:
+                changes.append(f"{k}: {(c.fields or {}).get(k)!r} -> {fields_in[k]!r}")
+                edited.add(k)
+        c.fields = {k: merged.get(k) for k in (c.fields or {})} | {
+            k: merged[k] for k in simple if k in merged}
+        c.fields["id"] = c.case_uid
+        c.edited = sorted(edited)
+        if kind == "ui":
+            for sid in row.get("deleted_step_ids") or []:
+                gone = c.steps.filter(id=sid).first()
+                if gone:
+                    changes.append(f"删步骤 {(gone.fields or {}).get('step_name') or sid}")
+                    gone.delete()
+            for st in steps_in:
+                sf_in = {k: v for k, v in (st.get("fields") or {}).items()
+                         if k in STEP_SIMPLE}
+                step = c.steps.filter(id=st.get("id")).first() if st.get("id") else None
+                if step:
+                    se = set(step.edited or [])
+                    for k, v in sf_in.items():
+                        if (step.fields or {}).get(k) != v:
+                            changes.append(
+                                f"步{step.id}.{k}: {(step.fields or {}).get(k)!r} -> {v!r}")
+                            se.add(k)
+                    step.fields = {**(step.fields or {}), **sf_in}
+                    step.edited = sorted(se)
+                    step.save()
+                elif sf_in:
+                    UiStep.objects.create(
+                        case=c, row_order=10000 + c.steps.count(),
+                        fields={"step_num": c.steps.count() + 1, **sf_in},
+                        raw={"cells": {}}, edited=list(sf_in.keys()))
+                    changes.append(f"加步骤 {sf_in.get('step_name') or ''}")
+            for i, step in enumerate(c.steps.all()):
+                if (step.fields or {}).get("step_num") != i + 1:
+                    step.fields = {**(step.fields or {}), "step_num": i + 1}
+                    step.edited = sorted(set(step.edited or []) | {"step_num"})
+                    step.save()
+        c.version = (c.version or 1) + 1
+        c.save()
+        if changes:
+            op_log(p.id, f"{kind}_case", c.id,
+                   c.fields.get("title") or c.case_uid, "sheet_update",
+                   "；".join(changes)[:1000], actor=actor_of(request))
+        saved.append(api_out(c) if kind == "api" else ui_out(c))
+    return JsonResponse({"saved": saved, "errors": errors})
 
 # --- 批量操作：复制 / 批量删除 / 批量启停 ---------------------------------------------
 def _case_model(kind):
@@ -962,6 +1086,11 @@ def import_excel(request):
         return err("未上传文件", 422)
     from .assets import known_keywords
     parsed = parse_workbook(upload.read(), keywords=known_keywords(p))
+    for item in parsed["api_cases"] + parsed["ui_cases"]:
+        if not item["case_uid"]:
+            item["case_uid"] = allocate_case_id(
+                p, (item["fields"] or {}).get("feature"))
+            item["fields"]["id"] = item["case_uid"]
     conflicts = []
     for item in parsed["api_cases"]:
         if ApiCase.objects.filter(project=p, case_uid=item["case_uid"]).exists():
@@ -1001,6 +1130,7 @@ def import_excel(request):
             existing.fields, existing.raw, existing.edited = \
                 item["fields"], item["raw"], []
             existing.sheet, existing.row_order = item["sheet"], item["row_order"]
+            existing.version = (existing.version or 1) + 1
             existing.save()
             overwritten += 1
         else:
@@ -1016,6 +1146,7 @@ def import_excel(request):
             existing.fields, existing.raw, existing.edited = \
                 item["fields"], item["raw"], []
             existing.sheet, existing.row_order = item["sheet"], item["row_order"]
+            existing.version = (existing.version or 1) + 1
             existing.save()
             existing.steps.all().delete()
             target = existing
