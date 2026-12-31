@@ -42,7 +42,8 @@ from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase
                      CaseIdCounter,
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
                      OperationLog, PlatformConfig, Project, ProjectMember, Run,
-                     RunResult, Schedule, Suite, UiCase, UiStep, UserProfile)
+                     AssertionTemplate, Keyword, RunResult, Schedule, Suite,
+                     UiCase, UiStep, UserProfile)
 
 User = get_user_model()
 SCREENSHOT_DIR = settings.SCREENSHOT_DIR
@@ -467,12 +468,55 @@ def dashboard(request):
               "passed": r.passed, "failed": r.failed, "skipped": r.skipped,
               "created_at": r.created_at.isoformat() if r.created_at else None}
              for r in reversed(finished)]
+    # 首页分布与断言统计：接口 / UI 分开算真实数据
+    def _dist(cases, steps_by_case=None):
+        agg = {}
+        for c in cases:
+            f = c.fields or {}
+            feat = str(f.get("feature") or "未分模块")
+            row = agg.setdefault(feat, {"feature": feat, "count": 0, "steps": 0})
+            row["count"] += 1
+            if steps_by_case is not None:
+                row["steps"] += steps_by_case.get(c.id, 0)
+        return sorted(agg.values(), key=lambda x: (-x["count"], x["feature"]))
+
+    api_cases = list(in_project_qs(ApiCase, p))
+    ui_cases = list(in_project_qs(UiCase, p).prefetch_related("steps"))
+    steps_by_case = {c.id: len(c.steps.all()) for c in ui_cases}
+    assert_keywords = set(Keyword.objects.filter(
+        project=p, category="断言").values_list("name", flat=True)) or {
+        k for k, (g, _d) in KEYWORD_INFO.items() if g == "断言"}
+    api_assert_cases = sum(
+        1 for c in api_cases
+        if str((c.fields or {}).get("check") or "").strip()
+        or str((c.fields or {}).get("expected") or "").strip())
+    api_sql_cases = sum(
+        1 for c in api_cases
+        if str((c.fields or {}).get("sql_check") or "").strip())
+    ui_assert_steps = 0
+    ui_assert_cases = 0
+    for c in ui_cases:
+        hits = sum(1 for st in c.steps.all()
+                   if (st.fields or {}).get("keyword") in assert_keywords)
+        ui_assert_steps += hits
+        ui_assert_cases += 1 if hits else 0
+    templates = AssertionTemplate.objects.filter(project=p)
     return JsonResponse({
         "project_id": p.id,
-        "api_cases": in_project_qs(ApiCase, p).count(),
-        "ui_cases": in_project_qs(UiCase, p).count(),
-        "ui_steps": UiStep.objects.filter(
-            case__in=in_project_qs(UiCase, p)).count(),
+        "api_cases": len(api_cases),
+        "ui_cases": len(ui_cases),
+        "ui_steps": sum(steps_by_case.values()),
+        "environments": in_project_qs(Environment, p).count(),
+        "variables": in_project_qs(GlobalVariable, p).count(),
+        "api_module_dist": _dist(api_cases),
+        "ui_module_dist": _dist(ui_cases, steps_by_case),
+        "assertion_stats": {
+            "api": {"templates": templates.filter(kind="api").count(),
+                    "cases_with_assert": api_assert_cases,
+                    "sql_cases": api_sql_cases},
+            "ui": {"templates": templates.filter(kind="ui").count(),
+                   "cases_with_assert": ui_assert_cases,
+                   "assert_steps": ui_assert_steps}},
         "latest_run": run_out(runs[0]) if runs else None,
         "recent_runs": [run_out(r) for r in runs],
         "trend": trend,

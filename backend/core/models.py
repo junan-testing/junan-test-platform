@@ -295,8 +295,9 @@ class AssertionTemplate(models.Model):
     project = models.ForeignKey(Project, on_delete=models.CASCADE,
                                 related_name="assertion_templates")
     name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=10, default="api")  # api 接口断言 / ui UI断言，分开管理
     description = models.CharField(max_length=500, default="", blank=True)
-    assertions = models.JSONField(default=list)      # [{type,value,field?}]
+    assertions = models.JSONField(default=list)      # api:[{type,value,field?}] ui:[{type=assert_*,value,by?,element?}]
     sql_assertions = models.JSONField(default=list)  # [{sql,expected}]
     used_count = models.IntegerField(default=0)
     # 套用来源记录（删除查引用提示哪些用例套用过）：[{case_uid,title}]

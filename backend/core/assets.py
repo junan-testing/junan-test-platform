@@ -41,6 +41,16 @@ def ensure_presets(project):
                             {"type": "contains", "value": "success"},
                             {"type": "time", "value": "1000"}]),
             AssertionTemplate(
+                project=project, name="页面文本断言", kind="ui",
+                description="UI：元素文本包含期望文字（套用后改定位与期望）",
+                assertions=[{"type": "assert_text", "value": "保存成功",
+                             "by": "xpath", "element": "//*[contains(text(),'保存成功')]"}]),
+            AssertionTemplate(
+                project=project, name="页面跳转断言", kind="ui",
+                description="UI：URL 与标题包含期望（多重）",
+                assertions=[{"type": "assert_url", "value": "/home"},
+                            {"type": "assert_title", "value": "首页"}]),
+            AssertionTemplate(
                 project=project, name="新增落库断言",
                 description="code 断言 + SQL 查名称/操作日志（SQL 按实际表改）",
                 assertions=[{"type": "code", "value": "200"}],
@@ -368,6 +378,7 @@ def _template_refs(template):
 def assertion_template_out(t):
     refs = _template_refs(t)
     return {"id": t.id, "project_id": t.project_id, "name": t.name,
+            "kind": getattr(t, "kind", "api") or "api",
             "description": t.description or "",
             "assertions": t.assertions or [],
             "sql_assertions": t.sql_assertions or [],
@@ -457,6 +468,7 @@ def _crud_template_detail(request, model, out_fn, apply_fn, entity, template_id)
 
 def _apply_assertion_template(t, data):
     t.name = str(data["name"]).strip()
+    t.kind = data.get("kind") if data.get("kind") in ("api", "ui") else "api"
     t.description = data.get("description") or ""
     t.assertions = data.get("assertions") or []
     t.sql_assertions = data.get("sql_assertions") or []

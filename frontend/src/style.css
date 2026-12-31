@@ -135,3 +135,40 @@ tr.drag-over td:last-child{border-right:2px dashed var(--acc)}
 .pager .envsel{padding:4px 8px}
 .empty{padding:22px 12px;text-align:center;color:var(--mut);display:flex;gap:10px;justify-content:center;align-items:center;flex-wrap:wrap}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+
+/* 首页配色区分 + 接口/UI 分开展示（C2 彩色柔和底，深浅可读） */
+.stat{display:flex;gap:12px;align-items:center}
+.stat .n{font-size:26px}
+.stat.blue{border-top:3px solid #0071e3}.stat.purple{border-top:3px solid #7d2ae8}
+.stat.green{border-top:3px solid #248a3d}.stat.orange{border-top:3px solid #e86a00}
+.stat.teal{border-top:3px solid #008075}.stat.pink{border-top:3px solid #d30f45}
+.stat.blue .n{color:#0071e3}.stat.purple .n{color:#7d2ae8}
+.stat.green .n{color:#248a3d}.stat.orange .n{color:#c93400}
+.stat.teal .n{color:#008075}.stat.pink .n{color:#d30f45}
+.dark .stat.blue .n{color:#409cff}.dark .stat.purple .n{color:#bf8bff}
+.dark .stat.green .n{color:#30d158}.dark .stat.orange .n{color:#ff9f0a}
+.dark .stat.teal .n{color:#40c8b8}.dark .stat.pink .n{color:#ff6482}
+.distcols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:760px){.distcols{grid-template-columns:1fr}}
+.distrow{display:grid;grid-template-columns:96px 1fr 64px;gap:10px;align-items:center;padding:6px 0;font-size:13px}
+.distbar{height:12px;border-radius:99px;background:var(--soft);overflow:hidden}
+.distbar i{display:block;height:100%;border-radius:99px}
+.distbar.api i{background:linear-gradient(90deg,#409cff,#0071e3)}
+.distbar.ui i{background:linear-gradient(90deg,#bf8bff,#7d2ae8)}
+.card.api{border-top:3px solid #0071e3}.card.ui{border-top:3px solid #7d2ae8}
+.card.api h3{color:#0071e3}.card.ui h3{color:#7d2ae8}
+.dark .card.api h3{color:#409cff}.dark .card.ui h3{color:#bf8bff}
+.tag.api{background:#e8f4ff;color:#0071e3;font-weight:600}
+.tag.ui{background:#f3eaff;color:#7d2ae8;font-weight:600}
+.dark .tag.api{background:#0a2a4a;color:#409cff}
+.dark .tag.ui{background:#2a1450;color:#bf8bff}
+.assertsplit{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:760px){.assertsplit{grid-template-columns:1fr}}
+.assertsplit .num{font-size:22px;font-weight:700}
+.clickcard{cursor:pointer;transition:transform .12s ease,box-shadow .12s ease}
+.clickcard:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(0,0,0,.12)}
+.clickcard:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.distrow.clickcard{border-radius:10px;padding:6px 8px;margin:0 -8px}
+.distrow.clickcard:hover{background:var(--soft);transform:none;box-shadow:none}
+.assertsplit>div.clickcard{border-radius:12px;padding:10px;margin:-10px}
+.assertsplit>div.clickcard:hover{background:var(--soft);transform:none;box-shadow:none}

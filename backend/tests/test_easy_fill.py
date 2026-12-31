@@ -279,3 +279,42 @@ def test_drag_reorder_persisted_api_and_ui(client):
                        json={"ids": new_ui}).status_code == 200
     rows = client.get(f"/api/cases/ui?project_id={pid}").json()
     assert [row["id"] for row in rows] == new_ui
+
+
+def test_dashboard_module_dist_and_assertion_split(client):
+    pid = client.project.id
+    client.post("/api/cases/api/create", json={
+        "project_id": pid,
+        "fields": {"feature": "登录", "story": "登录", "title": "登录",
+                   "method": "post", "path": "/auth/login", "is_true": True,
+                   "check": "{'code': 200}",
+                   "sql_check": "('select name from store',)"}})
+    _ui_case(client, keyword="assert_text")
+    # 触发预置（关键字/断言模板）
+    client.get(f"/api/assertion-templates?project_id={pid}")
+    dash = client.get(f"/api/dashboard?project_id={pid}").json()
+    assert dash["api_module_dist"] == [
+        {"feature": "登录", "count": 1, "steps": 0}]
+    assert dash["ui_module_dist"][0]["feature"] == "仓库"
+    assert dash["ui_module_dist"][0]["count"] == 1
+    assert dash["ui_module_dist"][0]["steps"] == 1
+    stats = dash["assertion_stats"]
+    assert stats["api"]["cases_with_assert"] == 1
+    assert stats["api"]["sql_cases"] == 1
+    assert stats["api"]["templates"] == 2
+    assert stats["ui"]["cases_with_assert"] == 1
+    assert stats["ui"]["assert_steps"] == 1
+    assert stats["ui"]["templates"] == 2
+    # 断言模板按 kind 分开筛选
+    api_tpl = client.get(
+        f"/api/assertion-templates?project_id={pid}&kind=api").json()
+    ui_tpl = client.get(
+        f"/api/assertion-templates?project_id={pid}&kind=ui").json()
+    assert {t["kind"] for t in api_tpl} == {"api"}
+    assert {t["kind"] for t in ui_tpl} == {"ui"}
+    assert ui_tpl[0]["assertions"][0]["type"].startswith("assert_")
+    # 新建 UI 断言模板 kind 落库，非法 kind 回退 api
+    created = client.post("/api/assertion-templates", json={
+        "project_id": pid, "name": "我的UI断言", "kind": "ui",
+        "assertions": [{"type": "assert_title", "value": "首页"}]}).json()
+    assert created["kind"] == "ui"

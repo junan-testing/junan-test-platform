@@ -783,6 +783,49 @@ const EXTRACT_TYPES = [
   { value: 'sql', label: 'SQL', title: 'SQL 查询', ph: '如 select id from ...' },
 ]
 function assertMeta(t: string) { return ASSERT_TYPES.find(x => x.value === t) || ASSERT_TYPES[0] }
+// UI 断言与接口断言分开：UI 只出断言关键字类型，接口只出响应断言类型
+const UI_ASSERT_TYPES = [
+  { value: 'assert_text', label: '元素文本包含', title: '期望包含的文字', ph: '保存成功', needsElement: true },
+  { value: 'assert_element_exist', label: '元素存在', title: '期望（可空）', ph: '', needsElement: true },
+  { value: 'assert_url', label: 'URL 包含', title: '期望包含的 URL 片段', ph: '/home', needsElement: false },
+  { value: 'assert_title', label: '标题包含', title: '期望包含的标题', ph: '首页', needsElement: false },
+  { value: 'assert_alert_text', label: '弹窗文字包含', title: '期望包含的文字', ph: '确定', needsElement: false },
+]
+function uiAssertMeta(t: string) { return UI_ASSERT_TYPES.find(x => x.value === t) || UI_ASSERT_TYPES[0] }
+const assertKindFilter = ref('')
+const filteredAssertionTemplates = computed(() => assertionTemplates.value
+  .filter((t: AnyObj) => !assertKindFilter.value || (t.kind || 'api') === assertKindFilter.value))
+function distPct(dist: AnyObj[] | undefined, count: number) {
+  const max = Math.max(...(dist || []).map((d: AnyObj) => d.count || 0), 1)
+  return Math.max(4, Math.round(count / max * 100))
+}
+// 首页快速跳转：卡片/分布/断言分区点击进对应页并带筛选
+function goPage(key: string) { page.value = key }
+function goApiModule(feature: string) {
+  featureFilter.value = feature === '未分模块' ? '' : feature; page.value = 'api'
+}
+function goUiModule(feature: string) {
+  uiFeatureFilter.value = feature === '未分模块' ? '' : feature
+  uiStoryFilter.value = ''; page.value = 'ui'
+}
+function goAssertionTemplates(kind: string) {
+  assertKindFilter.value = kind; page.value = 'assertTemplates'
+}
+function cardKey(ev: KeyboardEvent, fn: () => void) {
+  if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fn() }
+}
+function applyUiAssertionTemplate(t: AnyObj) {
+  if (!editingUi.value) return
+  appliedAssertionId.value = t.id
+  for (const a of (t.assertions || [])) {
+    editingUi.value.steps.push({ fields: {
+      step_num: editingUi.value.steps.length + 1,
+      step_name: uiAssertMeta(a.type).label, keyword: a.type,
+      by: a.by || (uiAssertMeta(a.type).needsElement ? 'xpath' : ''),
+      value: a.element || '', data: a.value || '', index: null } })
+  }
+  message.value = `已套用 UI 断言模板「${t.name}」，断言步已加到步骤末尾`
+}
 function extractMeta(t: string) { return EXTRACT_TYPES.find(x => x.value === t) || EXTRACT_TYPES[0] }
 
 // 变量池：全局 -> 当前环境覆盖 -> 最近提取覆盖；secret 脱敏
@@ -948,9 +991,18 @@ async function restoreKeyword() {
 }
 
 // 断言/用例模板增删改查
-function newAssertionTemplate() {
-  assertionEdit.value = { id: null, name: '', description: '',
-    assertions: [{ type: 'code', value: '200' }], sql_assertions: [] }
+function newAssertionTemplate(kind = 'api') {
+  assertionEdit.value = { id: null, name: '', kind, description: '',
+    assertions: [kind === 'ui'
+      ? { type: 'assert_text', value: '', by: 'xpath', element: '' }
+      : { type: 'code', value: '200' }], sql_assertions: [] }
+}
+function onAssertionKindChange() {
+  const t = assertionEdit.value; if (!t) return
+  t.assertions = [t.kind === 'ui'
+    ? { type: 'assert_text', value: '', by: 'xpath', element: '' }
+    : { type: 'code', value: '200' }]
+  if (t.kind === 'ui') t.sql_assertions = []
 }
 async function saveAssertionTemplate() {
   await guard(async () => {
@@ -1230,12 +1282,58 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="sub">接口 {{ dash.api_cases ?? 0 }} 条 · UI {{ dash.ui_cases ?? 0 }} 条（{{ dash.ui_steps ?? 0 }} 步）</div>
       </div>
       <div class="grid">
-        <div class="card stat"><div class="n">{{ (dash.api_cases ?? 0) + (dash.ui_cases ?? 0) }}</div><div class="t">用例总数</div></div>
-        <div class="card stat"><div class="n" style="color:var(--ok)">{{ passRate }}</div><div class="t">最近一次通过率</div>
+        <div class="card stat blue clickcard" role="button" tabindex="0" title="进入接口用例"
+          @click="goPage('api')" @keydown="cardKey($event, () => goPage('api'))"><div class="c2tile blue"><svg viewBox="0 0 24 24"><path d="m9 9-5 3 5 3M15 9l5 3-5 3"/></svg></div>
+          <div><div class="n">{{ dash.api_cases ?? 0 }}</div><div class="t">接口用例</div></div></div>
+        <div class="card stat purple clickcard" role="button" tabindex="0" title="进入 UI 用例"
+          @click="goPage('ui')" @keydown="cardKey($event, () => goPage('ui'))"><div class="c2tile purple"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
+          <div><div class="n">{{ dash.ui_cases ?? 0 }}</div><div class="t">UI 用例 · {{ dash.ui_steps ?? 0 }} 步</div></div></div>
+        <div class="card stat green clickcard" role="button" tabindex="0" title="进入执行记录"
+          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile green"><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg></div>
+          <div><div class="n">{{ passRate }}</div><div class="t">最近一次通过率</div>
           <div class="mut" v-if="latest">{{ latest.passed }} 通过 · {{ latest.failed }} 失败 · {{ latest.skipped }} 跳过</div>
-          <div class="mut" v-else>还没有执行记录</div></div>
-        <div class="card stat"><div class="n">{{ runs.length }}</div><div class="t">执行记录</div></div>
-        <div class="card stat"><div class="n">{{ envs.length }}</div><div class="t">环境</div></div>
+          <div class="mut" v-else>还没有执行记录</div></div></div>
+        <div class="card stat orange clickcard" role="button" tabindex="0" title="进入执行记录"
+          @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile orange"><svg viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z"/></svg></div>
+          <div><div class="n">{{ runs.length }}</div><div class="t">执行记录</div></div></div>
+        <div class="card stat teal clickcard" role="button" tabindex="0" title="进入环境与数据库"
+          @click="goPage('env')" @keydown="cardKey($event, () => goPage('env'))"><div class="c2tile teal"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/></svg></div>
+          <div><div class="n">{{ dash.environments ?? envs.length }}</div><div class="t">环境</div></div></div>
+        <div class="card stat pink clickcard" role="button" tabindex="0" title="进入变量管理"
+          @click="goPage('vars')" @keydown="cardKey($event, () => goPage('vars'))"><div class="c2tile pink"><svg viewBox="0 0 24 24"><path d="M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9"/></svg></div>
+          <div><div class="n">{{ dash.variables ?? variables.length }}</div><div class="t">变量</div></div></div>
+      </div>
+      <div class="distcols">
+        <div class="card api"><h3>接口用例模块分布</h3>
+          <p class="mut" v-if="!dash.api_module_dist?.length">暂无接口用例</p>
+          <div class="distrow clickcard" v-for="d in dash.api_module_dist" :key="d.feature"
+            role="button" tabindex="0" :title="'查看接口模块：' + d.feature"
+            @click="goApiModule(d.feature)" @keydown="cardKey($event, () => goApiModule(d.feature))">
+            <span>{{ d.feature }}</span>
+            <span class="distbar api"><i :style="{ width: distPct(dash.api_module_dist, d.count) + '%' }"></i></span>
+            <span class="mut">{{ d.count }} 条</span></div>
+        </div>
+        <div class="card ui"><h3>UI 用例模块分布</h3>
+          <p class="mut" v-if="!dash.ui_module_dist?.length">暂无 UI 用例</p>
+          <div class="distrow clickcard" v-for="d in dash.ui_module_dist" :key="d.feature"
+            role="button" tabindex="0" :title="'查看 UI 模块：' + d.feature"
+            @click="goUiModule(d.feature)" @keydown="cardKey($event, () => goUiModule(d.feature))">
+            <span>{{ d.feature }}</span>
+            <span class="distbar ui"><i :style="{ width: distPct(dash.ui_module_dist, d.count) + '%' }"></i></span>
+            <span class="mut">{{ d.count }} 条 · {{ d.steps }} 步</span></div>
+        </div>
+      </div>
+      <div class="card"><h3>断言概览（接口 / UI 分开）</h3>
+        <div class="assertsplit">
+          <div class="clickcard" role="button" tabindex="0" title="进入接口断言模板"
+            @click="goAssertionTemplates('api')" @keydown="cardKey($event, () => goAssertionTemplates('api'))"><span class="tag api">接口断言</span>
+            <div class="num" style="color:#0071e3;margin-top:8px">{{ dash.assertion_stats?.api.cases_with_assert ?? 0 }} 条用例带断言</div>
+            <p class="mut">SQL 断言 {{ dash.assertion_stats?.api.sql_cases ?? 0 }} 条 · 接口断言模板 {{ dash.assertion_stats?.api.templates ?? 0 }} 个</p></div>
+          <div class="clickcard" role="button" tabindex="0" title="进入 UI 断言模板"
+            @click="goAssertionTemplates('ui')" @keydown="cardKey($event, () => goAssertionTemplates('ui'))"><span class="tag ui">UI 断言</span>
+            <div class="num" style="color:#7d2ae8;margin-top:8px">{{ dash.assertion_stats?.ui.cases_with_assert ?? 0 }} 条用例带断言</div>
+            <p class="mut">断言步 {{ dash.assertion_stats?.ui.assert_steps ?? 0 }} 步 · UI 断言模板 {{ dash.assertion_stats?.ui.templates ?? 0 }} 个</p></div>
+        </div>
       </div>
       <div class="card"><h3>执行趋势（最近 {{ trendPoints.trend.length }} 次）</h3>
         <p class="mut" v-if="!trendPoints.trend.length">暂无已完成执行，执行后展示通过率与耗时趋势。</p>
@@ -1270,7 +1368,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card"><h3>最近执行</h3>
         <p class="mut" v-if="!runs.length">暂无执行记录，导入用例后点「接口全部执行」。</p>
         <table v-else><tr v-for="r in runs.slice(0, 7)" :key="r.id" class="clickable" @click="openRun(r)">
-          <td>{{ r.kind === 'ui' ? 'UI' : '接口' }}执行 #{{ r.id }}<span class="mut"> · {{ r.env_name }}</span></td>
+          <td><span class="tag" :class="r.kind === 'ui' ? 'ui' : 'api'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span> 执行 #{{ r.id }}<span class="mut"> · {{ r.env_name }}</span></td>
           <td><span class="tag" :class="r.failed ? 'bad' : 'ok'">{{ r.passed }}/{{ r.total }}</span></td>
           <td class="mono">{{ r.pass_rate === null || r.pass_rate === undefined ? '—' : r.pass_rate + '%' }}</td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td></tr></table>
@@ -1427,9 +1525,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <template v-if="!advancedMode">
             <div class="sect" style="margin-top:8px">断言（可加多行 = 多重断言）
               <span class="mut" style="font-weight:400">套用断言模板：</span>
-              <button class="chip" v-for="t in assertionTemplates" :key="t.id"
+              <button class="chip" v-for="t in assertionTemplates.filter(x => (x.kind || 'api') === 'api')" :key="t.id"
                 :class="{ on: appliedAssertionId === t.id }"
-                @click="applyAssertionTemplate(t)">{{ t.name }}</button></div>
+                @click="applyAssertionTemplate(t)">{{ t.name }}</button>
+              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">暂无接口断言模板</span></div>
             <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
               <div><label>断言类型</label>
                 <select v-model="row.type"><option v-for="t in ASSERT_TYPES" :key="t.value"
@@ -1622,14 +1721,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
         </div>
         <div v-if="wizardStep === 3">
-          <p class="mut">断言步一览（关键字分类为「断言」的步骤）：</p>
+          <div class="toolbar"><span class="mut">套用 UI 断言模板（断言步加到末尾）：</span>
+            <button class="chip" v-for="t in assertionTemplates.filter(x => x.kind === 'ui')" :key="t.id"
+              :class="{ on: appliedAssertionId === t.id }"
+              @click="applyUiAssertionTemplate(t)">{{ t.name }}</button>
+            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 断言模板，去「数据-断言模板」建</span></div>
+          <p class="mut">断言步一览（只出 UI 断言关键字）：</p>
           <table><tr><th>步</th><th>步骤名称</th><th>关键字</th><th>说明</th></tr>
             <tr v-for="(s, i) in editingUi.steps.filter((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))" :key="i">
               <td>{{ s.fields.step_num }}</td><td>{{ s.fields.step_name }}</td>
               <td class="mono">{{ s.fields.keyword }}</td><td class="mut">{{ keywordHint(s.fields.keyword) }}</td></tr>
           </table>
           <p class="mut" v-if="!editingUi.steps.some((x: AnyObj) => keywordHint(x.fields.keyword).startsWith('断言'))">
-            还没有断言步，回第②步加 assert_text 等断言关键字。</p>
+            还没有断言步，套用上面的 UI 断言模板或回第②步加 assert_text 等断言关键字。</p>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
           <span class="mut">引用变量：</span>
@@ -2280,26 +2384,37 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'assertTemplates'">
       <div class="top"><h1>断言模板</h1><span class="sp"></span>
-        <button class="btn" :disabled="!canWrite" @click="newAssertionTemplate">＋ 新增断言模板</button>
-        <div class="sub">常用多重断言组合存模板，填写接口用例第③步一键套用再微调；删除查套用引用。</div></div>
+        <button class="btn ghost" :disabled="!canWrite" @click="newAssertionTemplate('ui')">＋ UI 断言模板</button>
+        <button class="btn" :disabled="!canWrite" @click="newAssertionTemplate('api')">＋ 接口断言模板</button>
+        <div class="sub">接口断言与 UI 断言分开管理：接口模板在接口用例第③步套用，UI 模板在 UI 用例第③步套用（生成断言步）；删除查套用引用。</div></div>
+      <div class="toolbar">
+        <button class="chip" :class="{ on: !assertKindFilter }" @click="assertKindFilter = ''">全部</button>
+        <button class="chip" :class="{ on: assertKindFilter === 'api' }" @click="assertKindFilter = 'api'">接口断言</button>
+        <button class="chip" :class="{ on: assertKindFilter === 'ui' }" @click="assertKindFilter = 'ui'">UI 断言</button>
+      </div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>模板</th><th>断言组合</th><th>套用</th><th></th></tr>
-        <tr v-for="t in assertionTemplates" :key="t.id">
+        <tr><th>模板</th><th>类型</th><th>断言组合</th><th>套用</th><th></th></tr>
+        <tr v-for="t in filteredAssertionTemplates" :key="t.id">
           <td><b>{{ t.name }}</b><div class="mut">{{ t.description }}</div></td>
-          <td class="mut">{{ t.assertions.map((a: AnyObj) => assertMeta(a.type).label + ' ' + a.value).join(' · ') }}
+          <td><span class="tag" :class="(t.kind || 'api') === 'ui' ? 'ui' : 'api'">{{ (t.kind || 'api') === 'ui' ? 'UI' : '接口' }}</span></td>
+          <td class="mut">{{ t.assertions.map((a: AnyObj) => ((t.kind || 'api') === 'ui' ? uiAssertMeta(a.type).label : assertMeta(a.type).label) + ' ' + (a.value || '')).join(' · ') }}
             <span v-if="t.sql_assertions?.length">· SQL 断言 {{ t.sql_assertions.length }} 条</span></td>
           <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="assertionEdit = JSON.parse(JSON.stringify(t))">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteTemplate('assertion', t)">删除</button></td></tr>
-      </table><p class="mut" v-if="!assertionTemplates.length" style="padding:12px">暂无断言模板。</p></div>
+      </table><p class="mut" v-if="!filteredAssertionTemplates.length" style="padding:12px">暂无{{ assertKindFilter === 'ui' ? ' UI ' : assertKindFilter === 'api' ? '接口' : '' }}断言模板。</p></div>
       <div class="card" v-if="assertionEdit">
-        <div class="sect">{{ assertionEdit.id ? '编辑断言模板' : '新增断言模板' }}</div>
+        <div class="sect">{{ assertionEdit.id ? '编辑' : '新增' }}{{ assertionEdit.kind === 'ui' ? ' UI ' : '接口' }}断言模板</div>
         <div class="form">
           <div class="field"><label>模板名称</label><input v-model="assertionEdit.name"></div>
+          <div class="field"><label>断言类型</label>
+            <select v-model="assertionEdit.kind" @change="onAssertionKindChange">
+              <option value="api">接口断言</option><option value="ui">UI 断言</option></select></div>
           <div class="field"><label>说明</label><input v-model="assertionEdit.description"></div>
         </div>
-        <div class="sect" style="margin-top:16px">断言行（多行 = 多重断言）</div>
+        <template v-if="assertionEdit.kind !== 'ui'">
+        <div class="sect" style="margin-top:16px">接口断言行（多行 = 多重断言）</div>
         <div class="kvrow assert" v-for="(row, i) in assertionEdit.assertions" :key="i">
           <div><label>断言类型</label>
             <select v-model="row.type"><option v-for="t in ASSERT_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
@@ -2309,7 +2424,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <input class="mono" v-model="row.value" :placeholder="assertMeta(row.type).ph"></div>
           <button class="xbtn" @click="assertionEdit.assertions.splice(i, 1)">×</button>
         </div>
-        <button class="addrow" @click="assertionEdit.assertions.push({ type: 'code', value: '200' })">＋ 加一条断言</button>
+        <button class="addrow" @click="assertionEdit.assertions.push({ type: 'code', value: '200' })">＋ 加一条接口断言</button>
         <div class="sect" style="margin-top:16px">SQL 断言行（可选多行）</div>
         <div class="kvrow" v-for="(row, i) in assertionEdit.sql_assertions" :key="i">
           <div><label>SQL 查询</label><input class="mono" v-model="row.sql"></div>
@@ -2317,6 +2432,26 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="xbtn" @click="assertionEdit.sql_assertions.splice(i, 1)">×</button>
         </div>
         <button class="addrow" @click="assertionEdit.sql_assertions.push({ sql: '', expected: '' })">＋ 加一条 SQL 断言</button>
+        </template>
+        <template v-else>
+        <div class="sect" style="margin-top:16px">UI 断言行（多行 = 多个断言步）</div>
+        <div v-for="(row, i) in assertionEdit.assertions" :key="i" class="extractrow">
+          <div class="kvrow assert">
+            <div><label>UI 断言类型</label>
+              <select v-model="row.type"><option v-for="t in UI_ASSERT_TYPES" :key="t.value" :value="t.value">{{ t.label }}（{{ t.value }}）</option></select></div>
+            <div><label>{{ uiAssertMeta(row.type).title }}</label>
+              <input class="mono" v-model="row.value" :placeholder="uiAssertMeta(row.type).ph"></div>
+            <button class="xbtn" @click="assertionEdit.assertions.splice(i, 1)">×</button>
+          </div>
+          <div class="form" style="margin-top:8px" v-if="uiAssertMeta(row.type).needsElement">
+            <div class="field"><label>定位方式 by</label>
+              <select v-model="row.by"><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select></div>
+            <div class="field"><label>元素信息 element</label>
+              <input class="mono" v-model="row.element" placeholder="如 //*[contains(text(),'保存成功')]"></div>
+          </div>
+        </div>
+        <button class="addrow" @click="assertionEdit.assertions.push({ type: 'assert_text', value: '', by: 'xpath', element: '' })">＋ 加一条 UI 断言</button>
+        </template>
         <div style="margin-top:14px;display:flex;gap:8px">
           <button class="btn" @click="saveAssertionTemplate">保存</button>
           <button class="btn ghost" @click="assertionEdit = null">取消</button></div>
