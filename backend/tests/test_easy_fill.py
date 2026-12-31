@@ -318,3 +318,86 @@ def test_dashboard_module_dist_and_assertion_split(client):
         "project_id": pid, "name": "我的UI断言", "kind": "ui",
         "assertions": [{"type": "assert_title", "value": "首页"}]}).json()
     assert created["kind"] == "ui"
+
+
+def test_assertion_methods_presets_crud_and_delete_impact(client):
+    pid = client.project.id
+    # ①断言方式预置：接口 7 / UI 5，含运算符与参数定义
+    data = client.get(f"/api/assertion-methods?project_id={pid}").json()
+    methods = data["methods"]
+    assert {m["code"] for m in methods if m["kind"] == "api"} == {
+        "status_code", "code", "contains", "time", "field_equals",
+        "field_type", "sql_contains"}
+    assert {m["code"] for m in methods if m["kind"] == "ui"} == {
+        "assert_text", "assert_element_exist", "assert_url",
+        "assert_title", "assert_alert_text"}
+    sql_m = next(m for m in methods if m["code"] == "sql_contains")
+    assert sql_m["operator"] == "sql_contains"
+    assert [p["key"] for p in sql_m["params"]] == ["sql", "expected"]
+    # 用例引用：接口 code 断言 + UI assert_text 步
+    client.post("/api/cases/api/create", json={
+        "project_id": pid,
+        "fields": {"feature": "登录", "story": "登录", "title": "正常登录",
+                   "method": "post", "path": "/auth/login", "is_true": True,
+                   "check": "{'code': 200, 'status_code': 200}",
+                   "sql_check": "select name from store",
+                   "sql_expected": "测试仓库"}})
+    _ui_case(client, keyword="assert_text")
+    code_m = next(m for m in methods if m["code"] == "code")
+    detail = client.get(f"/api/assertion-methods/{code_m['id']}").json()
+    assert detail["impact"]["total_cases"] == 1
+    assert detail["impact"]["refs"][0]["title"] == "正常登录"
+    assert detail["impact"]["refs"][0]["case_uid"]
+    # 删除被引用方式：先 409 带影响清单，确认后删并可恢复
+    r = client.request("delete", f"/api/assertion-methods/{code_m['id']}", json_body={})
+    assert r.status_code == 409 and r.json()["impact"]["tier"] == "full"
+    r = client.request("delete", f"/api/assertion-methods/{code_m['id']}",
+                       json_body={"confirm": True})
+    assert r.status_code == 200 and r.json()["backup"]["method"]["code"] == "code"
+    r = client.post("/api/assertion-methods/restore",
+                    json={"project_id": pid, "backup": r.json()["backup"]})
+    assert r.status_code == 200 and r.json()["code"] == "code"
+    # UI 方式引用步号
+    text_m = next(m for m in methods if m["code"] == "assert_text")
+    detail = client.get(f"/api/assertion-methods/{text_m['id']}").json()
+    assert detail["impact"]["refs"][0]["steps"] == [1]
+    # 新增自定义方式 + 停用后 enabled 筛选不出 + 重复 code 409
+    created = client.post("/api/assertion-methods", json={
+        "project_id": pid, "name": "msg 等于", "code": "msg", "kind": "api",
+        "operator": "equals", "description": "响应 msg 等于期望",
+        "params": [{"key": "value", "label": "期望 msg",
+                    "placeholder": "success", "required": True}]})
+    assert created.status_code == 200, created.text
+    dup = client.post("/api/assertion-methods", json={
+        "project_id": pid, "name": "重复", "code": "msg", "kind": "api",
+        "operator": "equals", "params": []})
+    assert dup.status_code == 409
+    mid = created.json()["id"]
+    client.put(f"/api/assertion-methods/{mid}", json={
+        "project_id": pid, "name": "msg 等于", "code": "msg", "kind": "api",
+        "operator": "equals", "enabled": False,
+        "params": [{"key": "value", "label": "期望 msg", "required": True}]})
+    enabled = client.get(
+        f"/api/assertion-methods?project_id={pid}&kind=api&enabled=1").json()
+    assert "msg" not in {m["code"] for m in enabled["methods"]}
+    # 只读不能改方式
+    ro_user, ro_client = make_user("ro_methods", role="readonly")
+    ProjectMember.objects.create(project_id=pid, user=ro_user, role="readonly")
+    assert ro_client.post("/api/assertion-methods", json={
+        "project_id": pid, "name": "x", "code": "x", "kind": "api",
+        "operator": "equals", "params": []}).status_code == 403
+
+
+def test_sql_contains_method_row_assembles_to_sql_assertion():
+    fields = assemble_easy({}, {"assertions": [
+        {"type": "code", "operator": "equals", "value": "200"},
+        {"type": "sql_contains", "operator": "sql_contains",
+         "sql": "select name from store", "expected": "测试仓库"}],
+        "sql_assertions": []})
+    assert ast.literal_eval(fields["check"]) == {"code": 200}
+    assert fields["sql_check"] == "select name from store"
+    assert fields["sql_expected"] == "测试仓库"
+    # 自定义方式 equals 组装为 check 字典，runner 通用比对
+    fields = assemble_easy({}, {"assertions": [
+        {"type": "msg", "operator": "equals", "value": "success"}]})
+    assert ast.literal_eval(fields["check"]) == {"msg": "success"}

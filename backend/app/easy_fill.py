@@ -91,7 +91,9 @@ def assemble_assertions(rows):
     """断言行 -> (check, expected)。单字段等值保持单字段写法，其余多重字典。"""
     rows = [r for r in (rows or []) if str((r or {}).get("value") or "") != ""
             or (r or {}).get("type") == "contains"]
-    rows = [r for r in rows if str(r.get("value") or "").strip() != ""]
+    rows = [r for r in rows if str(r.get("value") or "").strip() != ""
+            or (r or {}).get("type") == "sql_contains"]
+    rows = [r for r in rows if r.get("type") != "sql_contains"]
     if not rows:
         return "", ""
     if len(rows) == 1 and rows[0].get("type") == "field_equals":
@@ -116,6 +118,16 @@ def assemble_assertions(rows):
         elif typ == "field_equals":
             # 多重字典不支持任意字段等值：退化为包含校验并保留字段名信息
             contains.append(str(value))
+        elif r.get("operator") == "contains":
+            contains.append(str(value))
+        elif r.get("operator") == "less_than":
+            out["time"] = int(value)
+        elif r.get("operator") == "type":
+            types.append({"check_name": str(r.get("field") or typ),
+                          "check_type": str(value or "str"), "index": 0})
+        elif typ:
+            # 自定义断言方式（equals）：check 字典记 {编码: 期望}，runner 通用比对
+            out[str(typ)] = _coerce(value)
     if contains:
         out["str"] = tuple(contains)
     if types:
@@ -238,9 +250,13 @@ def assemble_easy(fields, easy):
         out["check"], out["expected"] = assemble_assertions(easy.get("assertions"))
     if "extracts" in easy:
         out.update(assemble_extracts(easy.get("extracts")))
-    if "sql_assertions" in easy:
-        out["sql_check"], out["sql_expected"] = assemble_sql_assertions(
-            easy.get("sql_assertions"))
+    if "sql_assertions" in easy or "assertions" in easy:
+        sql_rows = list(easy.get("sql_assertions") or [])
+        for r in easy.get("assertions") or []:
+            if (r or {}).get("type") == "sql_contains" and str(r.get("sql") or "").strip():
+                sql_rows.append({"sql": r.get("sql"), "expected": r.get("expected", "")})
+        if "sql_assertions" in easy or sql_rows:
+            out["sql_check"], out["sql_expected"] = assemble_sql_assertions(sql_rows)
     if "files" in easy:
         out["files"] = assemble_files(easy.get("files"))
     return out

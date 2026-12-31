@@ -172,3 +172,40 @@ tr.drag-over td:last-child{border-right:2px dashed var(--acc)}
 .distrow.clickcard:hover{background:var(--soft);transform:none;box-shadow:none}
 .assertsplit>div.clickcard{border-radius:12px;padding:10px;margin:-10px}
 .assertsplit>div.clickcard:hover{background:var(--soft);transform:none;box-shadow:none}
+
+/* 模块/场景输入搜索下拉 combobox */
+.combo{position:relative}
+.combo input{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px}
+.combolist{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:30;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,.14);padding:4px;max-height:240px;overflow:auto}
+.comboitem{display:block;width:100%;text-align:left;padding:8px 10px;border-radius:8px;font-size:13.5px}
+.comboitem.on,.comboitem:hover{background:var(--soft)}
+.comboitem.new{color:var(--acc);font-weight:600}
+.comboempty{padding:9px 10px;color:var(--mut);font-size:12.5px}
+
+/* 只读/禁用控件：光标不定位、不可聚焦选改 */
+input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disabled{cursor:default;caret-color:transparent;user-select:none;-webkit-user-select:none;background:var(--soft);color:var(--mut)}
+.readonlymode .field input:not(.search),.readonlymode .field select,.readonlymode .field textarea,
+.readonlymode .kvrow input,.readonlymode .kvrow select,
+.readonlymode .c2form input,.readonlymode .c2form select,.readonlymode .c2form textarea,
+.readonlymode .extractrow input,.readonlymode .extractrow select,.readonlymode .combo input{
+  cursor:default;caret-color:transparent;user-select:none;-webkit-user-select:none}
+.readonlymode .search,.readonlymode .envsel{cursor:auto;caret-color:auto;user-select:text;-webkit-user-select:text}
+
+/* 首页卡片与系统风格统一：白/深灰底 + 柔和图标底 + 细边框，颜色只作小面积点缀 */
+.stat{border:1px solid var(--line);box-shadow:0 1px 4px rgba(0,0,0,.05)}
+.stat.blue,.stat.purple,.stat.green,.stat.orange,.stat.teal,.stat.pink{border-top:1px solid var(--line)}
+.stat .n,.stat.blue .n,.stat.purple .n,.stat.green .n,.stat.orange .n,.stat.teal .n,.stat.pink .n,
+.dark .stat.blue .n,.dark .stat.purple .n,.dark .stat.green .n,.dark .stat.orange .n,
+.dark .stat.teal .n,.dark .stat.pink .n{color:var(--ink)}
+.card.api,.card.ui{border:1px solid var(--line);border-top:1px solid var(--line)}
+.card.api h3,.card.ui h3,.dark .card.api h3,.dark .card.ui h3{color:var(--ink)}
+.card.api h3::before,.card.ui h3::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:1px}
+.card.api h3::before{background:#5e9be6}
+.card.ui h3::before{background:#a678e8}
+.distbar{height:8px}
+.distbar.api i{background:#8fb8ec}
+.distbar.ui i{background:#c4a6ef}
+.dark .distbar.api i{background:#3d6ea8}
+.dark .distbar.ui i{background:#6d4fa3}
+.assertsplit .num{color:var(--ink)}
+.clickcard:hover{transform:none;box-shadow:0 4px 14px rgba(0,0,0,.08)}

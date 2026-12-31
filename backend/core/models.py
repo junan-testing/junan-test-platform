@@ -290,8 +290,32 @@ class Keyword(models.Model):
         ordering = ["sort_order", "id"]
 
 
+class AssertionMethod(models.Model):
+    """断言方式：单个怎么断（名称/适用接口UI/运算符/参数定义/说明/启用）。
+
+    code 是填写与执行用的类型键（如 status_code/assert_text），
+    params 定义要填的参数 [{key,label,placeholder,required}]，
+    填写断言时下拉选方式、按参数定义出输入框。
+    """
+    project = models.ForeignKey(Project, on_delete=models.CASCADE,
+                                related_name="assertion_methods")
+    code = models.CharField(max_length=80)
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=10, default="api")  # api/ui
+    operator = models.CharField(max_length=30, default="equals")
+    params = models.JSONField(default=list)
+    description = models.CharField(max_length=500, default="", blank=True)
+    enabled = models.BooleanField(default=True)
+    sort_order = models.IntegerField(default=0)
+
+    class Meta:
+        db_table = "assertion_methods"
+        ordering = ["sort_order", "id"]
+        unique_together = [("project", "kind", "code")]
+
+
 class AssertionTemplate(models.Model):
-    """断言模板：多行多重断言组合，用例填写时一键套用（套用后脱钩）。"""
+    """多重断言组合：多条断言方式组合成一组，套用到用例再微调（套用后脱钩）。"""
     project = models.ForeignKey(Project, on_delete=models.CASCADE,
                                 related_name="assertion_templates")
     name = models.CharField(max_length=120)

@@ -97,6 +97,11 @@ def assert_case(case, resp_json, status_code, elapsed_ms):
         for s in parsed.get("str", []) if isinstance(parsed.get("str"), (list, tuple)) else [parsed.get("str")]:
             if s and s not in json.dumps(resp_json, ensure_ascii=False):
                 failures.append(f"响应不包含: {s}")
+        for key, want in parsed.items():
+            if key in ("status_code", "code", "time", "str", "type"):
+                continue
+            if lookup(resp_json, key) != want:
+                failures.append(f"{key} 实际 {lookup(resp_json, key)!r} != 预期 {want!r}")
         for t in parsed.get("type", []) if isinstance(parsed.get("type"), (list, tuple)) else []:
             if not isinstance(t, dict): continue
             want = TYPE_MAP.get(str(t.get("check_type")))

@@ -1,4 +1,4 @@
-"""数据资产 API：关键字 / 断言模板 / 用例模板增删改查 + 引用影响。
+"""数据资产 API：关键字 / 断言方式 / 多重断言组合 / 用例模板增删改查 + 引用影响。
 
 关键字不分内置/自定义：预置 33 个按项目懒初始化后与新增的一视同仁。
 删除/改名前查引用，提示受影响用例编号+名称+步号；影响分级
@@ -13,24 +13,79 @@ import json
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
-from app.easy_fill import parse_easy
+from app.easy_fill import parse_assertions, parse_easy, parse_sql_assertions
 from app.excel_io import KEYWORD_INFO
 
-from .models import (ApiCase, AssertionTemplate, CaseTemplate, Keyword,
-                     OperationLog, UiCase)
+from .models import (ApiCase, AssertionMethod, AssertionTemplate, CaseTemplate,
+                     Keyword, OperationLog, UiCase)
 from .views import actor_of, body_of, err, int_param, op_log, resolve_project
 
 CATEGORIES = ("操作", "断言", "业务")
 
+# 断言方式预置：①单个怎么断；多重断言组合在 AssertionTemplate（②组合套用）
+ASSERTION_METHOD_PRESETS = [
+    # code, name, kind, operator, params, description
+    ("status_code", "状态码等于", "api", "equals",
+     [{"key": "value", "label": "期望状态码", "placeholder": "200", "required": True}],
+     "HTTP 状态码等于期望值"),
+    ("code", "code 等于", "api", "equals",
+     [{"key": "value", "label": "期望 code", "placeholder": "200", "required": True}],
+     "响应业务 code 等于期望值"),
+    ("contains", "响应包含", "api", "contains",
+     [{"key": "value", "label": "期望包含的文字", "placeholder": "success", "required": True}],
+     "响应内容包含期望文字"),
+    ("time", "耗时小于", "api", "less_than",
+     [{"key": "value", "label": "耗时上限(ms)", "placeholder": "1000", "required": True}],
+     "请求耗时小于上限毫秒"),
+    ("field_equals", "字段等于", "api", "equals",
+     [{"key": "field", "label": "字段名", "placeholder": "如 name", "required": True},
+      {"key": "value", "label": "期望值", "placeholder": "期望值", "required": True}],
+     "响应字段等于期望值"),
+    ("field_type", "字段类型", "api", "type",
+     [{"key": "field", "label": "字段名", "placeholder": "如 name", "required": True},
+      {"key": "value", "label": "期望类型", "placeholder": "str/int/list/dict/bool/float", "required": True}],
+     "响应字段类型符合期望"),
+    ("sql_contains", "SQL 包含", "api", "sql_contains",
+     [{"key": "sql", "label": "SQL 查询", "placeholder": "select name from ...", "required": True},
+      {"key": "expected", "label": "期望包含", "placeholder": "期望包含的值", "required": True}],
+     "执行 SQL 查库，结果包含期望值"),
+    ("assert_text", "文本断言", "ui", "contains",
+     [{"key": "by", "label": "定位方式 by", "placeholder": "xpath", "required": True},
+      {"key": "element", "label": "元素信息", "placeholder": "如 //*[contains(text(),'保存成功')]", "required": True},
+      {"key": "value", "label": "期望包含的文字", "placeholder": "保存成功", "required": True}],
+     "元素文本包含期望文字"),
+    ("assert_element_exist", "元素存在", "ui", "exists",
+     [{"key": "by", "label": "定位方式 by", "placeholder": "xpath", "required": True},
+      {"key": "element", "label": "元素信息", "placeholder": "元素定位", "required": True}],
+     "页面元素存在"),
+    ("assert_url", "URL 断言", "ui", "contains",
+     [{"key": "value", "label": "期望包含的 URL 片段", "placeholder": "/home", "required": True}],
+     "当前 URL 包含期望片段"),
+    ("assert_title", "标题断言", "ui", "contains",
+     [{"key": "value", "label": "期望包含的标题", "placeholder": "首页", "required": True}],
+     "页面标题包含期望文字"),
+    ("assert_alert_text", "弹窗文本", "ui", "contains",
+     [{"key": "value", "label": "期望包含的文字", "placeholder": "确定", "required": True}],
+     "弹窗文字包含期望文字"),
+]
+OPERATORS = ("equals", "contains", "less_than", "type", "exists", "sql_contains")
+
 
 def ensure_presets(project):
-    """预置关键字/断言模板/用例模板懒初始化（每项目一次，可改可删）。"""
+    """预置关键字/断言方式/多重断言组合/用例模板懒初始化（每项目一次，可改可删）。"""
     if not Keyword.objects.filter(project=project).exists():
         Keyword.objects.bulk_create([
             Keyword(project=project, name=name,
                     category="操作" if group == "基础" else group,
                     description=desc, sort_order=i)
             for i, (name, (group, desc)) in enumerate(KEYWORD_INFO.items())])
+    if not AssertionMethod.objects.filter(project=project).exists():
+        AssertionMethod.objects.bulk_create([
+            AssertionMethod(project=project, code=code, name=name, kind=kind,
+                            operator=operator, params=params,
+                            description=desc, sort_order=i)
+            for i, (code, name, kind, operator, params, desc)
+            in enumerate(ASSERTION_METHOD_PRESETS)])
     if not AssertionTemplate.objects.filter(project=project).exists():
         AssertionTemplate.objects.bulk_create([
             AssertionTemplate(
@@ -367,7 +422,223 @@ def known_keywords(project):
                .values_list("name", flat=True))
 
 
-# --- 断言模板 / 用例模板（同构 CRUD） ---------------------------------------------
+# --- 断言方式（①单个怎么断） -----------------------------------------------------
+def assertion_method_out(m, refs=None):
+    out = {"id": m.id, "project_id": m.project_id, "code": m.code,
+           "name": m.name, "kind": m.kind, "operator": m.operator,
+           "params": m.params or [], "description": m.description or "",
+           "enabled": m.enabled, "sort_order": m.sort_order}
+    if refs is not None:
+        out["ref_case_count"] = len(refs)
+        out["ref_step_count"] = sum(len(r["steps"]) for r in refs)
+    return out
+
+
+def assertion_method_refs(project, method):
+    """哪些用例的断言在用这个方式：接口查断言行/SQL断言，UI 查断言步。"""
+    refs = []
+    if method.kind == "api":
+        for case in ApiCase.objects.filter(project=project).order_by("row_order", "id"):
+            rows = parse_assertions(case.fields or {})
+            hits = [i + 1 for i, r in enumerate(rows) if r.get("type") == method.code]
+            if method.code == "sql_contains":
+                hits += [len(rows) + i + 1 for i, _ in
+                         enumerate(parse_sql_assertions(case.fields or {}))]
+            if hits:
+                f = case.fields or {}
+                refs.append({"case_id": case.id, "case_uid": case.case_uid,
+                             "title": f.get("title") or case.case_uid,
+                             "feature": f.get("feature") or "",
+                             "sheet": case.sheet, "steps": hits})
+    else:
+        for case in (UiCase.objects.filter(project=project)
+                     .prefetch_related("steps").order_by("sheet", "row_order", "id")):
+            hits = [s.fields.get("step_num") or (i + 1)
+                    for i, s in enumerate(case.steps.all())
+                    if (s.fields or {}).get("keyword") == method.code]
+            if hits:
+                f = case.fields or {}
+                refs.append({"case_id": case.id, "case_uid": case.case_uid,
+                             "title": f.get("title") or case.case_uid,
+                             "feature": f.get("feature") or "",
+                             "sheet": case.sheet, "steps": hits})
+    return refs
+
+
+def _validate_assertion_method(data, project, exclude_id=None):
+    name = str(data.get("name") or "").strip()
+    code = str(data.get("code") or "").strip()
+    kind = data.get("kind") if data.get("kind") in ("api", "ui") else ""
+    if not name:
+        return None, err("断言方式名称不能为空", 422)
+    if not code:
+        return None, err("断言方式编码 code 不能为空", 422)
+    if not kind:
+        return None, err("适用范围只能是 api/ui", 422)
+    if data.get("operator") not in OPERATORS:
+        return None, err(f"运算符只能是 {'/'.join(OPERATORS)}", 422)
+    params = data.get("params") or []
+    if not isinstance(params, list) or any(
+            not isinstance(x, dict) or not str(x.get("key") or "").strip()
+            or not str(x.get("label") or "").strip() for x in params):
+        return None, err("参数定义应为 [{key,label,placeholder,required}]", 422)
+    qs = AssertionMethod.objects.filter(project=project, kind=kind, code=code)
+    if exclude_id:
+        qs = qs.exclude(id=exclude_id)
+    if qs.exists():
+        return None, err(f"{'接口' if kind == 'api' else 'UI'}断言方式 {code} 已存在", 409)
+    return (name, code, kind), None
+
+
+def _apply_assertion_method(m, data, parsed):
+    m.name, m.code, m.kind = parsed
+    m.operator = data["operator"]
+    m.params = data.get("params") or []
+    m.description = data.get("description") or ""
+    m.enabled = bool(data.get("enabled", True))
+
+
+@csrf_exempt
+def assertion_methods_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+        if denied:
+            return denied
+        ensure_presets(p)
+        qs = AssertionMethod.objects.filter(project=p)
+        kind = request.GET.get("kind") or ""
+        if kind:
+            qs = qs.filter(kind=kind)
+        if request.GET.get("enabled") == "1":
+            qs = qs.filter(enabled=True)
+        q = (request.GET.get("q") or "").strip()
+        out = [assertion_method_out(m, assertion_method_refs(p, m)) for m in qs
+               if not q or q in m.name or q in m.code or q in (m.description or "")]
+        return JsonResponse({"total": len(out), "methods": out})
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        ensure_presets(p)
+        parsed, bad = _validate_assertion_method(data, p)
+        if bad:
+            return bad
+        m = AssertionMethod(project=p,
+                            sort_order=AssertionMethod.objects.filter(project=p).count())
+        _apply_assertion_method(m, data, parsed)
+        m.save()
+        op_log(p.id, "assertion_method", m.id, m.name, "create",
+               actor=actor_of(request))
+        return JsonResponse(assertion_method_out(m, []))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def assertion_method_detail(request, method_id):
+    m = AssertionMethod.objects.filter(id=method_id).first()
+    if not m:
+        return err("断言方式不存在", 404)
+    if request.method == "GET":
+        _, denied = resolve_project(request, m.project_id, level=1)
+        if denied:
+            return denied
+        refs = assertion_method_refs(m.project, m)
+        return JsonResponse({**assertion_method_out(m, refs),
+                             "impact": impact_payload(refs)})
+    _, denied = resolve_project(request, m.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        parsed, bad = _validate_assertion_method(data, m.project, exclude_id=m.id)
+        if bad:
+            return bad
+        refs = assertion_method_refs(m.project, m)
+        renamed = parsed[1] != m.code or parsed[2] != m.kind
+        if renamed and refs and not data.get("confirm_rename"):
+            return JsonResponse(
+                {"detail": f"改编码/适用范围会影响 {len(refs)} 条用例，请确认",
+                 "impact": impact_payload(refs)}, status=409)
+        _apply_assertion_method(m, data, parsed)
+        m.save()
+        op_log(m.project_id, "assertion_method", m.id, m.name, "update",
+               actor=actor_of(request))
+        return JsonResponse(assertion_method_out(
+            m, assertion_method_refs(m.project, m)))
+    if request.method == "DELETE":
+        refs = assertion_method_refs(m.project, m)
+        data = body_of(request)
+        if refs and not data.get("confirm"):
+            return JsonResponse(
+                {"detail": f"断言方式「{m.name}」被 {len(refs)} 条用例的断言引用，"
+                           "删除后这些断言无法再选此方式，请确认影响清单",
+                 "impact": impact_payload(refs)}, status=409)
+        if len(refs) > 50 and not data.get("viewed_impact"):
+            return JsonResponse(
+                {"detail": "影响超过 50 条用例，请先查看影响清单再删除",
+                 "impact": impact_payload(refs)}, status=409)
+        backup = {"method": assertion_method_out(m), "refs": refs}
+        op_log(m.project_id, "assertion_method", m.id, m.name, "delete",
+               detail=json.dumps(backup, ensure_ascii=False)[:1000],
+               actor=actor_of(request))
+        OperationLog.objects.create(
+            project_id=m.project_id, entity_type="assertion_method_backup",
+            entity_id=str(m.id), entity_name=m.name, action="backup",
+            detail=json.dumps(backup, ensure_ascii=False),
+            actor=actor_of(request))
+        m.delete()
+        return JsonResponse({"ok": True, "impact": impact_payload(refs),
+                             "backup": backup})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def assertion_method_impact(request, method_id):
+    m = AssertionMethod.objects.filter(id=method_id).first()
+    if not m:
+        return err("断言方式不存在", 404)
+    _, denied = resolve_project(request, m.project_id, level=1)
+    if denied:
+        return denied
+    refs = assertion_method_refs(m.project, m)
+    if request.GET.get("export") == "csv":
+        return _refs_csv(refs, f"assertion_method_{m.code}_impact.csv")
+    return JsonResponse({"method": m.name, "code": m.code,
+                         "impact": impact_payload(refs),
+                         **_page_refs(refs, request)})
+
+
+@csrf_exempt
+def assertion_method_restore(request):
+    data = body_of(request)
+    backup = data.get("backup") or {}
+    definition = backup.get("method") or {}
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    if not definition.get("code"):
+        log = (OperationLog.objects.filter(
+            project_id=p.id, entity_type="assertion_method_backup")
+            .order_by("-id").first())
+        if not log:
+            return err("没有可恢复的断言方式备份", 404)
+        definition = (json.loads(log.detail) or {}).get("method") or {}
+    if AssertionMethod.objects.filter(
+            project=p, kind=definition.get("kind") or "api",
+            code=definition["code"]).exists():
+        return err(f"断言方式 {definition['code']} 已存在，无需恢复", 409)
+    m = AssertionMethod(project=p, sort_order=definition.get("sort_order") or 0)
+    _apply_assertion_method(m, definition, (definition.get("name") or definition["code"],
+                                            definition["code"],
+                                            definition.get("kind") or "api"))
+    m.save()
+    op_log(p.id, "assertion_method", m.id, m.name, "restore",
+           actor=actor_of(request))
+    return JsonResponse(assertion_method_out(m, assertion_method_refs(p, m)))
+
+
+# --- 多重断言组合 / 用例模板（同构 CRUD） ---------------------------------------------
 def _template_refs(template):
     return [{"case_id": c.get("case_id"), "case_uid": c.get("case_uid", ""),
              "title": c.get("title", ""), "feature": c.get("feature", ""),
