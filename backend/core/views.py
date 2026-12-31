@@ -821,6 +821,8 @@ def update_ui_case(request, case_id):
 
 # --- Excel 表格视图逐行保存 ---------------------------------------------------
 API_SIMPLE = ("feature", "story", "order", "title", "method", "path",
+              "headers", "params", "data", "json", "files", "check", "expected",
+              "sql_check", "sql_expected", "jsonExData", "sqlExData", "reExData",
               "reruns", "is_mock", "is_true")
 UI_SIMPLE = ("feature", "story", "title", "is_true")
 STEP_SIMPLE = ("step_name", "keyword", "by", "value", "data", "index")
@@ -830,7 +832,7 @@ STEP_SIMPLE = ("step_name", "keyword", "by", "value", "data", "index")
 def sheet_save_cases(request, kind):
     """表格视图保存：逐行校验，好行先存、错行标红返回；版本号防并发覆盖。
 
-    只收简单字段，复杂字段（断言/提取/请求头）在用例第③步改。
+    简单字段点格改、复杂字段贴格提示填，均在此保存（编号 id 不可改）。
     UI 步骤删行传 deleted_step_ids，保存后步号自动重排。
     """
     if kind not in ("api", "ui"):

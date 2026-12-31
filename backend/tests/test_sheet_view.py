@@ -148,3 +148,19 @@ def test_sheet_save_readonly_denied(client):
                   "fields": {"title": "越权改"}}]})
     assert r.status_code in (401, 403)
     assert client.get("/api/cases/api").json()[0]["fields"]["title"] == "原标题"
+
+
+def test_sheet_save_complex_fields(client):
+    """点格编辑复杂字段（断言/提取/请求头）贴格填写后保存，编号不可改。"""
+    a = _api_case(client, "复杂字段")
+    r = client.post("/api/cases/api/sheet-save", json={"rows": [
+        {"id": a["id"], "version": a["version"], "fields": {
+            "id": "hacked_0001", "check": "code", "expected": "200",
+            "jsonExData": "{'token': '$.data.token'}",
+            "headers": "{'Authorization': 'Bearer {{token}}'}"}}]})
+    assert r.status_code == 200, r.text
+    saved = r.json()["saved"][0]
+    assert saved["fields"]["check"] == "code"
+    assert saved["fields"]["expected"] == "200"
+    assert "token" in saved["fields"]["jsonExData"]
+    assert saved["fields"]["id"] == a["case_uid"]

@@ -798,8 +798,8 @@ function sheetColsInit(kind: string) {
   return [...SHEET_DEFAULT[kind]]
 }
 const caseView = ref<AnyObj>({
-  api: localStorage.getItem('tp_case_view_api') || 'list',
-  ui: localStorage.getItem('tp_case_view_ui') || 'list' })
+  api: localStorage.getItem('tp_case_view_api') || 'sheet',
+  ui: localStorage.getItem('tp_case_view_ui') || 'sheet' })
 const sheetCols = ref<AnyObj>({ api: sheetColsInit('api'), ui: sheetColsInit('ui') })
 const sheetEdits = ref<AnyObj>({})      // key -> 新值（改黄）
 const sheetErrors = ref<AnyObj>({})     // key -> 错误信息（标红）
@@ -859,8 +859,6 @@ async function saveSheetDraft(kind: string) {
 const sheetEditing = ref<string>('')
 const sheetEditValue = ref<any>('')
 const sheetUndo = ref<AnyObj | null>(null)
-const sheetDesktop = ref(localStorage.getItem('tp_sheet_desktop') === '1')
-function saveSheetDesktop() { localStorage.setItem('tp_sheet_desktop', sheetDesktop.value ? '1' : '0') }
 function setCaseView(kind: string, v: string) {
   caseView.value[kind] = v
   localStorage.setItem(`tp_case_view_${kind}`, v)
@@ -871,7 +869,7 @@ function toggleSheetCol(kind: string, field: string, on: boolean) {
   localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
 }
 function visibleCols(kind: string) {
-  return SHEET_COLS[kind].filter((c: any[]) => sheetCols.value[kind].includes(c[0]))
+  return SHEET_COLS[kind].filter((c: any[]) => c[0] === 'id' || sheetCols.value[kind].includes(c[0]))
 }
 function sheetKey(kind: string, caseId: number, field: string, stepId?: number) {
   return stepId ? `${kind}:${caseId}:s${stepId}:${field}` : `${kind}:${caseId}:${field}`
@@ -895,30 +893,34 @@ function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, ste
   return text.length > 42 ? text.slice(0, 42) + '…' : text
 }
 function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
+  const cur = sheetVal(kind, c, col[0], step)
   sheetCell.value = { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
-    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx }
+    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx,
+    value: cur === null || cur === undefined ? '' : (typeof cur === 'object' ? JSON.stringify(cur) : String(cur)) }
+  // 点已有单元格直接编辑：简单字段进编辑态，复杂字段在贴格提示里填
+  if (col[2] && canWrite.value) {
+    const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
+    sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
+    sheetEditValue.value = cur ?? ''
+  }
   sheetHintOpen.value = true
   sheetHintFlash.value = true
   // 借鉴 Excel 数据验证「输入信息」：小浮层贴在选中格下方，靠边自动翻转/收进视口
   const td = (ev?.currentTarget as HTMLElement) || null
   if (td) {
     const r = td.getBoundingClientRect()
-    const w = 264, h = 190
+    const w = 280, h = 250
     let left = Math.min(r.left, window.innerWidth - w - 12)
     left = Math.max(12, left)
-    let top = r.bottom + 6
-    if (top + h > window.innerHeight) top = Math.max(12, r.top - h - 6)
+    // 贴格下方，不挡编辑格；下方放不下翻到格上方，左右收进视口
+    let top = r.bottom + 8
+    if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 8)
     sheetHintPos.value = { top, left }
   }
 }
 async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
   sheetSelect(kind, c, col, step, stepIdx, ev)
-  if (!col[2]) {
-    // 复杂字段/编号：跳回用例编辑第③步（UI 跳步骤步）
-    if (kind === 'api') { await editApi(c); wizardStep.value = 3 }
-    else { editUi(c); wizardStep.value = 2 }
-    return
-  }
+  if (!col[2]) return  // 复杂字段在贴格提示里填，编号不可改
   if (!canWrite.value) { message.value = '当前账号只能查看，不能改表格'; return }
   const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
   sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
@@ -1081,6 +1083,14 @@ function sheetPickValue(v: string) {
   sheetEditValue.value = v
   sheetCommit(cell.kind, c, col,
     cell.stepId ? c.steps?.find((s: AnyObj) => s.id === cell.stepId) : undefined)
+}
+
+function sheetCommitComplex() {
+  const cell = sheetCell.value
+  if (!cell || cell.simple || cell.field === 'id' || !canWrite.value) return
+  sheetEdits.value = { ...sheetEdits.value,
+    [sheetKey(cell.kind, cell.caseId, cell.field)]: cell.value }
+  message.value = '已改（黄色待保存），点保存提交'
 }
 
 const latest = computed(() => dash.value.latest_run)
@@ -1528,15 +1538,26 @@ function blankEasy(): AnyObj {
 }
 const easy = ref<AnyObj>(blankEasy())
 // 断言方式下拉数据来自后端，下拉只出启用方式；断言在单个用例第③步配
+const HUMAN_ASSERT: AnyObj = { status_code: '返回状态是', code: '返回码是',
+  contains: '返回包含文字', time: '返回要快于（毫秒）', field_equals: '字段是',
+  field_type: '字段类型是', sql_contains: '数据库里有',
+  assert_text: '页面有这段文字', assert_element_exist: '页面有这个元素',
+  assert_url: '网址包含', assert_title: '页面标题包含', assert_alert_text: '弹窗写着' }
+const HUMAN_PARAM: AnyObj = { '期望状态码': '填数字，如 200', '期望 code': '填数字，如 200',
+  '期望包含的文字': '要看到的文字', '耗时上限(ms)': '最多等几毫秒', '字段名': '哪个字段',
+  '期望值': '应该是', '期望类型': '应该是哪种', 'SQL 查询': '查数据库的话',
+  '期望包含': '查到什么算对', '定位方式 by': '怎么找元素', '元素信息': '找哪个元素',
+  '期望包含的 URL 片段': '网址里要有', '期望包含的标题': '标题里要有' }
 const methodOptions = (kind: string, current = '') => assertionMethods.value
   .filter(m => m.kind === kind && (m.enabled || m.code === current))
-  .map(m => ({ id: m.id, value: m.code, label: m.name, operator: m.operator,
-               enabled: m.enabled, params: m.params || [], description: m.description }))
+  .map(m => ({ id: m.id, value: m.code, label: HUMAN_ASSERT[m.code] || m.name, operator: m.operator,
+               enabled: m.enabled, description: m.description,
+               params: (m.params || []).map((x: AnyObj) => ({ ...x, label: HUMAN_PARAM[x.label] || x.label })) }))
 const ASSERT_TYPES = computed(() => methodOptions('api'))
 const EXTRACT_TYPES = [
-  { value: 'jsonpath', label: 'JSONPath', title: 'JSONPath 表达式', ph: '如 data.token' },
-  { value: 'regex', label: '正则', title: '正则表达式', ph: "如 'id': '(.*?)'" },
-  { value: 'sql', label: 'SQL', title: 'SQL 查询', ph: '如 select id from ...' },
+  { value: 'jsonpath', label: '从返回里取', title: '取哪个字段（点选或填字段名）', ph: '如 token' },
+  { value: 'regex', label: '从文字里找', title: '要找的文字样子（高级）', ph: '如 id 后面的数字' },
+  { value: 'sql', label: '查数据库取', title: '查数据库的话', ph: '如 select id from ...' },
 ]
 function assertMeta(t: string) {
   return methodOptions('api', t).find(x => x.value === t) ||
@@ -2359,14 +2380,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
         <button class="chip" :class="{ on: caseView.api === 'sheet' }" @click="setCaseView('api', 'sheet')">表格视图</button>
+        <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
         <template v-if="caseView.api === 'sheet'">
           <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button>
           <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api')" @click="saveSheet('api')">保存（{{ sheetDirtyCount('api') }} 处修改）</button>
           <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
-          <label class="mut"><input type="checkbox" v-model="sheetDesktop"
-            @change="saveSheetDesktop"> 电脑版预览</label>
           <details class="colpick"><summary class="chip">显示列</summary>
             <div class="colpickbox">
               <label v-for="col in SHEET_COLS.api" :key="col[0]">
@@ -2374,10 +2393,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
                 {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
             </div></details>
-          <span class="mut">双击简单字段直接改（改黄），复杂字段双击跳第③步；点单元格看格旁提示。</span>
+          <span class="mut">点单元格直接改（改黄后保存）；复杂字段在格旁提示里填。</span>
         </template>
       </div>
-      <div v-if="caseView.api === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
+      <div v-if="caseView.api === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('api', $event)">
         <div class="card sheetcard"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]">{{ col[1] }}</th></tr>
@@ -2414,7 +2433,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <input v-else-if="col[2]" v-model="sheetDraft.api.fields[col[0]]"
                 :list="col[0] === 'feature' ? 'api-feature-list' : undefined"
                 :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
-                @input="col[0] === 'feature' && onDraftFeature('api')">
+                @input="col[0] === 'feature' && onDraftFeature('api')" @change="col[0] === 'feature' && refreshDraftPreview('api')">
               <span v-else class="mut">保存后补</span>
             </td>
           </tr>
@@ -2431,9 +2450,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <aside v-if="sheetHintOpen && sheetCell?.kind === 'api'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
           <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去第③步改' }}</p>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
           <p>{{ guideEntry('api', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetCell.field)?.example || '—' }}</span></p>
+          <div v-if="!sheetCell.simple && sheetCell.field !== 'id'">
+            <textarea class="mono" rows="4" v-model="sheetCell.value" style="width:100%"
+              :placeholder="'按举例格式填'"></textarea>
+            <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
+          </div>
           <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
             <span class="mut">点选填入：</span>
             <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
@@ -2474,21 +2498,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <option :value="10">10</option><option :value="20">20</option>
           <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingApi">
-        <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新建接口用例' }} · {{ editingApi.fields.title || '未命名' }}
+        <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新建接口用例' }} · 选模块生成编号，一页填完保存
           <button class="chip" style="float:right" @click="advancedMode = !advancedMode">
             {{ advancedMode ? '傻瓜模式' : '高级模式' }}</button></div>
-        <div class="wizardsteps" v-if="!advancedMode">
-          <button :class="{ on: wizardStep === 1 }" @click="wizardStep = 1">① 基本信息</button>
-          <button :class="{ on: wizardStep === 2 }" @click="wizardStep = 2">② 请求</button>
-          <button :class="{ on: wizardStep === 3 }" @click="wizardStep = 3">③ 断言与提取（可跳过）</button>
-        </div>
-        <div class="toolbar" v-if="!advancedMode && wizardStep === 1 && !editingApi.id">
+        <div class="toolbar" v-if="!advancedMode && !editingApi.id">
           <span class="mut">套用模板：</span>
           <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'api')" :key="t.id"
             :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
           <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'api').length">暂无模板，去「数据-用例模板」建</span>
         </div>
-        <div v-if="advancedMode || wizardStep === 1">
+        <div>
           <div class="form">
             <div class="field"><label>模块</label>
               <ComboBox v-model="editingApi.fields.feature" :options="allFeatures" noun="模块"
@@ -2513,7 +2532,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <option :value="false">停用</option></select></div>
           </div>
         </div>
-        <div v-if="advancedMode || wizardStep === 2">
+        <div>
           <div class="form">
             <div class="field"><label>请求方式</label>
               <select v-model="editingApi.fields.method"><option>get</option><option>post</option>
@@ -2572,17 +2591,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="field full"><label>文件上传（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
           </div>
         </div>
-        <div v-if="advancedMode || wizardStep === 3">
+        <div>
           <template v-if="!advancedMode">
-            <div class="sect" style="margin-top:8px">本用例断言（按本接口参数单独配：选方式加多行 = 多重断言，参数逐条填本用例的值）
+            <div class="sect" style="margin-top:8px">检查结果对不对（选一种检查，填上应该是什么；可加多条）
               <span class="mut" style="font-weight:400">套用组合：</span>
               <button class="chip" v-for="t in assertionTemplates.filter(x => (x.kind || 'api') === 'api')" :key="t.id"
                 :class="{ on: appliedAssertionId === t.id }"
                 @click="applyAssertionTemplate(t)">{{ t.name }}</button>
               <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">组合库暂无接口组合</span></div>
-            <p class="mut">套组合只是把断言行复制进来（追加，不覆盖已配的），复制后逐条改删只影响本用例；不同接口参数不一样就直接改行里的值。</p>
+            <p class="mut">套用现成的检查会加到下面，不覆盖已有的；加完改成这条用例的值就行。</p>
             <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
-              <div><label>断言方式</label>
+              <div><label>检查什么</label>
                 <select v-model="row.type" @change="onAssertMethodChange(row)">
                   <option v-for="t in methodOptions('api', row.type)" :key="t.value"
                     :value="t.value">{{ t.label }}</option></select></div>
@@ -2595,8 +2614,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 @click="easy.assertions.splice(i + 1, 0, JSON.parse(JSON.stringify(row)))">复制</button>
               <button class="xbtn" @click="easy.assertions.splice(i, 1)">×</button>
             </div>
-            <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 加一条断言</button>
-            <div class="sect" style="margin-top:16px">SQL 断言（可选多行，选数据源执行；不选走默认库，分片库填分片键值自动路由）</div>
+            <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 再加一条检查</button>
+            <div class="sect" style="margin-top:16px">查数据库检查（可选，不选库就用默认库）</div>
             <div class="kvrow" v-for="(row, i) in easy.sql_assertions" :key="i">
               <div><label>数据源</label>
                 <select v-model="row.datasource">
@@ -2614,20 +2633,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @pick="(v: any) => row.expected = v" /></div>
               <button class="xbtn" @click="easy.sql_assertions.splice(i, 1)">×</button>
             </div>
-            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 加一条 SQL 断言</button>
+            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 再加一条查库检查</button>
             <div class="toolbar" style="margin-top:12px">
               <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
               <input v-model="comboSaveName" placeholder="组合名称，如 登录成功断言" style="max-width:220px">
               <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('api')">存为组合</button>
             </div>
-            <div class="sect" style="margin-top:16px">提取变量（可加多行，类型可混搭）</div>
-            <p class="mut">执行后存进变量池，后面用例用双花括号变量名引用；同一条用例可同时提取多个。</p>
+            <div class="sect" style="margin-top:16px">保存变量给后面用（可选，可加多条）</div>
+            <p class="mut">比如登录后保存 token，后面的用例就能用它。</p>
             <div v-for="(row, i) in easy.extracts" :key="i" class="extractrow">
               <div class="kvrow">
-                <div><label>提取方式</label>
+                <div><label>从哪取</label>
                   <select v-model="row.type"><option v-for="t in EXTRACT_TYPES" :key="t.value"
                     :value="t.value">{{ t.label }}</option></select></div>
-                <div><label>变量名</label><input class="mono" v-model="row.name" placeholder="如 token">
+                <div><label>保存成什么名字</label><input class="mono" v-model="row.name" placeholder="如 token">
                   <PickChips :options="['token', 'id', 'sn', 'ck_id', 'code']"
                     @pick="(v: any) => row.name = v" /></div>
                 <button class="xbtn" @click="easy.extracts.splice(i, 1)">×</button>
@@ -2646,7 +2665,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <span></span>
               </div>
             </div>
-            <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 加提取</button>
+            <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 再保存一个</button>
           </template>
           <div class="form" v-else>
             <div class="field full"><label>断言（高级原始值）</label><textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
@@ -2664,9 +2683,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn ghost" v-if="!advancedMode && wizardStep > 1" @click="wizardStep--">上一步</button>
-          <button class="btn" v-if="!advancedMode && wizardStep < 3" @click="wizardStep++">
-            下一步</button>
           <button class="btn" :disabled="!canWrite" @click="saveApi">保存</button>
           <button class="btn ghost" @click="editingApi = null">取消</button>
           <span class="sp" style="flex:1"></span>
@@ -2716,14 +2732,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
         <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格视图</button>
+        <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
         <template v-if="caseView.ui === 'sheet'">
           <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button>
           <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui')" @click="saveSheet('ui')">保存（{{ sheetDirtyCount('ui') }} 处修改）</button>
           <button class="chip" v-if="sheetUndo?.kind === 'ui'" @click="undoSheet">撤销上次保存</button>
-          <label class="mut"><input type="checkbox" v-model="sheetDesktop"
-            @change="saveSheetDesktop"> 电脑版预览</label>
           <details class="colpick"><summary class="chip">显示列</summary>
             <div class="colpickbox">
               <label v-for="col in SHEET_COLS.ui" :key="col[0]">
@@ -2739,7 +2753,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }"
           @click="sheetFilter = s">{{ s }}</button>
       </div>
-      <div v-if="caseView.ui === 'sheet'" class="sheetwrap" :class="{ desktop: sheetDesktop }"
+      <div v-if="caseView.ui === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('ui', $event)">
         <div class="card sheetcard"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]">{{ col[1] }}</th><th></th></tr>
@@ -2798,7 +2812,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <input v-else-if="['feature','story','title'].includes(col[0])" v-model="sheetDraft.ui.fields[col[0]]"
                   :list="col[0] === 'feature' ? 'ui-feature-list' : undefined"
                   :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
-                  @input="col[0] === 'feature' && onDraftFeature('ui')">
+                  @input="col[0] === 'feature' && onDraftFeature('ui')" @change="col[0] === 'feature' && refreshDraftPreview('ui')">
                 <input v-else v-model="sheetDraft.ui.step[col[0]]" :placeholder="col[1]">
               </td>
               <td><button class="chip" @click="sheetDraft.ui = null">取消</button></td></tr>
@@ -2814,9 +2828,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <aside v-if="sheetHintOpen && sheetCell?.kind === 'ui'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
           <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
           <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 双击可直接改' : ' · 双击去步骤里改' }}</p>
+          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 点格直接改' : ' · 编号不可改' }}</p>
           <p>{{ guideEntry('ui', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetCell.field)?.example || '—' }}</span></p>
+          <div v-if="!sheetCell.simple && sheetCell.field !== 'id'">
+            <textarea class="mono" rows="4" v-model="sheetCell.value" style="width:100%"
+              :placeholder="'按举例格式填'"></textarea>
+            <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
+          </div>
           <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
             <span class="mut">点选填入：</span>
             <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
@@ -2854,19 +2873,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <option :value="10">10</option><option :value="20">20</option>
           <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingUi">
-        <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新建 UI 用例' }} · {{ editingUi.fields.title || '未命名' }}</div>
-        <div class="wizardsteps">
-          <button :class="{ on: wizardStep === 1 }" @click="wizardStep = 1">① 基本信息</button>
-          <button :class="{ on: wizardStep === 2 }" @click="wizardStep = 2">② 步骤</button>
-          <button :class="{ on: wizardStep === 3 }" @click="wizardStep = 3">③ 检查断言（可跳过）</button>
-        </div>
-        <div class="toolbar" v-if="wizardStep === 1 && !editingUi.id">
+        <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新建 UI 用例' }} · 选模块生成编号，一页填完保存</div>
+        <div class="toolbar" v-if="!editingUi.id">
           <span class="mut">套用模板：</span>
           <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'ui')" :key="t.id"
             :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
           <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'ui').length">暂无 UI 模板，可在列表「存模板」或去「数据-用例模板」建</span>
         </div>
-        <div class="form" v-if="wizardStep === 1">
+        <div class="form">
           <div class="field"><label>模块</label>
             <ComboBox v-model="editingUi.fields.feature" :options="allFeatures" noun="模块"
               :disabled="!canWrite" placeholder="搜索模块"
@@ -2888,7 +2902,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <select v-model="editingUi.fields.is_true"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
         </div>
-        <div v-if="wizardStep === 2">
+        <div>
           <p class="mut" style="margin-bottom:10px">关键字下拉带中文说明；选完只露这步要填的项。业务关键字执行/导出时展开为原始步骤。</p>
           <div v-for="(s, i) in editingUi.steps" :key="i" class="extractrow">
             <div class="kvrow assert">
@@ -2927,10 +2941,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
           <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
         </div>
-        <div v-if="wizardStep === 3">
-          <div class="sect">本用例断言（按本页面单独配：选 UI 断言方式加多条 = 多重断言）</div>
+        <div>
+          <div class="sect">检查页面对不对（选一种检查，填上应该是什么）</div>
           <div class="kvrow assert">
-            <div><label>断言方式</label>
+            <div><label>检查什么</label>
               <select v-model="uiAssertDraft.type" @change="onAssertMethodChange(uiAssertDraft, 'ui')">
                 <option v-for="t in methodOptions('ui', uiAssertDraft.type)" :key="t.value"
                   :value="t.value">{{ t.label }}</option></select></div>
@@ -2946,9 +2960,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               :class="{ on: appliedAssertionId === t.id }"
               @click="applyUiAssertionTemplate(t)">{{ t.name }}</button>
             <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 多重断言组合，在下面配好后存为组合</span></div>
-          <div class="sect" style="margin-top:16px">本用例断言步（逐条改删，参数按本用例填；套组合复制进来的行也在这里改）</div>
+          <div class="sect" style="margin-top:16px">已加的检查（逐条改删）</div>
           <div class="kvrow assert" v-for="(s, i) in uiAssertSteps()" :key="i">
-            <div><label>断言方式（第 {{ s.fields.step_num }} 步）</label>
+            <div><label>检查什么（第 {{ s.fields.step_num }} 步）</label>
               <select v-model="s.fields.keyword" @change="onUiStepMethodChange(s)">
                 <option v-for="t in methodOptions('ui', s.fields.keyword)" :key="t.value"
                   :value="t.value">{{ t.label }}</option></select></div>
@@ -2962,7 +2976,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="xbtn" title="删掉这条断言步" @click="removeUiStep(s)">×</button>
           </div>
           <p class="mut" v-if="!uiAssertSteps().length">
-            还没有断言步，上面选方式加一条，或套用组合把断言行复制进来再逐条改。</p>
+            还没有检查，上面选一种加一条就行。</p>
           <div class="toolbar" style="margin-top:12px">
             <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
             <input v-model="comboSaveName" placeholder="组合名称，如 保存成功断言" style="max-width:220px">
@@ -2975,9 +2989,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn ghost" v-if="wizardStep > 1" @click="wizardStep--">上一步</button>
-          <button class="btn" v-if="wizardStep < 3" @click="wizardStep++">
-            下一步</button>
           <button class="btn" :disabled="!canWrite" @click="saveUi">保存</button>
           <button class="btn ghost" @click="editingUi = null">取消</button></div>
       </div>

@@ -561,7 +561,7 @@ def test_field_guide_endpoint(client):
         assert key in api_fields, key
         assert api_fields[key]["description"] and api_fields[key]["example"]
     check_desc = api_fields["check"]["description"]
-    for token in ("status_code", "code", "str", "type", "time", "单字段"):
+    for token in ("返回码是", "包含文字", "字段是"):
         assert token in check_desc
     assert "get_res_sn_text" in api_fields["function_call"]["description"]
     assert "未实现" in api_fields["function_call"]["description"]
