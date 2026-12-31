@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, onMounted, ref } from 'vue'
+import { computed, defineComponent, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 type AnyObj = Record<string, any>
 const page = ref('dash')
@@ -28,6 +28,19 @@ const editingUi = ref<AnyObj | null>(null)
 const showImport = ref(false)
 const importResult = ref<AnyObj | null>(null)
 const message = ref('')
+// 操作优化：toast 反馈 + 写操作防重复点击
+const toasts = ref<AnyObj[]>([])
+let toastSeq = 0
+function toast(text: string, kind = '') {
+  if (!text) return
+  const bad = kind === 'error' || /失败|错误|失效|⚠|不可|拒绝|异常/.test(text)
+  const id = ++toastSeq
+  toasts.value.push({ id, text, kind: bad ? 'error' : 'ok' })
+  setTimeout(() => { toasts.value = toasts.value.filter(t => t.id !== id) }, bad ? 6000 : 3500)
+}
+watch(message, v => { if (v) { toast(v); nextTick(() => { message.value = '' }) } })
+const pendingWrites = ref(0)
+const pageSize = ref(20)
 const keywordGroups = ref<AnyObj[]>([])
 const keywordTotal = ref(0)
 const keywordNames = computed(() => keywordGroups.value.flatMap(g => g.keywords.map((k: AnyObj) => k.name)))
@@ -128,6 +141,12 @@ const FieldHelp = defineComponent({
 const BY_OPTIONS = ['xpath', 'css selector', 'id', 'name', 'class name', 'tag name', 'link text', 'partial link text']
 
 async function api(path: string, opts?: RequestInit) {
+  const isWrite = !!opts?.method && opts.method !== 'GET'
+  if (isWrite) pendingWrites.value++
+  try { return await apiInner(path, opts) }
+  finally { if (isWrite) pendingWrites.value-- }
+}
+async function apiInner(path: string, opts?: RequestInit) {
   const headers = { ...(opts?.headers || {}),
     ...(token.value ? { Authorization: `Bearer ${token.value}` } : {}) }
   const r = await fetch(path, { ...opts, headers })
@@ -144,7 +163,7 @@ async function download(path: string, filename: string) {
   if (!r.ok) { message.value = '下载失败：' + (await r.text()); return }
   const url = URL.createObjectURL(await r.blob())
   const a = document.createElement('a'); a.href = url; a.download = filename; a.click()
-  URL.revokeObjectURL(url)
+  URL.revokeObjectURL(url); toast(`已下载 ${filename}`)
 }
 function shotUrl(url: string) { return url ? `${url}?token=${token.value}` : url }
 async function doLogin() {
@@ -232,7 +251,7 @@ async function copyCase(kind: string, id: number) {
   })
 }
 async function deleteCase(kind: string, c: AnyObj) {
-  if (!confirm(`删除用例「${c.fields.title || c.case_uid}」？`)) return
+  if (!confirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/cases/${kind}/${c.id}`, { method: 'DELETE' })
     message.value = '用例已删除'; await loadAll()
@@ -241,7 +260,14 @@ async function deleteCase(kind: string, c: AnyObj) {
 async function batchCases(kind: string, action: string) {
   const ids = kind === 'api' ? selectedApi.value : selectedUi.value
   if (!ids.length) return
-  if (action === 'delete' && !confirm(`批量删除选中的 ${ids.length} 条用例？`)) return
+  if (action === 'delete') {
+    const pool = kind === 'api' ? apiCases.value : uiCases.value
+    const names = pool.filter(c => ids.includes(c.id))
+      .map(c => `${c.case_uid} ${c.fields.title || ''}`)
+    const shown = names.slice(0, 5).join('\n') +
+      (names.length > 5 ? `\n…等共 ${names.length} 条` : '')
+    if (!confirm(`批量删除以下 ${ids.length} 条用例？删除后不可恢复。\n${shown}`)) return
+  }
   await guard(async () => {
     const r = await api(`/api/cases/${kind}/batch`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -308,7 +334,7 @@ async function toggleSchedule(sch: AnyObj) {
   })
 }
 async function deleteSchedule(sch: AnyObj) {
-  if (!confirm(`删除定时任务 ${sch.cron_expr}？`)) return
+  if (!confirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${sch.cron_expr}」？`)) return
   await guard(async () => {
     await api(`/api/schedules/${sch.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -327,7 +353,7 @@ async function saveVariable() {
   })
 }
 async function deleteVariable(v: AnyObj) {
-  if (!confirm(`删除变量 ${v.name}？`)) return
+  if (!confirm(`删除变量「${v.name}」？引用它的用例执行时会无值。`)) return
   await guard(async () => {
     await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await loadAll()
   })
@@ -648,7 +674,7 @@ async function saveEnvEdit() {
   })
 }
 async function deleteEnv(e: AnyObj) {
-  if (!confirm(`删除环境 ${e.name}？删除后不可恢复。`)) return
+  if (!confirm(`删除环境「${e.name}」？删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
     message.value = `环境 ${e.name} 已删除`; await loadAll()
@@ -830,7 +856,7 @@ async function recordTemplateApply(_entity: string, saved: AnyObj) {
 async function showImpact(title: string, impact: AnyObj, confirmLabel: string,
                           onConfirm: (viewed: boolean) => Promise<void>,
                           listPath = '') {
-  impactChecked.value = false; impactSearch.value = ''; impactPage.value = null
+  impactChecked.value = false; impactSearch.value = ''; impactSearchInput.value = ''; impactPage.value = null
   impactModal.value = { title, impact, confirmLabel, onConfirm, listPath }
   if (impact.tier === 'summary' && listPath) await loadImpactPage(1)
 }
@@ -1018,6 +1044,139 @@ const navGroups = [
     { key: 'backup', label: '备份恢复', icon: 'M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3' },
     { key: 'guide', label: '填写说明', icon: 'M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 1 2-2h13M9 7h6' } ] },
 ]
+// --- 操作使用优化（通用 UX，不加业务逻辑）-----------------------------------
+// 搜索：输入防抖自动搜（300ms），回车立即搜，Esc/× 清空
+const queryInput = ref(''); const uiQueryInput = ref('')
+const keywordQueryInput = ref(''); const impactSearchInput = ref('')
+const debounceTimers: Record<string, any> = {}
+function debounceApply(key: string, apply: () => void) {
+  clearTimeout(debounceTimers[key]); debounceTimers[key] = setTimeout(apply, 300)
+}
+watch(queryInput, v => debounceApply('api', () => { query.value = v.trim() }))
+watch(uiQueryInput, v => debounceApply('ui', () => { uiQuery.value = v.trim() }))
+watch(keywordQueryInput, v => debounceApply('kw', () => { keywordQuery.value = v.trim() }))
+watch(impactSearchInput, v => debounceApply('impact', () => {
+  impactSearch.value = v.trim()
+  if (impactModal.value?.impact?.tier === 'summary') loadImpactPage(1)
+}))
+function searchEnter(kind: string) {
+  clearTimeout(debounceTimers[kind])
+  if (kind === 'api') query.value = queryInput.value.trim()
+  if (kind === 'ui') uiQuery.value = uiQueryInput.value.trim()
+  if (kind === 'kw') keywordQuery.value = keywordQueryInput.value.trim()
+  if (kind === 'impact') { impactSearch.value = impactSearchInput.value.trim()
+    if (impactModal.value?.impact?.tier === 'summary') loadImpactPage(1) }
+}
+function searchClear(kind: string) {
+  if (kind === 'api') { queryInput.value = ''; query.value = '' }
+  if (kind === 'ui') { uiQueryInput.value = ''; uiQuery.value = '' }
+  if (kind === 'kw') { keywordQueryInput.value = ''; keywordQuery.value = '' }
+  if (kind === 'impact') { impactSearchInput.value = ''; impactSearch.value = ''
+    if (impactModal.value?.impact?.tier === 'summary') loadImpactPage(1) }
+}
+// 列表记住筛选条件：切页/刷新回来不丢
+const FILTER_KEY = 'tp_filters'
+try {
+  const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || '{}')
+  query.value = queryInput.value = saved.query || ''
+  uiQuery.value = uiQueryInput.value = saved.uiQuery || ''
+  keywordQuery.value = keywordQueryInput.value = saved.keywordQuery || ''
+  featureFilter.value = saved.featureFilter || ''
+  uiFeatureFilter.value = saved.uiFeatureFilter || ''
+  uiStoryFilter.value = saved.uiStoryFilter || ''
+  sheetFilter.value = saved.sheetFilter || ''
+  keywordCategory.value = saved.keywordCategory || ''
+  logFilter.value = saved.logFilter || ''
+  if (saved.envName) envName.value = saved.envName
+  if (saved.pageSize) pageSize.value = saved.pageSize
+} catch { /* 本地记录损坏则用默认 */ }
+watch([query, uiQuery, keywordQuery, featureFilter, uiFeatureFilter, uiStoryFilter,
+       sheetFilter, keywordCategory, logFilter, envName, pageSize], () => {
+  localStorage.setItem(FILTER_KEY, JSON.stringify({
+    query: query.value, uiQuery: uiQuery.value, keywordQuery: keywordQuery.value,
+    featureFilter: featureFilter.value, uiFeatureFilter: uiFeatureFilter.value,
+    uiStoryFilter: uiStoryFilter.value, sheetFilter: sheetFilter.value,
+    keywordCategory: keywordCategory.value, logFilter: logFilter.value,
+    envName: envName.value, pageSize: pageSize.value }))
+})
+function clearFilters(kind: string) {
+  if (kind === 'api') { searchClear('api'); featureFilter.value = '' }
+  if (kind === 'ui') { searchClear('ui'); uiFeatureFilter.value = ''
+    uiStoryFilter.value = ''; sheetFilter.value = '' }
+  if (kind === 'kw') { searchClear('kw'); keywordCategory.value = '' }
+}
+// 分页：接口/UI/关键字/执行记录/操作日志共用每页条数
+const apiPage = ref(1); const uiPage = ref(1); const kwPage = ref(1)
+const runPage = ref(1); const logPage = ref(1)
+function paged(list: AnyObj[], pageNo: number) {
+  const totalPages = Math.max(1, Math.ceil(list.length / pageSize.value))
+  const cur = Math.min(pageNo, totalPages)
+  return { rows: list.slice((cur - 1) * pageSize.value, cur * pageSize.value),
+           total: list.length, totalPages, cur }
+}
+const pagedApi = computed(() => paged(filteredApi.value, apiPage.value))
+const pagedUi = computed(() => paged(filteredUi.value, uiPage.value))
+const pagedKeywords = computed(() => paged(filteredKeywords.value, kwPage.value))
+const pagedRuns = computed(() => paged(runs.value, runPage.value))
+const pagedLogs = computed(() => paged(opLogs.value, logPage.value))
+watch([query, featureFilter], () => { apiPage.value = 1 })
+watch([uiQuery, uiFeatureFilter, uiStoryFilter, sheetFilter], () => { uiPage.value = 1 })
+watch([keywordQuery, keywordCategory], () => { kwPage.value = 1 })
+watch(pageSize, () => { apiPage.value = uiPage.value = kwPage.value = 1
+  runPage.value = logPage.value = 1 })
+// 编辑表单打开时自动聚焦首字段
+watch([editingApi, editingUi, suiteEdit, variableEdit, mockEdit, envEdit,
+       keywordEdit, assertionEdit, caseTemplateEdit], async () => {
+  await nextTick()
+  const forms = document.querySelectorAll('.card .form input, .c2form input')
+  const el = Array.from(forms).find((x: any) => x.offsetParent !== null &&
+    !['checkbox', 'radio', 'file', 'hidden'].includes(x.type)) as HTMLInputElement
+  el?.focus(); el?.select?.()
+})
+// 键盘：/ 聚焦搜索；Ctrl+S 保存当前编辑；Esc 关弹窗；表单回车提交（多行文本除外）
+function saveCurrentEdit() {
+  if (!canWrite.value && !isGlobalAdmin.value) return
+  if (editingApi.value) return guard(saveApi)
+  if (editingUi.value) return guard(saveUi)
+  if (keywordEdit.value) return saveKeyword()
+  if (assertionEdit.value) return saveAssertionTemplate()
+  if (caseTemplateEdit.value) return saveCaseTemplate()
+  if (suiteEdit.value) return saveSuite()
+  if (variableEdit.value) return saveVariable()
+  if (mockEdit.value) return saveMockRule()
+  if (envEdit.value) return saveEnvEdit()
+}
+function onGlobalKeydown(e: KeyboardEvent) {
+  const target = e.target as HTMLElement
+  const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault(); saveCurrentEdit(); return
+  }
+  if (e.key === 'Escape') {
+    if (impactModal.value) { impactModal.value = null; return }
+    if (varPickerTarget.value) { varPickerTarget.value = null; return }
+    if (showImport.value) { showImport.value = false; return }
+    return
+  }
+  if (e.key === '/' && !typing) {
+    const el = Array.from(document.querySelectorAll('.search'))
+      .find((x: any) => x.offsetParent !== null) as HTMLInputElement
+    if (el) { e.preventDefault(); el.focus(); el.select() }
+    return
+  }
+  if (e.key === 'Enter' && target.tagName === 'INPUT') {
+    const input = target as HTMLInputElement
+    if (['checkbox', 'radio', 'file'].includes(input.type)) return
+    if (input.classList.contains('search')) return  // 搜索框回车由各自处理
+    const card = input.closest('.card, .c2form, .modal')
+    const btn = card && Array.from(card.querySelectorAll('button.btn'))
+      .find((b: any) => /^(保存|创建)/.test(b.textContent.trim()) && !b.disabled)
+    if (btn) { e.preventDefault(); (btn as HTMLButtonElement).click() }
+  }
+}
+onMounted(() => window.addEventListener('keydown', onGlobalKeydown))
+onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
+
 </script>
 
 <template>
@@ -1027,7 +1186,7 @@ const navGroups = [
     <h1 style="font-size:20px;margin:8px 0">{{ hasUsers ? '登录' : '创建管理员账号' }}</h1>
     <p class="mut" v-if="!hasUsers">系统还没有用户，创建的第一个账号为管理员（全部权限+用户管理）。</p>
     <div class="form" style="grid-template-columns:1fr;margin-top:14px">
-      <div class="field"><label>用户名</label><input v-model="loginForm.username" @keyup.enter="doLogin"></div>
+      <div class="field"><label>用户名</label><input v-model="loginForm.username" autofocus @keyup.enter="doLogin"></div>
       <div class="field"><label>密码</label><input type="password" v-model="loginForm.password" @keyup.enter="doLogin"></div>
     </div>
     <p class="mut" v-if="loginError" style="color:var(--bad);margin-top:10px">{{ loginError }}</p>
@@ -1035,7 +1194,7 @@ const navGroups = [
       {{ loginBusy ? '提交中…' : hasUsers ? '登录' : '创建并登录' }}</button>
   </div>
 </div>
-<div v-else class="app" :class="{ dark }">
+<div v-else class="app" :class="{ dark, writebusy: pendingWrites > 0 }">
   <nav class="nav">
     <div class="logo"><i>✓</i><b>TestPlatform</b></div>
     <select class="envsel" style="width:100%;margin-bottom:8px" :value="currentProjectId"
@@ -1057,7 +1216,9 @@ const navGroups = [
   </nav>
 
   <div class="main">
-    <p v-if="message" class="mut" style="margin-bottom:10px">{{ message }}</p>
+    <div class="toasts"><div v-for="t in toasts" :key="t.id" class="toast" :class="t.kind"
+      @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.text }}</div></div>
+    <div v-if="pendingWrites" class="busybar"></div>
     <p v-if="myRole === 'readonly'" class="mut" style="margin-bottom:10px;color:var(--warn)">
       当前项目为只读角色：可查看与导出，不能新建/修改/执行。</p>
 
@@ -1133,12 +1294,12 @@ const navGroups = [
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','delete')">批量删除</button>
         <span class="mut">并发 1 为串行（默认）；并发 &gt;1 时变量不跨用例传递，含变量提取/引用的用例有顺序依赖，执行时会给出提示。</span></div>
-      <div class="toolbar"><input class="search" v-model="query" placeholder="搜索标题 / 路径 / 模块">
+      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空" @click="searchClear('api')">×</button></span>
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
-        <tr v-for="c in filteredApi" :key="c.id" class="clickable dragrow"
+        <tr v-for="c in pagedApi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
           :class="{ dragging: dragState?.kind === 'api' && dragState.id === c.id,
                     'drag-over': dragState?.kind === 'api' && dragState.overId === c.id && dragState.id !== c.id }"
@@ -1157,7 +1318,17 @@ const navGroups = [
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('api', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('api', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('api', c)">删除</button></td></tr>
-      </table></div>
+      </table>
+      <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例
+        <button class="chip" @click="clearFilters('api')">清除筛选</button>
+        <button class="chip" :disabled="!canWrite" @click="newApi">＋ 新建用例</button></div>
+      <div class="pager" v-if="pagedApi.total">
+        <span class="mut">共 {{ pagedApi.total }} 条 · 第 {{ pagedApi.cur }} / {{ pagedApi.totalPages }} 页</span>
+        <button class="chip" :disabled="pagedApi.cur <= 1" @click="apiPage = pagedApi.cur - 1">上一页</button>
+        <button class="chip" :disabled="pagedApi.cur >= pagedApi.totalPages" @click="apiPage = pagedApi.cur + 1">下一页</button>
+        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
+          <option :value="10">10</option><option :value="20">20</option>
+          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingApi">
         <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新建接口用例' }} · {{ editingApi.fields.title || '未命名' }}
           <button class="chip" style="float:right" @click="advancedMode = !advancedMode">
@@ -1349,7 +1520,7 @@ const navGroups = [
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','delete')">批量删除</button>
         <span class="mut">login 关键字打开所选环境的 base_url；open 相对路径也拼 base_url。</span></div>
-      <div class="toolbar"><input class="search" v-model="uiQuery" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库">
+      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空" @click="searchClear('ui')">×</button></span>
         <button class="chip" :class="{ on: !uiFeatureFilter }" @click="uiFeatureFilter = ''; uiStoryFilter = ''">全部模块</button>
         <button v-for="f in uiFeatures" :key="f" class="chip" :class="{ on: uiFeatureFilter === f }"
           @click="uiFeatureFilter = f; uiStoryFilter = ''">{{ f }}</button></div>
@@ -1362,7 +1533,7 @@ const navGroups = [
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
-        <tr v-for="c in filteredUi" :key="c.id" class="clickable dragrow"
+        <tr v-for="c in pagedUi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
           :class="{ dragging: dragState?.kind === 'ui' && dragState.id === c.id,
                     'drag-over': dragState?.kind === 'ui' && dragState.overId === c.id && dragState.id !== c.id }"
@@ -1378,7 +1549,17 @@ const navGroups = [
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('ui', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('ui', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('ui', c)">删除</button></td></tr>
-      </table></div>
+      </table>
+      <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例
+        <button class="chip" @click="clearFilters('ui')">清除筛选</button>
+        <button class="chip" :disabled="!canWrite" @click="newUi">＋ 新建用例</button></div>
+      <div class="pager" v-if="pagedUi.total">
+        <span class="mut">共 {{ pagedUi.total }} 条 · 第 {{ pagedUi.cur }} / {{ pagedUi.totalPages }} 页</span>
+        <button class="chip" :disabled="pagedUi.cur <= 1" @click="uiPage = pagedUi.cur - 1">上一页</button>
+        <button class="chip" :disabled="pagedUi.cur >= pagedUi.totalPages" @click="uiPage = pagedUi.cur + 1">下一页</button>
+        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
+          <option :value="10">10</option><option :value="20">20</option>
+          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingUi">
         <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新建 UI 用例' }} · {{ editingUi.fields.title || '未命名' }}</div>
         <div class="wizardsteps">
@@ -1470,14 +1651,22 @@ const navGroups = [
         <div class="sub">接口与 UI 执行记录都在这里（类型列区分）；日志通过轮询刷新。点开一条看完整报告：通过率、耗时、失败原因、步骤与截图，可导出 HTML 报告。</div></div>
       <div class="card" style="padding:4px 6px"><table>
         <tr><th>#</th><th>类型</th><th>环境</th><th>结果</th><th>通过率</th><th>状态</th><th>时间</th></tr>
-        <tr v-for="r in runs" :key="r.id" class="clickable" @click="openRun(r)">
+        <tr v-for="r in pagedRuns.rows" :key="r.id" class="clickable" @click="openRun(r)">
           <td>{{ r.id }}</td>
           <td><span class="tag" :class="r.kind === 'ui' ? 'warn' : 'ok'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span></td>
           <td>{{ r.env_name }}</td>
           <td><span class="tag" :class="r.failed ? 'bad' : 'ok'">{{ r.passed }} 通过 / {{ r.failed }} 失败 / {{ r.skipped }} 跳过</span></td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td>
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td></tr>
-      </table><p class="mut" v-if="!runs.length" style="padding:12px">暂无执行记录。</p></div>
+      </table><div class="empty" v-if="!runs.length">暂无执行记录
+        <button class="chip" @click="page = 'api'">去执行接口用例</button></div>
+      <div class="pager" v-if="pagedRuns.total">
+        <span class="mut">共 {{ pagedRuns.total }} 条 · 第 {{ pagedRuns.cur }} / {{ pagedRuns.totalPages }} 页</span>
+        <button class="chip" :disabled="pagedRuns.cur <= 1" @click="runPage = pagedRuns.cur - 1">上一页</button>
+        <button class="chip" :disabled="pagedRuns.cur >= pagedRuns.totalPages" @click="runPage = pagedRuns.cur + 1">下一页</button>
+        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
+          <option :value="10">10</option><option :value="20">20</option>
+          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="currentRun">
         <h3>{{ currentRun.kind === 'ui' ? 'UI' : '接口' }}执行 #{{ currentRun.id }} 报告
           <span class="mut">· {{ currentRun.env_name }} 环境</span>
@@ -1813,12 +2002,20 @@ const navGroups = [
           @click="logFilter = t[0]; loadLogs()">{{ t[1] }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>时间</th><th>对象</th><th>名称</th><th>操作</th><th>详情</th><th>操作人</th></tr>
-        <tr v-for="log in opLogs" :key="log.id">
+        <tr v-for="log in pagedLogs.rows" :key="log.id">
           <td class="mut">{{ log.created_at?.slice(0,19).replace('T',' ') }}</td>
           <td class="mut">{{ log.entity_type }}</td><td>{{ log.entity_name }}</td>
           <td><span class="tag">{{ log.action }}</span></td>
           <td class="mut">{{ log.detail }}</td><td class="mut">{{ log.actor || '—' }}</td></tr>
-      </table><p class="mut" v-if="!opLogs.length" style="padding:12px">暂无操作记录。</p></div>
+      </table><div class="empty" v-if="!opLogs.length">暂无操作记录
+        <button class="chip" @click="logFilter = ''; loadLogs()">查看全部</button></div>
+      <div class="pager" v-if="pagedLogs.total">
+        <span class="mut">共 {{ pagedLogs.total }} 条 · 第 {{ pagedLogs.cur }} / {{ pagedLogs.totalPages }} 页</span>
+        <button class="chip" :disabled="pagedLogs.cur <= 1" @click="logPage = pagedLogs.cur - 1">上一页</button>
+        <button class="chip" :disabled="pagedLogs.cur >= pagedLogs.totalPages" @click="logPage = pagedLogs.cur + 1">下一页</button>
+        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
+          <option :value="10">10</option><option :value="20">20</option>
+          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
     </section>
 
     <section v-if="page === 'users'">
@@ -1992,7 +2189,7 @@ const navGroups = [
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn" :disabled="!isGlobalAdmin" @click="saveRedis">保存配置</button>
           <button class="btn ghost" @click="testRedis">测试连接</button>
-          <input class="search" style="flex:none;width:200px" v-model="redisPattern" placeholder="key 模式，如 user:*">
+          <input class="search" style="flex:none;width:200px" v-model="redisPattern" placeholder="key 模式，如 user:*" @keyup.enter="searchRedisKeys" @keyup.esc="redisPattern = '*'">
           <button class="chip" @click="searchRedisKeys">查看 key</button>
         </div>
         <p class="mut" v-if="redisMsg" style="margin-top:8px">{{ redisMsg }}</p>
@@ -2024,14 +2221,14 @@ const navGroups = [
         <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
         <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
         <div class="sub">全部可增删改查，不分内置/自定义；删除/改名前查引用并提示影响用例编号+名称+步号。业务关键字可编排已有步骤组合，执行/导出时展开。</div></div>
-      <div class="toolbar"><input class="search" v-model="keywordQuery" placeholder="搜索关键字，如 login / 点击">
+      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空" @click="searchClear('kw')">×</button></span>
         <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
         <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"
           :class="{ on: keywordCategory === c }" @click="keywordCategory = c">
           {{ c }} {{ keywords.filter(k => k.category === c).length }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>关键字</th><th>分类</th><th>说明</th><th>引用</th><th></th></tr>
-        <tr v-for="k in filteredKeywords" :key="k.id">
+        <tr v-for="k in pagedKeywords.rows" :key="k.id">
           <td class="mono"><b>{{ k.name }}</b><span class="mut" v-if="k.steps?.length"> · 组合 {{ k.steps.length }} 步</span></td>
           <td><span class="tag">{{ k.category }}</span></td>
           <td class="mut">{{ k.description }}</td>
@@ -2039,7 +2236,16 @@ const navGroups = [
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="editKeyword(k)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteKeyword(k)">删除</button></td></tr>
-      </table><p class="mut" v-if="!filteredKeywords.length" style="padding:12px">暂无关键字。</p></div>
+      </table><div class="empty" v-if="!filteredKeywords.length">没有符合条件的关键字
+        <button class="chip" @click="clearFilters('kw')">清除筛选</button>
+        <button class="chip" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button></div>
+      <div class="pager" v-if="pagedKeywords.total">
+        <span class="mut">共 {{ pagedKeywords.total }} 条 · 第 {{ pagedKeywords.cur }} / {{ pagedKeywords.totalPages }} 页</span>
+        <button class="chip" :disabled="pagedKeywords.cur <= 1" @click="kwPage = pagedKeywords.cur - 1">上一页</button>
+        <button class="chip" :disabled="pagedKeywords.cur >= pagedKeywords.totalPages" @click="kwPage = pagedKeywords.cur + 1">下一页</button>
+        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
+          <option :value="10">10</option><option :value="20">20</option>
+          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="keywordEdit">
         <div class="sect">{{ keywordEdit.id ? '编辑关键字' : '新增关键字' }}</div>
         <div class="form">
@@ -2242,7 +2448,7 @@ const navGroups = [
       </template>
       <template v-else-if="impactModal.impact.tier === 'fold'">
         <div class="toolbar" style="margin-top:10px">
-          <input class="search" v-model="impactSearch" placeholder="按编号/名称过滤">
+          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="按编号/名称过滤（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空" @click="searchClear('impact')">×</button></span>
           <button class="chip" @click="copyImpactList(impactModal.impact.refs)">复制影响清单</button>
         </div>
         <details v-for="(g, gi) in impactGroups(impactModal.impact)" :key="g.feature"
@@ -2261,7 +2467,7 @@ const navGroups = [
       <template v-else>
         <p class="mut" style="margin-top:10px">影响超过 50 条，全量清单分页查看（每页 50 条）：</p>
         <div class="toolbar" style="margin-top:8px">
-          <input class="search" v-model="impactSearch" placeholder="搜索编号/名称">
+          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="搜索编号/名称（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空" @click="searchClear('impact')">×</button></span>
           <button class="chip" @click="loadImpactPage(1)">搜索</button>
           <button class="chip" @click="download(impactModal.listPath + '?export=csv', 'impact.csv')">导出清单 CSV</button>
         </div>
