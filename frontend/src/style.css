@@ -276,21 +276,24 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .sheetwrap{position:relative;width:100%}
 .sheetcard{flex:1;min-width:0;padding:4px 6px;overflow-x:auto}
 .sheetgrid{border-collapse:collapse;min-width:1180px;width:100%;font-size:13px}
-.sheetgrid th,.sheetgrid td{border:1px solid var(--line);padding:6px 8px;white-space:nowrap;text-align:left;max-width:360px;overflow:hidden;text-overflow:ellipsis}
+.sheetgrid th,.sheetgrid td{border:1px solid #c6c6cf;padding:6px 14px 6px 8px;white-space:nowrap;text-align:left;max-width:360px;overflow:hidden;text-overflow:ellipsis;position:relative}
+.dark .sheetgrid th,.dark .sheetgrid td{border-color:#4a4a4e}
 .sheetgrid th{background:var(--panel2,var(--panel));font-weight:600}
 .sheetgrid td.rn,.sheetgrid th.rn{color:var(--mut);text-align:center;width:44px;background:var(--panel)}
 .sheetgrid td.dirty{background:#fff3cd}
 .sheetgrid td.bad{background:#ffe3e0;outline:1px solid var(--bad);outline-offset:-1px}
-.sheetgrid td.sel{outline:2px solid var(--accent,#0071e3);outline-offset:-2px}
+.sheetgrid td.sel{outline:2px solid var(--acc);outline-offset:-2px;box-shadow:inset 0 0 0 1px var(--acc)}
 .sheetgrid td.complex{color:var(--mut)}
 .sheetgrid tr.casehead td{background:var(--panel);font-size:13px}
 .sheetgrid input,.sheetgrid select{width:100%;min-width:90px;padding:4px 6px}
-.hintcard{width:264px;max-width:calc(100vw - 24px);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:12px 14px;position:fixed;z-index:60;box-shadow:0 8px 28px rgba(0,0,0,.16);animation:hintin .18s ease;font-size:13px;line-height:1.6}
+.hintcard{width:264px;max-height:min(70vh,420px);overflow:auto;max-width:calc(100vw - 24px);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:12px 14px;position:fixed;z-index:60;box-shadow:0 8px 28px rgba(0,0,0,.16);animation:hintin .18s ease;font-size:13px;line-height:1.6}
 .sheetgrid tr.draftrow td{background:#fff8e1}
 @keyframes hintin{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
-.hintbang{position:absolute;top:8px;right:10px;z-index:41;width:28px;height:28px;border-radius:50%;border:2px solid var(--mut);background:var(--panel);color:var(--mut);font-weight:800;font-size:15px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
-.hintbang.flash{border-color:#e8930c;color:#e8930c;animation:hintflash .7s ease-in-out infinite}
-@keyframes hintflash{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(1.14)}}
+/* Excel 角标：每格右上角红色三角，悬浮出提示，点击固定/收起 */
+.cornermark{position:absolute;top:0;right:0;width:13px;height:13px;padding:0;z-index:2;cursor:pointer;background:#d70015;clip-path:polygon(0 0,100% 0,100% 100%)}
+.cornermark:hover{width:17px;height:17px}
+.cornermark.pinned{width:17px;height:17px;background:#ff3b30}
+.sheetgrid td:has(input,select) .cornermark{display:none}
 .colpick{position:relative}
 .colpickbox{position:absolute;z-index:30;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;min-width:320px;box-shadow:0 8px 28px rgba(0,0,0,.12)}
 @media (max-width:760px){.hintcard{width:min(264px,calc(100vw - 24px))}}

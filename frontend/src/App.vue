@@ -805,13 +805,63 @@ const sheetEdits = ref<AnyObj>({})      // key -> 新值（改黄）
 const sheetErrors = ref<AnyObj>({})     // key -> 错误信息（标红）
 const sheetDeletedSteps = ref<AnyObj>({})  // caseId -> [stepId]
 const sheetCollapsed = ref<AnyObj>({})
-const sheetCell = ref<AnyObj | null>(null)  // 当前选中格（表格右上角提示卡）
+const sheetCell = ref<AnyObj | null>(null)  // 当前选中格
+const sheetHintCell = ref<AnyObj | null>(null)  // 提示弹窗对应的格（悬浮或固定）
 const sheetHintOpen = ref(false)
-const sheetHintFlash = ref(false)  // 提示弹出时右上角感叹号闪烁，点它停闪
-const sheetHintPos = ref<AnyObj>({ top: 44, left: 12 })  // 提示浮层跟随选中单元格（Excel 数据验证式）
-function sheetHintToggle() {
-  sheetHintFlash.value = false
-  sheetHintOpen.value = !sheetHintOpen.value
+const sheetHintPinned = ref(false)  // 点右上角红角标固定展开，再点收起；未固定时移出单元格自动消失
+const sheetHintPos = ref<AnyObj>({ top: 44, left: 12 })
+let sheetHintTimer: any = null
+function makeSheetCell(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
+  const cur = sheetVal(kind, c, col[0], step)
+  return { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
+    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx,
+    value: cur === null || cur === undefined ? '' : (typeof cur === 'object' ? JSON.stringify(cur) : String(cur)) }
+}
+function sameSheetCell(a: AnyObj | null, b: AnyObj | null) {
+  return !!a && !!b && a.kind === b.kind && a.caseId === b.caseId &&
+    a.field === b.field && a.stepId === b.stepId
+}
+// Excel 角标式：弹窗紧挨单元格右上角，优先贴在格右侧（表格内覆盖），放不下贴左侧
+function placeSheetHint(td: HTMLElement | null) {
+  if (!td) return
+  const r = td.getBoundingClientRect()
+  const w = 264, h = 280
+  let left = r.right + 6
+  if (left + w > window.innerWidth - 8) left = r.left - w - 6
+  if (left < 8) left = Math.max(8, window.innerWidth - w - 8)
+  let top = r.top
+  if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - h - 8)
+  sheetHintPos.value = { top, left }
+}
+function sheetHover(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
+  if (sheetHintPinned.value) return
+  clearTimeout(sheetHintTimer)
+  sheetHintCell.value = makeSheetCell(kind, c, col, step, stepIdx)
+  sheetHintOpen.value = true
+  placeSheetHint((ev?.currentTarget as HTMLElement) || null)
+}
+function sheetLeave() {
+  if (sheetHintPinned.value) return
+  // 留一点时间让鼠标能移到弹窗上，移出单元格且不进弹窗则自动消失
+  clearTimeout(sheetHintTimer)
+  sheetHintTimer = setTimeout(() => { if (!sheetHintPinned.value) sheetHintOpen.value = false }, 160)
+}
+function sheetHintEnter() { clearTimeout(sheetHintTimer) }
+function sheetHintLeave() { if (!sheetHintPinned.value) sheetHintOpen.value = false }
+function sheetHintClose() {
+  sheetHintPinned.value = false
+  sheetHintOpen.value = false
+}
+// 点右上角红角标：展开并固定 / 再点收起
+function sheetCornerToggle(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
+  const cell = makeSheetCell(kind, c, col, step, stepIdx)
+  if (sheetHintPinned.value && sameSheetCell(sheetHintCell.value, cell)) { sheetHintClose(); return }
+  clearTimeout(sheetHintTimer)
+  sheetCell.value = cell
+  sheetHintCell.value = cell
+  sheetHintPinned.value = true
+  sheetHintOpen.value = true
+  placeSheetHint(((ev?.currentTarget as HTMLElement)?.closest('td') as HTMLElement) || null)
 }
 // 表格内新增草稿行：选模块即预览编号（不占号），保存走原创建接口同口径分配
 const sheetDraft = ref<AnyObj>({ api: null, ui: null })
@@ -894,29 +944,18 @@ function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, ste
 }
 function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
   const cur = sheetVal(kind, c, col[0], step)
-  sheetCell.value = { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
-    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx,
-    value: cur === null || cur === undefined ? '' : (typeof cur === 'object' ? JSON.stringify(cur) : String(cur)) }
+  sheetCell.value = makeSheetCell(kind, c, col, step, stepIdx)
+  sheetHintCell.value = sheetCell.value
   // 点已有单元格直接编辑：简单字段进编辑态，复杂字段在贴格提示里填
   if (col[2] && canWrite.value) {
     const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
     sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
     sheetEditValue.value = cur ?? ''
   }
+  // 复杂字段点格后固定提示，方便在弹窗里填；简单字段悬浮提示，移出自动消失
+  sheetHintPinned.value = !col[2]
   sheetHintOpen.value = true
-  sheetHintFlash.value = true
-  // 借鉴 Excel 数据验证「输入信息」：小浮层贴在选中格下方，靠边自动翻转/收进视口
-  const td = (ev?.currentTarget as HTMLElement) || null
-  if (td) {
-    const r = td.getBoundingClientRect()
-    const w = 280, h = 250
-    let left = Math.min(r.left, window.innerWidth - w - 12)
-    left = Math.max(12, left)
-    // 贴格下方，不挡编辑格；下方放不下翻到格上方，左右收进视口
-    let top = r.bottom + 8
-    if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 8)
-    sheetHintPos.value = { top, left }
-  }
+  placeSheetHint((ev?.currentTarget as HTMLElement) || null)
 }
 async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
   sheetSelect(kind, c, col, step, stepIdx, ev)
@@ -1074,7 +1113,7 @@ function sheetHintPicks(field: string): string[] {
   return picks[field] || []
 }
 function sheetPickValue(v: string) {
-  const cell = sheetCell.value
+  const cell = sheetHintCell.value || sheetCell.value
   if (!cell || !cell.simple) return
   const pool = cell.kind === 'api' ? apiCases.value : uiCases.value
   const c = pool.find((x: AnyObj) => x.id === cell.caseId)
@@ -1086,7 +1125,7 @@ function sheetPickValue(v: string) {
 }
 
 function sheetCommitComplex() {
-  const cell = sheetCell.value
+  const cell = sheetHintCell.value || sheetCell.value
   if (!cell || cell.simple || cell.field === 'id' || !canWrite.value) return
   sheetEdits.value = { ...sheetEdits.value,
     [sheetKey(cell.kind, cell.caseId, cell.field)]: cell.value }
@@ -2393,12 +2432,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
                 {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
             </div></details>
-          <span class="mut">点单元格直接改（改黄后保存）；复杂字段在格旁提示里填。</span>
+          <span class="mut">悬浮单元格看提示，点右上角红角标固定；点格直接改，复杂字段在提示里填。</span>
         </template>
       </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('api', $event)">
-        <div class="card sheetcard"><table class="sheetgrid">
+        <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]">{{ col[1] }}</th></tr>
           <tr><td class="rn"></td><td v-for="col in visibleCols('api')" :key="col[0]" class="mono mut">{{ col[0] }}</td></tr>
           <tr v-for="(c, ri) in filteredApi" :key="c.id">
@@ -2409,8 +2448,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                         sel: sheetCell?.kind === 'api' && sheetCell.caseId === c.id && sheetCell.field === col[0],
                         complex: !col[2] }"
               :title="sheetErrors[sheetKey('api', c.id, col[0])] || ''"
+              @mouseenter="sheetHover('api', c, col, undefined, undefined, $event)"
+              @mouseleave="sheetLeave"
               @click="sheetSelect('api', c, col, undefined, undefined, $event)"
               @dblclick="sheetDblClick('api', c, col, undefined, undefined, $event)">
+              <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'api' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] }"
+                title="填写提示（点击固定/收起）" aria-label="填写提示"
+                @click.stop="sheetCornerToggle('api', c, col, undefined, undefined, $event)"></button>
               <template v-if="sheetEditing === sheetKey('api', c.id, col[0])">
                 <select v-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetEditValue"
                   @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)">
@@ -2445,22 +2489,22 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </table>
         <datalist id="api-feature-list"><option v-for="f in features" :key="f" :value="f"></option></datalist>
         <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">没有符合条件的接口用例</div></div>
-        <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'api' }"
-          title="填写提示" @click="sheetHintToggle">!</button>
-        <aside v-if="sheetHintOpen && sheetCell?.kind === 'api'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
-          <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
-          <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
-          <p>{{ guideEntry('api', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
-          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetCell.field)?.example || '—' }}</span></p>
-          <div v-if="!sheetCell.simple && sheetCell.field !== 'id'">
-            <textarea class="mono" rows="4" v-model="sheetCell.value" style="width:100%"
+        <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'api'" class="hintcard"
+          :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
+          @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
+          <button class="xbtn" style="float:right" @click="sheetHintClose">×</button>
+          <b>{{ sheetHintCell.header }}</b> <span class="mono mut">{{ sheetHintCell.field }}</span>
+          <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
+          <p>{{ guideEntry('api', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
+          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetHintCell.field)?.example || '—' }}</span></p>
+          <div v-if="!sheetHintCell.simple && sheetHintCell.field !== 'id'">
+            <textarea class="mono" rows="4" v-model="sheetHintCell.value" style="width:100%"
               :placeholder="'按举例格式填'"></textarea>
             <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
           </div>
-          <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
+          <div v-if="sheetHintCell.simple && sheetHintPicks(sheetHintCell.field).length">
             <span class="mut">点选填入：</span>
-            <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
+            <button class="chip" v-for="v in sheetHintPicks(sheetHintCell.field)" :key="v"
               @click="sheetPickValue(v)">{{ v }}</button>
           </div>
         </aside>
@@ -2755,7 +2799,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div v-if="caseView.ui === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('ui', $event)">
-        <div class="card sheetcard"><table class="sheetgrid">
+        <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]">{{ col[1] }}</th><th></th></tr>
           <tr><td class="rn"></td><td v-for="col in visibleCols('ui')" :key="col[0]" class="mono mut">{{ col[0] }}</td><td></td></tr>
           <template v-for="c in filteredUi" :key="c.id">
@@ -2774,8 +2818,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                           sel: sheetCell?.kind === 'ui' && sheetCell.caseId === c.id && sheetCell.field === col[0] && sheetCell.stepId === step.id,
                           complex: !col[2] }"
                 :title="sheetErrors[sheetKey('ui', c.id, col[0])] || ''"
+                @mouseenter="sheetHover('ui', c, col, step, si, $event)"
+                @mouseleave="sheetLeave"
                 @click="sheetSelect('ui', c, col, step, si, $event)"
                 @dblclick="sheetDblClick('ui', c, col, step, si, $event)">
+                <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'ui' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] && sheetHintCell.stepId === step.id }"
+                  title="填写提示（点击固定/收起）" aria-label="填写提示"
+                  @click.stop="sheetCornerToggle('ui', c, col, step, si, $event)"></button>
                 <template v-if="sheetEditing === sheetKey('ui', c.id, col[0], step.id) || sheetEditing === sheetKey('ui', c.id, col[0])">
                   <select v-if="col[0] === 'keyword'" v-model="sheetEditValue"
                     @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
@@ -2823,22 +2872,22 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </table>
         <datalist id="ui-feature-list"><option v-for="f in uiFeatures" :key="f" :value="f"></option></datalist>
         <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">没有符合条件的 UI 用例</div></div>
-        <button class="hintbang" :class="{ flash: sheetHintFlash && sheetCell?.kind === 'ui' }"
-          title="填写提示" @click="sheetHintToggle">!</button>
-        <aside v-if="sheetHintOpen && sheetCell?.kind === 'ui'" class="hintcard" :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }">
-          <button class="xbtn" style="float:right" @click="sheetHintOpen = false; sheetHintFlash = false">×</button>
-          <b>{{ sheetCell.header }}</b> <span class="mono mut">{{ sheetCell.field }}</span>
-          <p class="mut">{{ sheetCell.caseUid }}{{ sheetCell.simple ? ' · 点格直接改' : ' · 编号不可改' }}</p>
-          <p>{{ guideEntry('ui', sheetCell.field)?.description || '按原框架格式填写。' }}</p>
-          <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetCell.field)?.example || '—' }}</span></p>
-          <div v-if="!sheetCell.simple && sheetCell.field !== 'id'">
-            <textarea class="mono" rows="4" v-model="sheetCell.value" style="width:100%"
+        <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'ui'" class="hintcard"
+          :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
+          @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
+          <button class="xbtn" style="float:right" @click="sheetHintClose">×</button>
+          <b>{{ sheetHintCell.header }}</b> <span class="mono mut">{{ sheetHintCell.field }}</span>
+          <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 编号不可改' }}</p>
+          <p>{{ guideEntry('ui', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
+          <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetHintCell.field)?.example || '—' }}</span></p>
+          <div v-if="!sheetHintCell.simple && sheetHintCell.field !== 'id'">
+            <textarea class="mono" rows="4" v-model="sheetHintCell.value" style="width:100%"
               :placeholder="'按举例格式填'"></textarea>
             <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
           </div>
-          <div v-if="sheetCell.simple && sheetHintPicks(sheetCell.field).length">
+          <div v-if="sheetHintCell.simple && sheetHintPicks(sheetHintCell.field).length">
             <span class="mut">点选填入：</span>
-            <button class="chip" v-for="v in sheetHintPicks(sheetCell.field)" :key="v"
+            <button class="chip" v-for="v in sheetHintPicks(sheetHintCell.field)" :key="v"
               @click="sheetPickValue(v)">{{ v }}</button>
           </div>
         </aside>
