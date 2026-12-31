@@ -9,6 +9,7 @@
 import csv
 import io
 import json
+import re
 
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -16,8 +17,9 @@ from django.views.decorators.csrf import csrf_exempt
 from app.easy_fill import parse_assertions, parse_easy, parse_sql_assertions
 from app.excel_io import KEYWORD_INFO
 
-from .models import (ApiCase, AssertionMethod, AssertionTemplate, CaseTemplate,
-                     Keyword, OperationLog, UiCase)
+from .models import (ApiCase, AssertionComboItem, AssertionMethod,
+                     AssertionTemplate, CaseTemplate, Keyword, OperationLog,
+                     UiCase)
 from .views import actor_of, body_of, err, int_param, op_log, resolve_project
 
 CATEGORIES = ("操作", "断言", "业务")
@@ -69,6 +71,80 @@ ASSERTION_METHOD_PRESETS = [
      "弹窗文字包含期望文字"),
 ]
 OPERATORS = ("equals", "contains", "less_than", "type", "exists", "sql_contains")
+OPERATOR_LABELS = {"equals": "等于", "contains": "包含", "less_than": "小于",
+                   "type": "类型为", "exists": "存在", "sql_contains": "SQL 包含"}
+# 强校验：配得出 = runner 跑得了。kind -> operator -> (必填参数, 允许参数)
+OPERATOR_RULES = {
+    "api": {
+        "equals": ({"value"}, {"value", "field"}),
+        "contains": ({"value"}, {"value", "field"}),
+        "less_than": ({"value"}, {"value"}),
+        "type": ({"field", "value"}, {"field", "value"}),
+        "sql_contains": ({"sql", "expected"}, {"sql", "expected"}),
+    },
+    "ui": {
+        "contains": ({"value"}, {"value", "by", "element"}),
+        "exists": ({"by", "element"}, {"by", "element"}),
+        "equals": ({"value"}, {"value", "by", "element"}),
+    },
+}
+
+
+
+def _sync_method_to_keyword(m):
+    """UI 断言方式 -> 断言关键字（单一数据源）：建/改方式同步关键字。"""
+    if m.kind != "ui":
+        if m.keyword_id:
+            m.keyword = None
+            m.save(update_fields=["keyword"])
+        return
+    kw = m.keyword
+    if kw is None:
+        kw = Keyword.objects.filter(project=m.project, name=m.code).first()
+    if kw is None:
+        kw = Keyword.objects.create(
+            project=m.project, name=m.code, category="断言",
+            description=m.description or m.name,
+            sort_order=Keyword.objects.filter(project=m.project).count())
+    else:
+        kw.name, kw.category = m.code, "断言"
+        kw.description = m.description or m.name
+        kw.save(update_fields=["name", "category", "description"])
+    if m.keyword_id != kw.id:
+        m.keyword = kw
+        m.save(update_fields=["keyword"])
+
+
+def _sync_keyword_to_method(kw):
+    """断言关键字 -> UI 断言方式：改关键字同步方式；新建断言关键字自动建方式。"""
+    m = AssertionMethod.objects.filter(keyword=kw).first()
+    if m is None:
+        if kw.category != "断言":
+            return None
+        preset = next((x for x in ASSERTION_METHOD_PRESETS
+                       if x[0] == kw.name and x[2] == "ui"), None)
+        if AssertionMethod.objects.filter(
+                project=kw.project, kind="ui", code=kw.name).exists():
+            m = AssertionMethod.objects.get(
+                project=kw.project, kind="ui", code=kw.name)
+            m.keyword = kw
+            m.save(update_fields=["keyword"])
+            return m
+        _, name, _, operator, params, desc = preset or (
+            kw.name, kw.description or kw.name, "ui", "contains",
+            [{"key": "value", "label": "期望包含的文字",
+              "placeholder": "", "required": True}], kw.description or "")
+        m = AssertionMethod.objects.create(
+            project=kw.project, code=kw.name, name=name, kind="ui",
+            operator=operator, params=params,
+            description=kw.description or desc, keyword=kw,
+            sort_order=AssertionMethod.objects.filter(
+                project=kw.project).count())
+        return m
+    m.code = kw.name
+    m.description = kw.description or m.description
+    m.save(update_fields=["code", "description"])
+    return m
 
 
 def ensure_presets(project):
@@ -115,6 +191,11 @@ def ensure_presets(project):
                     {"sql": "select operator from your_log order by id desc limit 1",
                      "expected": "系统管理员"}]),
         ])
+    for m in AssertionMethod.objects.filter(project=project, kind="ui"):
+        _sync_method_to_keyword(m)
+    for t in AssertionTemplate.objects.filter(project=project):
+        if not t.combo_items.exists() and (t.assertions or t.sql_assertions):
+            _rebuild_combo_items(t)
     if not CaseTemplate.objects.filter(project=project).exists():
         CaseTemplate.objects.bulk_create([
             CaseTemplate(project=project, name="登录类", kind="api",
@@ -265,6 +346,7 @@ def keywords_view(request):
             description=data.get("description") or "",
             steps=data.get("steps") or [],
             sort_order=Keyword.objects.filter(project=p).count())
+        _sync_keyword_to_method(kw)
         op_log(p.id, "keyword", kw.id, kw.name, "create", actor=actor_of(request))
         return JsonResponse(keyword_out(kw, []))
     return err("方法不允许", 405)
@@ -297,10 +379,13 @@ def keyword_detail(request, keyword_id):
                 {"detail": f"改名会影响 {len(refs)} 条用例，请确认",
                  "impact": impact_payload(refs)}, status=409)
         old_name = kw.name
-        kw.name, kw.category = name, data["category"]
+        linked = AssertionMethod.objects.filter(keyword=kw).exists()
+        kw.name = name
+        kw.category = "断言" if linked else data["category"]
         kw.description = data.get("description") or ""
         kw.steps = data.get("steps") or []
         kw.save()
+        _sync_keyword_to_method(kw)
         synced = 0
         if renamed and data.get("sync_refs", True):
             for case in UiCase.objects.filter(project=kw.project).prefetch_related("steps"):
@@ -337,6 +422,7 @@ def keyword_detail(request, keyword_id):
             entity_id=str(kw.id), entity_name=kw.name, action="backup",
             detail=json.dumps(backup, ensure_ascii=False),
             actor=actor_of(request))
+        AssertionMethod.objects.filter(keyword=kw).delete()
         kw.delete()
         return JsonResponse({"ok": True, "impact": impact_payload(refs),
                              "backup": backup})
@@ -383,6 +469,7 @@ def keyword_restore(request):
         description=definition.get("description") or "",
         steps=definition.get("steps") or [],
         sort_order=definition.get("sort_order") or 0)
+    _sync_keyword_to_method(kw)
     op_log(p.id, "keyword", kw.id, kw.name, "restore", actor=actor_of(request))
     return JsonResponse(keyword_out(kw, keyword_refs(p, kw.name)))
 
@@ -427,7 +514,11 @@ def assertion_method_out(m, refs=None):
     out = {"id": m.id, "project_id": m.project_id, "code": m.code,
            "name": m.name, "kind": m.kind, "operator": m.operator,
            "params": m.params or [], "description": m.description or "",
-           "enabled": m.enabled, "sort_order": m.sort_order}
+           "enabled": m.enabled, "sort_order": m.sort_order,
+           "keyword_id": m.keyword_id,
+           "enabled_note": ("启用：填写时可选" if m.enabled else
+                            "已停用：填写时不可选，存量用例照常执行"),
+           "combo_ref_count": m.combo_items.count()}
     if refs is not None:
         out["ref_case_count"] = len(refs)
         out["ref_step_count"] = sum(len(r["steps"]) for r in refs)
@@ -475,18 +566,44 @@ def _validate_assertion_method(data, project, exclude_id=None):
         return None, err("断言方式编码 code 不能为空", 422)
     if not kind:
         return None, err("适用范围只能是 api/ui", 422)
-    if data.get("operator") not in OPERATORS:
-        return None, err(f"运算符只能是 {'/'.join(OPERATORS)}", 422)
-    params = data.get("params") or []
-    if not isinstance(params, list) or any(
-            not isinstance(x, dict) or not str(x.get("key") or "").strip()
-            or not str(x.get("label") or "").strip() for x in params):
-        return None, err("参数定义应为 [{key,label,placeholder,required}]", 422)
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", code):
+        return None, err("断言方式编码只能是英文/数字/下划线（系统生成，不用手改）", 422)
     qs = AssertionMethod.objects.filter(project=project, kind=kind, code=code)
     if exclude_id:
         qs = qs.exclude(id=exclude_id)
     if qs.exists():
         return None, err(f"{'接口' if kind == 'api' else 'UI'}断言方式 {code} 已存在", 409)
+    operator = data.get("operator")
+    rules = OPERATOR_RULES[kind]
+    if operator not in OPERATORS:
+        return None, err(
+            f"运算符「{operator}」runner 不支持，只能选："
+            + "、".join(OPERATOR_LABELS[o] for o in OPERATORS), 422)
+    if operator not in rules:
+        return None, err(
+            f"{'接口' if kind == 'api' else 'UI'}断言不支持运算符"
+            f"「{OPERATOR_LABELS[operator]}」，只能选："
+            + "、".join(OPERATOR_LABELS[o] for o in rules), 422)
+    params = data.get("params") or []
+    if not isinstance(params, list) or not params or any(
+            not isinstance(x, dict) or not str(x.get("key") or "").strip()
+            or not str(x.get("label") or "").strip() for x in params):
+        return None, err("至少勾选一个填写断言时要填的项", 422)
+    keys = [str(x["key"]).strip() for x in params]
+    if len(keys) != len(set(keys)):
+        return None, err("要填的项不能重复勾选", 422)
+    required_keys, allowed_keys = rules[operator]
+    unknown = [k for k in keys if k not in allowed_keys]
+    if unknown:
+        return None, err(
+            f"运算符「{OPERATOR_LABELS[operator]}」用不到参数 {unknown}，"
+            "请取消勾选（配得出必须跑得了）", 422)
+    missing = [k for k in required_keys if k not in keys]
+    if missing:
+        return None, err(
+            f"运算符「{OPERATOR_LABELS[operator]}」必须勾选参数 {missing}", 422)
+    if operator == "sql_contains" and kind != "api":
+        return None, err("SQL 包含只能用于接口断言", 422)
     return (name, code, kind), None
 
 
@@ -528,6 +645,7 @@ def assertion_methods_view(request):
                             sort_order=AssertionMethod.objects.filter(project=p).count())
         _apply_assertion_method(m, data, parsed)
         m.save()
+        _sync_method_to_keyword(m)
         op_log(p.id, "assertion_method", m.id, m.name, "create",
                actor=actor_of(request))
         return JsonResponse(assertion_method_out(m, []))
@@ -562,6 +680,8 @@ def assertion_method_detail(request, method_id):
                  "impact": impact_payload(refs)}, status=409)
         _apply_assertion_method(m, data, parsed)
         m.save()
+        _sync_method_to_keyword(m)
+        m.combo_items.update(snapshot_code=m.code, snapshot_name=m.name)
         op_log(m.project_id, "assertion_method", m.id, m.name, "update",
                actor=actor_of(request))
         return JsonResponse(assertion_method_out(
@@ -587,7 +707,10 @@ def assertion_method_detail(request, method_id):
             entity_id=str(m.id), entity_name=m.name, action="backup",
             detail=json.dumps(backup, ensure_ascii=False),
             actor=actor_of(request))
-        m.delete()
+        keyword = m.keyword
+        m.delete()  # 组合引用 SET_NULL，组合标红缺失
+        if keyword:
+            keyword.delete()
         return JsonResponse({"ok": True, "impact": impact_payload(refs),
                              "backup": backup})
     return err("方法不允许", 405)
@@ -633,12 +756,69 @@ def assertion_method_restore(request):
                                             definition["code"],
                                             definition.get("kind") or "api"))
     m.save()
+    _sync_method_to_keyword(m)
     op_log(p.id, "assertion_method", m.id, m.name, "restore",
            actor=actor_of(request))
     return JsonResponse(assertion_method_out(m, assertion_method_refs(p, m)))
 
 
 # --- 多重断言组合 / 用例模板（同构 CRUD） ---------------------------------------------
+
+def _resolve_combo_method(template, row, is_sql=False):
+    mid = row.get("method_id")
+    if mid:
+        m = AssertionMethod.objects.filter(
+            id=mid, project=template.project).first()
+        if m:
+            return m
+    code = "sql_contains" if is_sql else str(row.get("type") or "")
+    return AssertionMethod.objects.filter(
+        project=template.project, kind="api" if is_sql else template.kind,
+        code=code).first()
+
+
+def _rebuild_combo_items(template):
+    """组合 JSON 行 -> 外键引用行（方式 ID 为准，JSON 仅兼容缓存）。"""
+    template.combo_items.all().delete()
+    pos = 0
+    for is_sql, rows in ((False, template.assertions or []),
+                         (True, template.sql_assertions or [])):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            m = _resolve_combo_method(template, row, is_sql)
+            code = m.code if m else (
+                "sql_contains" if is_sql else str(row.get("type") or ""))
+            AssertionComboItem.objects.create(
+                template=template, method=m, position=pos, is_sql=is_sql,
+                values={k: v for k, v in row.items()
+                        if k not in ("type", "method_id", "missing",
+                                     "method_name")},
+                snapshot_code=code,
+                snapshot_name=m.name if m else str(
+                    row.get("method_name") or code))
+            pos += 1
+
+
+def _combo_rows(template):
+    """外键引用行 -> 前端行：改名读新 code/name，删方式标 missing。"""
+    assertions, sql_assertions = [], []
+    items = list(template.combo_items.select_related("method").all())
+    if not items:
+        return template.assertions or [], template.sql_assertions or []
+    for item in items:
+        m = item.method
+        row = dict(item.values or {})
+        row.update({
+            "method_id": m.id if m else None,
+            "type": m.code if m else item.snapshot_code,
+            "method_name": m.name if m else item.snapshot_name,
+            "missing": m is None,
+        })
+        (sql_assertions if item.is_sql else assertions).append(row)
+    return assertions, sql_assertions
+
+
 def _template_refs(template):
     return [{"case_id": c.get("case_id"), "case_uid": c.get("case_uid", ""),
              "title": c.get("title", ""), "feature": c.get("feature", ""),
@@ -648,11 +828,14 @@ def _template_refs(template):
 
 def assertion_template_out(t):
     refs = _template_refs(t)
+    assertions, sql_assertions = _combo_rows(t)
     return {"id": t.id, "project_id": t.project_id, "name": t.name,
             "kind": getattr(t, "kind", "api") or "api",
             "description": t.description or "",
-            "assertions": t.assertions or [],
-            "sql_assertions": t.sql_assertions or [],
+            "assertions": assertions,
+            "sql_assertions": sql_assertions,
+            "missing_count": sum(1 for r in assertions + sql_assertions
+                                 if r.get("missing")),
             "used_count": t.used_count, "ref_case_count": len(refs),
             "applied_cases": t.applied_cases or []}
 
@@ -688,6 +871,8 @@ def _crud_templates(request, model, out_fn, apply_fn, entity):
         template = model(project=p)
         apply_fn(template, data)
         template.save()
+        if model is AssertionTemplate:
+            _rebuild_combo_items(template)
         op_log(p.id, entity, template.id, template.name, "create",
                actor=actor_of(request))
         return JsonResponse(out_fn(template))
@@ -713,6 +898,8 @@ def _crud_template_detail(request, model, out_fn, apply_fn, entity, template_id)
             return err("模板名称不能为空", 422)
         apply_fn(template, data)
         template.save()
+        if model is AssertionTemplate:
+            _rebuild_combo_items(template)
         op_log(template.project_id, entity, template.id, template.name,
                "update", actor=actor_of(request))
         return JsonResponse(out_fn(template))

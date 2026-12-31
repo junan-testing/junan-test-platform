@@ -1135,8 +1135,8 @@ const easy = ref<AnyObj>(blankEasy())
 // ①断言方式来自「数据-断言管理」方式层（可增删改/启停），下拉只出启用方式
 const methodOptions = (kind: string, current = '') => assertionMethods.value
   .filter(m => m.kind === kind && (m.enabled || m.code === current))
-  .map(m => ({ value: m.code, label: m.name, operator: m.operator,
-               params: m.params || [], description: m.description }))
+  .map(m => ({ id: m.id, value: m.code, label: m.name, operator: m.operator,
+               enabled: m.enabled, params: m.params || [], description: m.description }))
 const ASSERT_TYPES = computed(() => methodOptions('api'))
 const EXTRACT_TYPES = [
   { value: 'jsonpath', label: 'JSONPath', title: 'JSONPath 表达式', ph: '如 data.token' },
@@ -1156,6 +1156,14 @@ function onAssertMethodChange(row: AnyObj, kind = 'api') {
   row.operator = meta.operator
   for (const param of meta.params || [])
     if (row[param.key] === undefined) row[param.key] = param.key === 'by' ? 'xpath' : ''
+}
+function onComboMethodChange(row: AnyObj, kind: string, ev: Event) {
+  const id = Number((ev.target as HTMLSelectElement).value)
+  const hit = assertionMethods.value.find(m => m.id === id)
+  if (!hit) return
+  row.method_id = hit.id; row.type = hit.code; row.missing = false
+  row.method_name = hit.name
+  onAssertMethodChange(row, kind)
 }
 // UI 断言与接口断言分开：UI 只出断言关键字类型，接口只出响应断言类型
 const UI_ASSERT_TYPES = computed(() => methodOptions('ui'))
@@ -1454,6 +1462,12 @@ function onMethodKind(kind: string) {
 }
 const filteredMethods = computed(() => assertionMethods.value
   .filter(m => !assertKindFilter.value || m.kind === assertKindFilter.value))
+const assertCounts = (kind: string) => ({
+  methods: assertionMethods.value.filter(m => m.kind === kind).length,
+  combos: assertionTemplates.value.filter(t => (t.kind || 'api') === kind).length })
+const OPERATORS_BY_KIND: AnyObj = {
+  api: ['equals', 'contains', 'less_than', 'type', 'sql_contains'],
+  ui: ['contains', 'exists', 'equals'] }
 function newMethod(kind = 'api') {
   methodEdit.value = { id: null, name: '', code: '', kind, operator: 'equals',
     description: '', enabled: true, params: [] }
@@ -2125,43 +2139,43 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="field"><label>场景</label>
               <ComboBox v-model="editingApi.fields.story" :options="allStories" noun="场景"
                 :disabled="!canWrite" placeholder="搜索场景" /></div>
-            <div class="field"><label>用例名称 title</label><input v-model="editingApi.fields.title">
+            <div class="field"><label>用例名称</label><input v-model="editingApi.fields.title">
               <div class="help">一句话说清测什么</div></div>
-            <div class="field"><label>编号 id（系统自增，不可手填）</label>
+            <div class="field"><label>用例编号（系统生成，不可手填）</label>
               <input class="mono" :value="editingApi.id ? editingApi.fields.id : '保存时系统生成'"
                 readonly tabindex="-1" aria-readonly="true">
               <div class="help">格式 模块英文名_四位数字，如 login_0001；删除不复用</div></div>
             <div class="field" v-if="!editingApi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
               <input class="mono" v-model="moduleEn" placeholder="如 login / order">
               <div class="help">编号前缀，如填 order 生成 order_0001</div></div>
-            <div class="field"><label>执行顺序 order</label>
+            <div class="field"><label>执行顺序</label>
               <input type="number" v-model.number="editingApi.fields.order"></div>
-            <div class="field"><label>启用 is_true</label>
+            <div class="field"><label>是否启用</label>
               <select v-model="editingApi.fields.is_true"><option :value="true">启用</option>
                 <option :value="false">停用</option></select></div>
           </div>
         </div>
         <div v-if="advancedMode || wizardStep === 2">
           <div class="form">
-            <div class="field"><label>请求方式 method</label>
+            <div class="field"><label>请求方式</label>
               <select v-model="editingApi.fields.method"><option>get</option><option>post</option>
                 <option>put</option><option>delete</option><option>patch</option></select></div>
-            <div class="field"><label>地址 path
+            <div class="field"><label>接口地址
               <button class="varbtn" type="button"
                 @click="openVarPicker(n => editingApi!.fields.path += '{{' + n + '}}')">插入变量</button></label>
               <input class="mono" v-model="editingApi.fields.path" list="api-path-suggest" placeholder="点选已有地址或手写，如 /auth/login">
               <div class="help">相对地址即可，前面自动拼环境地址</div></div>
-            <div class="field"><label>重试 reruns</label>
+            <div class="field"><label>失败重试次数</label>
               <input type="number" v-model.number="editingApi.fields.reruns">
               <PickChips :options="[{label:'不重试',value:0},{label:'重试 1 次',value:1},{label:'重试 3 次',value:3}]"
                 @pick="(v: any) => editingApi!.fields.reruns = v" />
               <div class="help">失败后重试次数，0 不重试</div></div>
-            <div class="field"><label>Mock is_mock</label>
-              <select v-model="editingApi.fields.is_mock"><option :value="true">是（走 mock_url）</option>
+            <div class="field"><label>走模拟服务（Mock）</label>
+              <select v-model="editingApi.fields.is_mock"><option :value="true">是（走环境里配的模拟地址）</option>
                 <option :value="false">否</option></select></div>
           </div>
           <template v-if="!advancedMode">
-            <div v-for="grp in [['headers','请求头 headers','如 Authorization'],['params','URL 参数 params','如 page'],['data','表单参数 data','如 username']]"
+            <div v-for="grp in [['headers','请求头','如 Authorization'],['params','网址参数','如 page'],['data','表单参数','如 username']]"
               :key="grp[0]">
               <div class="sect" style="margin-top:16px">{{ grp[1] }}</div>
               <div class="kvrow" v-for="(row, i) in easy[grp[0]]" :key="i">
@@ -2175,13 +2189,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               </div>
               <button class="addrow" @click="easy[grp[0]].push({ key: '', value: '' })">＋ 加一行</button>
             </div>
-            <div class="field full" style="margin-top:12px"><label>JSON 请求体 json（可选）</label>
+            <div class="field full" style="margin-top:12px"><label>JSON 请求体（可选）</label>
               <textarea class="mono" rows="3" v-model="editingApi.fields.json"
                 placeholder='{"name": "测试仓库"}'></textarea>
               <PickChips :options="JSON_BODY_PICKS"
                 @pick="(v: any) => editingApi!.fields.json = v" />
               <div class="help">填 JSON 对象；与表单参数二选一常用</div></div>
-            <div class="sect" style="margin-top:16px">文件上传 files（可选多行）</div>
+            <div class="sect" style="margin-top:16px">文件上传（可选多行）</div>
             <div class="kvrow files" v-for="(row, i) in easy.files" :key="i">
               <div><label>字段名</label><input class="mono" v-model="row.field" placeholder="file">
                 <PickChips :options="['file', 'image', 'attachment']" @pick="(v: any) => row.field = v" /></div>
@@ -2193,11 +2207,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="addrow" @click="easy.files.push({ field: '', filename: '', path: '' })">＋ 加一个文件</button>
           </template>
           <div class="form" v-else style="margin-top:12px">
-            <div class="field full"><label>headers 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
-            <div class="field full"><label>params 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
-            <div class="field full"><label>data 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
-            <div class="field full"><label>json 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
-            <div class="field full"><label>files 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
+            <div class="field full"><label>请求头（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
+            <div class="field full"><label>网址参数（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
+            <div class="field full"><label>表单参数（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
+            <div class="field full"><label>JSON 请求体（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
+            <div class="field full"><label>文件上传（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
           </div>
         </div>
         <div v-if="advancedMode || wizardStep === 3">
@@ -2269,13 +2283,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 加提取</button>
           </template>
           <div class="form" v-else>
-            <div class="field full"><label>check 原始</label><textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
-            <div class="field full"><label>expected 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea></div>
-            <div class="field full"><label>sql_check 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
-            <div class="field full"><label>sql_expected 原始</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
-            <div class="field"><label>jsonExData 原始</label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
-            <div class="field"><label>sqlExData 原始</label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
-            <div class="field"><label>reExData 原始</label><input class="mono" v-model="editingApi.fields.reExData"></div>
+            <div class="field full"><label>断言（高级原始值）</label><textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
+            <div class="field full"><label>期望值（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea></div>
+            <div class="field full"><label>SQL 断言（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
+            <div class="field full"><label>sql_期望值（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
+            <div class="field"><label>提取变量（高级原始值）</label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
+            <div class="field"><label>SQL 提取（高级原始值）</label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
+            <div class="field"><label>正则提取（高级原始值）</label><input class="mono" v-model="editingApi.fields.reExData"></div>
           </div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
@@ -2385,8 +2399,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>场景</label>
             <ComboBox v-model="editingUi.fields.story" :options="allStories" noun="场景"
               :disabled="!canWrite" placeholder="搜索场景" /></div>
-          <div class="field"><label>用例名称 title</label><input v-model="editingUi.fields.title"></div>
-          <div class="field"><label>编号 id（系统自增，不可手填）</label>
+          <div class="field"><label>用例名称</label><input v-model="editingUi.fields.title"></div>
+          <div class="field"><label>用例编号（系统生成，不可手填）</label>
             <input class="mono" :value="editingUi.id ? editingUi.fields.id : '保存时系统生成'" readonly tabindex="-1" aria-readonly="true">
             <div class="help">格式 模块英文名_四位数字，删除不复用</div></div>
           <div class="field" v-if="!editingUi.id"><label>模块英文名（新建模块必填，自动生成可改）</label>
@@ -2395,7 +2409,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>Sheet</label>
             <ComboBox v-model="editingUi.sheet" :options="sheets" noun="Sheet"
               :disabled="!canWrite" placeholder="搜索 Sheet" /></div>
-          <div class="field"><label>启用 is_true</label>
+          <div class="field"><label>是否启用</label>
             <select v-model="editingUi.fields.is_true"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
         </div>
@@ -2412,17 +2426,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             </div>
             <div class="form" style="margin-top:8px">
               <LocatorTpl v-if="stepNeeds(s.fields.keyword).by" :target="s.fields" />
-              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>定位方式 by</label>
+              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>定位方式</label>
                 <select v-model="s.fields.by"><option value="">— 请选择 —</option>
                   <option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
                 <div class="help">{{ locatorGuide(s.fields.by).help }}</div></div>
               <div class="field" v-if="stepNeeds(s.fields.keyword).value">
-                <label>{{ stepLocatorTitle(s.fields.keyword) }} value</label>
+                <label>{{ stepLocatorTitle(s.fields.keyword) }}</label>
                 <input class="mono" v-model="s.fields.value"
                   :placeholder="'例：' + locatorGuide(s.fields.by).example">
                 <div class="help">与定位方式配对，支持双花括号变量名引用提取变量</div></div>
               <div class="field" v-if="stepNeeds(s.fields.keyword).data">
-                <label>{{ stepDataGuide(s.fields.keyword).title }} data
+                <label>{{ stepDataGuide(s.fields.keyword).title }}
                 <button class="varbtn" type="button"
                   @click="openVarPicker(n => s.fields.data = (s.fields.data || '') + '{{' + n + '}}')">插入变量</button></label>
                 <input class="mono" v-model="s.fields.data"
@@ -2430,7 +2444,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <PickChips :options="stepDataPicks(s.fields.keyword)"
                   @pick="(v: any) => s.fields.data = v" />
                 <div class="help">{{ stepDataGuide(s.fields.keyword).help }}</div></div>
-              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>组元素索引 index（可空）</label>
+              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>第几个相同元素（只定位到一个时留空）</label>
                 <input class="mono" v-model="s.fields.index" placeholder="只定位到一个元素时留空">
                 <div class="help">定位到一组元素时取第几个，从 0 开始</div></div>
               <p class="mut" v-if="stepUnusedNote(s.fields.keyword)">{{ stepUnusedNote(s.fields.keyword) }}</p>
@@ -2651,11 +2665,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="form">
             <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test">
               <PickChips :options="['test', 'staging', 'prod', 'dev']" @pick="(v: any) => envEdit!.name = v" /></div>
-            <div class="field"><label>接口地址 base_url</label><input class="mono" v-model="envEdit.base_url">
+            <div class="field"><label>接口服务地址</label><input class="mono" v-model="envEdit.base_url">
               <PickChips :options="['http://127.0.0.1:5173', 'https://staging.example.com', 'https://example.com']"
                 @pick="(v: any) => envEdit!.base_url = v" /></div>
-            <div class="field"><label>Mock 地址（填 builtin 指向内建 Mock）</label>
-              <input class="mono" v-model="envEdit.mock_url" placeholder="builtin 或 https://mock.example.com">
+            <div class="field"><label>模拟服务地址（点「内建」用平台自带）</label>
+              <input class="mono" v-model="envEdit.mock_url" placeholder="点下方「内建」，或填模拟服务地址">
               <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" /></div>
           </div>
           <div class="sect" style="margin-top:16px">数据源（可多个：主库/订单库/日志库…）</div>
@@ -2671,7 +2685,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>主机</label><input class="mono" v-model="d.host">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => d.host = v" /></div>
               <div class="field"><label>端口</label><input type="number" v-model.number="d.port"></div>
-              <div class="field"><label>{{ d.db_type === 'redis' ? 'DB 编号' : '库名' }}</label><input v-model="d.db_name"></div>
+              <div class="field"><label>{{ d.db_type === 'redis' ? '数据库编号' : '库名' }}</label><input v-model="d.db_name"></div>
               <div class="field"><label>用户名</label><input v-model="d.username"></div>
               <div class="field"><label>密码（****** 表示不修改）</label><input type="password" v-model="d.password"></div>
               <div class="field"><label>默认库</label>
@@ -2723,7 +2737,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <table>
           <tr><th style="width:220px">字段</th><th>说明</th><th style="width:34%">示例</th></tr>
           <tr v-for="f in (guideTab === 'api' ? fieldGuide.api_fields : fieldGuide.ui_fields)" :key="f.field">
-            <td><b>{{ f.title }}</b><div class="mut">{{ f.group }}</div>
+            <td><b>{{ f.title }}</b><div class="mut">{{ f.group }} · Excel 列 {{ f.field }}</div>
               <span v-if="f.status" class="tag warn">{{ f.status }}</span></td>
             <td class="mut" style="color:inherit">{{ f.description }}</td>
             <td><code class="mono" style="word-break:break-all">{{ f.example }}</code>
@@ -2733,7 +2747,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card" v-if="guideTab === 'ui' && fieldGuide.keyword_steps?.length">
         <div class="sect">33 个关键字每步填什么（编辑表单按此动态显示标题与示例）</div>
         <table>
-          <tr><th style="width:190px">关键字</th><th>定位 by/value</th><th>数据 data</th></tr>
+          <tr><th style="width:190px">关键字</th><th>定位方式 / 元素信息</th><th>这一步要填的数据</th></tr>
           <tr v-for="g in fieldGuide.keyword_steps" :key="g.keyword">
             <td class="mono"><b>{{ g.keyword }}</b></td>
             <td class="mut" style="color:inherit">{{ g.needs_locator ? g.locator_title : '不用填' }}</td>
@@ -2767,7 +2781,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'suites'">
       <div class="top"><h1>套件</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button>
-        <div class="sub">套件按模块 feature / 场景 story / 勾选用例组合（取并集），一键执行；定时任务用 5 段 cron（分 时 日 月 周，服务器本地时区）自动触发套件。</div></div>
+        <div class="sub">套件按模块 / 场景 / 勾选用例组合（取并集），一键执行；定时任务点选频率自动触发套件。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>套件</th><th>类型</th><th>选例</th><th>环境</th><th>并发</th><th></th></tr>
         <tr v-for="suite in suites" :key="suite.id">
@@ -2798,13 +2812,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <PickChips :options="[{label:'串行 1',value:1},{label:'并发 2',value:2},{label:'并发 4',value:4},{label:'并发 8',value:8}]"
               @pick="(v: any) => suiteEdit!.concurrency = v" /></div>
         </div>
-        <div class="sect" style="margin-top:16px">按模块 feature 选（命中全部纳入）</div>
+        <div class="sect" style="margin-top:16px">按模块选（命中全部纳入）</div>
         <div class="toolbar">
           <label class="chip" v-for="f in allFeatures" :key="f">
             <input type="checkbox" :checked="suiteEdit.features.includes(f)"
               @change="toggleList(suiteEdit.features, f, ($event.target as HTMLInputElement).checked)"> {{ f }}</label>
           <span class="mut" v-if="!allFeatures.length">暂无模块（先建用例）</span></div>
-        <div class="sect">按场景 story 选</div>
+        <div class="sect">按场景选</div>
         <div class="toolbar">
           <label class="chip" v-for="st in allStories" :key="st">
             <input type="checkbox" :checked="suiteEdit.stories.includes(st)"
@@ -2834,7 +2848,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'schedules'">
       <div class="top"><h1>定时任务</h1>
-        <div class="sub">5 段 cron（分 时 日 月 周，服务器本地时区）自动触发套件。</div></div>
+        <div class="sub">点选频率和时间，自动触发套件（服务器本地时区）。</div></div>
       <div class="card"><div class="sect">定时任务</div>
         <table v-if="schedules.length">
           <tr><th>套件</th><th>cron</th><th>状态</th><th>下次执行</th><th>上次执行</th><th></th></tr>
@@ -2919,7 +2933,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'vars'">
       <div class="top"><h1>变量管理</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newVariable">＋ 新建变量</button>
-        <div class="sub">注入顺序：提取变量 &gt; 环境变量（当前 {{ envName }}）&gt; 全局变量；secret 脱敏显示，注入用真实值。填写用例时可点「插入变量」选择。</div></div>
+        <div class="sub">注入顺序：提取变量 &gt; 环境变量（当前 {{ envName }}）&gt; 全局变量；保密变量脱敏显示，执行时用真实值。填写用例时可点「插入变量」选择。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: varTab === 'global' }" @click="varTab = 'global'">全局变量</button>
         <button class="chip" :class="{ on: varTab === 'env' }" @click="varTab = 'env'">环境变量</button>
@@ -2950,7 +2964,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field" v-if="variableEdit.scope === 'env'"><label>所属环境</label>
             <select v-model="variableEdit.env_name">
               <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
-          <div class="field"><label>secret（脱敏显示）</label>
+          <div class="field"><label>保密（脱敏显示）</label>
             <select v-model="variableEdit.is_secret"><option :value="false">否</option>
               <option :value="true">是</option></select></div>
         </div>
@@ -2972,7 +2986,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>Mock 规则</h1><span class="sp"></span>
         <button class="btn ghost" @click="page = 'tools'; toolTab = 'mock'">← 工具</button>
         <button class="btn" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button>
-        <div class="sub">内置 Mock 服务：请求 /mock/路径 按规则返回（路径支持 {参数} 单段与 * 通配）。is_mock 用例把环境 mock_url 填 builtin 即指向本服务（按当前项目隔离）。</div></div>
+        <div class="sub">模拟服务：请求 /mock/路径 按规则返回（路径里 {参数} 匹配一段，* 通配）。用例选「走模拟服务」并在环境里点「内建」即指向本服务。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>名称</th><th>方法</th><th>路径</th><th>状态码</th><th>响应体</th><th>启用</th><th></th></tr>
         <tr v-for="r in mockRules" :key="r.id">
@@ -2997,18 +3011,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>状态码</label><input type="number" v-model.number="mockEdit.status_code">
             <PickChips :options="[200, 201, 400, 401, 404, 500].map((n: number) => ({ label: String(n), value: n }))"
               @pick="(v: any) => mockEdit!.status_code = v" /></div>
-          <div class="field"><label>延迟 delay_ms（0~5000）</label>
+          <div class="field"><label>延迟毫秒（0~5000，0 不延迟）</label>
             <input type="number" v-model.number="mockEdit.delay_ms">
             <PickChips :options="[{label:'无延迟',value:0},{label:'100ms',value:100},{label:'500ms',value:500},{label:'1 秒',value:1000}]"
               @pick="(v: any) => mockEdit!.delay_ms = v" /></div>
           <div class="field"><label>启用</label>
             <select v-model="mockEdit.enabled"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
-          <div class="field full"><label>响应头 headers（JSON）</label>
+          <div class="field full"><label>响应头（点选模板或填 JSON）</label>
             <textarea class="mono" rows="2" v-model="mockEdit.headers_text"></textarea>
             <PickChips :options="MOCK_HEADER_PICKS"
               @pick="(v: any) => mockEdit!.headers_text = v" /></div>
-          <div class="field full"><label>响应体 body（JSON 或纯文本）</label>
+          <div class="field full"><label>响应体（点选模板或填 JSON/纯文本）</label>
             <textarea class="mono" rows="4" v-model="mockEdit.body"></textarea>
             <PickChips :options="MOCK_BODY_PICKS"
               @pick="(v: any) => mockEdit!.body = v" /></div>
@@ -3162,34 +3176,34 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
       </div>
       <div class="card" v-if="notify && toolTab === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
-        <p class="mut" style="margin-bottom:12px">钉钉 / 企业微信 webhook 与邮件 SMTP。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。</p>
+        <p class="mut" style="margin-bottom:12px">钉钉 / 企业微信机器人地址 与邮件通知。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。</p>
         <div class="sect" style="font-size:13.5px">钉钉
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.dingtalk_enabled"> 启用</label></div>
         <div class="form">
-          <div class="field full"><label>钉钉 webhook</label><input class="mono" v-model="notify.dingtalk_webhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div>
-          <div class="field"><label>加签密钥 secret（机器人安全设置选「加签」时填）</label><input type="password" v-model="notify.dingtalk_secret"></div>
+          <div class="field full"><label>钉钉机器人地址</label><input class="mono" v-model="notify.dingtalk_webhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div>
+          <div class="field"><label>加签密钥（机器人安全设置选「加签」时填）</label><input type="password" v-model="notify.dingtalk_secret"></div>
         </div>
         <div class="sect" style="font-size:13.5px;margin-top:16px">企业微信
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.wechat_enabled"> 启用</label></div>
         <div class="form">
-          <div class="field full"><label>企业微信 webhook</label><input class="mono" v-model="notify.wechat_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."></div>
+          <div class="field full"><label>企业微信机器人地址</label><input class="mono" v-model="notify.wechat_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."></div>
         </div>
-        <div class="sect" style="font-size:13.5px;margin-top:16px">邮件 SMTP
+        <div class="sect" style="font-size:13.5px;margin-top:16px">邮件通知
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.email_enabled"> 启用</label></div>
         <div class="form">
-          <div class="field"><label>SMTP 主机</label><input class="mono" v-model="notify.smtp_host" placeholder="smtp.qq.com">
+          <div class="field"><label>邮件服务器主机</label><input class="mono" v-model="notify.smtp_host" placeholder="smtp.qq.com">
             <PickChips :options="['smtp.qq.com', 'smtp.163.com', 'smtp.gmail.com', 'smtp.exmail.qq.com']"
               @pick="(v: any) => notify!.smtp_host = v" /></div>
-          <div class="field"><label>SMTP 端口</label><input type="number" v-model.number="notify.smtp_port">
+          <div class="field"><label>邮件服务器端口</label><input type="number" v-model.number="notify.smtp_port">
             <PickChips :options="[{label:'SSL 465',value:465},{label:'STARTTLS 587',value:587},{label:'25',value:25}]"
               @pick="(v: any) => notify!.smtp_port = v" /></div>
-          <div class="field"><label>SMTP 账号</label><input v-model="notify.smtp_user"></div>
-          <div class="field"><label>SMTP 密码 / 授权码</label><input type="password" v-model="notify.smtp_password"></div>
+          <div class="field"><label>邮件账号</label><input v-model="notify.smtp_user"></div>
+          <div class="field"><label>邮件密码 / 授权码</label><input type="password" v-model="notify.smtp_password"></div>
           <div class="field"><label>加密方式</label>
             <select v-model="notify.smtp_use_ssl"><option :value="true">SSL（常用 465 端口）</option><option :value="false">非 SSL（可勾 STARTTLS）</option></select></div>
-          <div class="field"><label>STARTTLS（非 SSL 时）</label>
+          <div class="field"><label>加密连接（STARTTLS，非 SSL 时）</label>
             <select v-model="notify.smtp_use_tls"><option :value="true">启用</option><option :value="false">不启用</option></select></div>
-          <div class="field"><label>发件人（留空用 SMTP 账号）</label><input v-model="notify.email_from"></div>
+          <div class="field"><label>发件人（留空用 邮件账号）</label><input v-model="notify.email_from"></div>
           <div class="field"><label>收件人（多个用逗号分隔）</label><input v-model="notify.email_recipients"></div>
           <div class="field full"><label>报告链接（通知里附带，可留空）</label><input class="mono" v-model="notify.report_link" placeholder="https://..."></div>
         </div>
@@ -3214,7 +3228,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => redisCfg!.redis_host = v" /></div>
           <div class="field"><label>端口</label><input type="number" v-model.number="redisCfg.redis_port">
             <PickChips :options="[{label:'默认 6379',value:6379}]" @pick="(v: any) => redisCfg!.redis_port = v" /></div>
-          <div class="field"><label>DB</label><input type="number" v-model.number="redisCfg.redis_db">
+          <div class="field"><label>数据库编号（默认 0）</label><input type="number" v-model.number="redisCfg.redis_db">
             <PickChips :options="[0,1,2,3].map((n: number) => ({ label: 'DB ' + n, value: n }))"
               @pick="(v: any) => redisCfg!.redis_db = v" /></div>
           <div class="field"><label>用户名（可选）</label><input v-model="redisCfg.redis_username"></div>
@@ -3224,7 +3238,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn" :disabled="!isGlobalAdmin" @click="saveRedis">保存</button>
           <button class="btn ghost" @click="testRedis">测试连接</button>
-          <input class="search" style="flex:none;width:200px" v-model="redisPattern" placeholder="key 模式，如 user:*" @keyup.enter="searchRedisKeys" @keyup.esc="redisPattern = '*'">
+          <input class="search" style="flex:none;width:200px" v-model="redisPattern" placeholder="键名模式，如 user:*" @keyup.enter="searchRedisKeys" @keyup.esc="redisPattern = '*'">
           <button class="chip" @click="searchRedisKeys">查看 key</button>
         </div>
         <p class="mut" v-if="redisMsg" style="margin-top:8px">{{ redisMsg }}</p>
@@ -3239,14 +3253,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <p class="mut">CI 调用 <code class="mono">POST /api/ci/run</code>，请求头
           <code class="mono">X-CI-Token: &lt;token&gt;</code>，body
           <code class="mono">{"suite_id": 套件id}</code>，返回 run_id 后轮询
-          <code class="mono">GET /api/runs/{id}</code>（需登录 token）。
-          当前 token：{{ ciToken.configured ? '已生成（' + ciToken.masked + '，' +
+          <code class="mono">GET /api/runs/{id}</code>（需登录令牌）。
+          当前令牌：{{ ciToken.configured ? '已生成（' + ciToken.masked + '，' +
             (ciToken.created_at || '').slice(0,10) + '）' : '未生成' }}</p>
         <div class="log" v-if="ciGenerated" style="margin-top:10px">{{ ciGenerated }}</div>
         <p class="mut" v-if="ciGenerated" style="color:var(--warn);margin-top:6px">
-          明文仅本次显示，请立即保存到 CI 密钥配置；重新生成会使旧 token 失效。</p>
+          明文仅本次显示，请立即保存到 CI 密钥配置；重新生成会使旧令牌失效。</p>
         <div style="margin-top:12px;display:flex;gap:8px">
-          <button class="btn" :disabled="!isGlobalAdmin" @click="generateCiToken">重新生成 token</button>
+          <button class="btn" :disabled="!isGlobalAdmin" @click="generateCiToken">重新生成令牌</button>
           <button class="btn ghost" :disabled="!isGlobalAdmin || !ciToken.configured"
             @click="revokeCiToken">撤销</button></div>
       </div>
@@ -3301,14 +3315,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
           <div class="form" style="margin-top:8px">
             <LocatorTpl v-if="stepNeeds(st.keyword).by" :target="st" />
-            <div class="field" v-if="stepNeeds(st.keyword).by"><label>定位方式 by</label>
+            <div class="field" v-if="stepNeeds(st.keyword).by"><label>定位方式</label>
               <select v-model="st.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
               <div class="help">{{ locatorGuide(st.by).help }}</div></div>
             <div class="field" v-if="stepNeeds(st.keyword).value">
-              <label>{{ stepLocatorTitle(st.keyword) }} value</label>
+              <label>{{ stepLocatorTitle(st.keyword) }}</label>
               <input class="mono" v-model="st.value" :placeholder="'例：' + locatorGuide(st.by).example"></div>
             <div class="field" v-if="stepNeeds(st.keyword).data">
-              <label>{{ stepDataGuide(st.keyword).title }} data</label>
+              <label>{{ stepDataGuide(st.keyword).title }}</label>
               <input class="mono" v-model="st.data" :placeholder="'例：' + stepDataGuide(st.keyword).example">
               <PickChips :options="stepDataPicks(st.keyword)" @pick="(v: any) => st.data = v" />
               <div class="help">{{ stepDataGuide(st.keyword).help }}</div></div>
@@ -3338,11 +3352,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button :class="{ on: assertTab === 'methods' }" @click="assertTab = 'methods'">① 断言方式</button>
         <button :class="{ on: assertTab === 'combos' }" @click="assertTab = 'combos'">② 多重断言组合</button>
       </div>
-      <div class="toolbar">
-        <button class="chip" :class="{ on: !assertKindFilter }" @click="assertKindFilter = ''">全部</button>
-        <button class="chip kind-api" :class="{ on: assertKindFilter === 'api' }" @click="assertKindFilter = 'api'">接口</button>
-        <button class="chip kind-ui" :class="{ on: assertKindFilter === 'ui' }" @click="assertKindFilter = 'ui'">UI</button>
+      <div class="assertkindcards">
+        <button class="assertkind api" :class="{ on: assertKindFilter === 'api' }"
+          @click="assertKindFilter = assertKindFilter === 'api' ? '' : 'api'">
+          <span class="assertkindtile">接</span>
+          <span><b>接口断言</b><span class="mut">{{ assertCounts('api').methods }} 种方式 · {{ assertCounts('api').combos }} 个组合</span></span>
+          <span v-if="assertKindFilter === 'api'" class="assertkindcheck">✓</span></button>
+        <button class="assertkind ui" :class="{ on: assertKindFilter === 'ui' }"
+          @click="assertKindFilter = assertKindFilter === 'ui' ? '' : 'ui'">
+          <span class="assertkindtile">UI</span>
+          <span><b>UI 断言</b><span class="mut">{{ assertCounts('ui').methods }} 种方式 · {{ assertCounts('ui').combos }} 个组合</span></span>
+          <span v-if="assertKindFilter === 'ui'" class="assertkindcheck">✓</span></button>
       </div>
+      <p class="mut" style="margin:-4px 0 12px">点卡片只看这一类，再点一次看全部。停用 = 填写时不可选，存量用例照常执行。</p>
 
       <template v-if="assertTab === 'methods'">
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
@@ -3353,7 +3375,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td><span class="tag" :class="m.kind === 'ui' ? 'ui' : 'api'">{{ m.kind === 'ui' ? 'UI' : '接口' }}</span></td>
           <td>{{ OPERATOR_LABELS[m.operator] || m.operator }}</td>
           <td class="mut">{{ (m.params || []).map((x: AnyObj) => x.label + (x.required ? ' *' : '')).join('、') || '无' }}</td>
-          <td><span class="tag" :class="m.enabled ? 'ok' : 'warn'">{{ m.enabled ? '启用' : '停用' }}</span></td>
+          <td><span class="tag" :class="m.enabled ? 'ok' : 'warn'">{{ m.enabled ? '启用' : '已停用' }}</span>
+            <div class="mut" v-if="!m.enabled">填写不可选，存量照跑</div></td>
           <td class="mut">{{ m.ref_case_count }} 条用例 · {{ m.ref_step_count }} 处</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="editMethod(m)">编辑</button>
@@ -3375,8 +3398,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>名称</label><input v-model="methodEdit.name" placeholder="如 状态码等于"></div>
           <div class="field"><label>运算符</label>
             <select v-model="methodEdit.operator">
-              <option v-for="(label, value) in OPERATOR_LABELS" :key="value" :value="value">{{ label }}</option>
-            </select></div>
+              <option v-for="value in OPERATORS_BY_KIND[methodEdit.kind]" :key="value" :value="value">{{ OPERATOR_LABELS[value] }}</option>
+            </select><div class="help">只列 runner 能执行的运算符，配得出 = 跑得了</div></div>
           <div class="field"><label>说明</label><input v-model="methodEdit.description"></div>
           <div class="field"><label>启用</label>
             <div class="toolbar" style="margin:0">
@@ -3416,8 +3439,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <tr v-for="t in filteredAssertionTemplates" :key="t.id">
           <td><b>{{ t.name }}</b><div class="mut">{{ t.description }}</div></td>
           <td><span class="tag" :class="(t.kind || 'api') === 'ui' ? 'ui' : 'api'">{{ (t.kind || 'api') === 'ui' ? 'UI' : '接口' }}</span></td>
-          <td class="mut">{{ t.assertions.map((a: AnyObj) => ((t.kind || 'api') === 'ui' ? uiAssertMeta(a.type).label : assertMeta(a.type).label) + ' ' + (a.value || '')).join(' · ') }}
-            <span v-if="t.sql_assertions?.length">· SQL 断言 {{ t.sql_assertions.length }} 条</span></td>
+          <td class="mut"><span v-for="(a, i) in t.assertions" :key="i" :class="{ missingassert: a.missing }">
+              {{ i ? ' · ' : '' }}{{ a.missing ? '⚠ 缺失方式「' + (a.method_name || a.type) + '」' : ((t.kind || 'api') === 'ui' ? uiAssertMeta(a.type).label : assertMeta(a.type).label) + ' ' + (a.value || '') }}</span>
+            <span v-if="t.sql_assertions?.length">· SQL 断言 {{ t.sql_assertions.length }} 条</span>
+            <span v-if="t.missing_count" class="missingassert"> · {{ t.missing_count }} 项方式已删除，请编辑组合换一种方式</span></td>
           <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="assertionEdit = JSON.parse(JSON.stringify(t))">编辑</button>
@@ -3439,9 +3464,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="sect" style="margin-top:16px">组合的断言行（每行选一种断言方式，多行 = 多重断言）</div>
         <div class="kvrow assert" v-for="(row, i) in assertionEdit.assertions" :key="i">
           <div><label>断言方式</label>
-            <select v-model="row.type" @change="onAssertMethodChange(row, assertionEdit.kind)">
-              <option v-for="t in methodOptions(assertionEdit.kind, row.type)" :key="t.value"
-                :value="t.value">{{ t.label }}</option></select></div>
+            <select :value="row.method_id || ''" :class="{ missingassert: row.missing }"
+              @change="onComboMethodChange(row, assertionEdit.kind, $event)">
+              <option v-if="row.missing" value="" disabled>⚠ 缺失方式「{{ row.method_name || row.type }}」已删除，请换一种</option>
+              <option v-for="t in methodOptions(assertionEdit.kind, row.type)" :key="t.id"
+                :value="t.id">{{ t.label }}{{ t.enabled ? '' : '（已停用）' }}</option></select>
+            <div class="help missingassert" v-if="row.missing">原方式已删除，这行套用前请换一种方式</div></div>
           <div v-for="param in methodParams(assertionEdit.kind, row.type)" :key="param.key">
             <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
             <input class="mono" v-model="row[param.key]" :placeholder="param.placeholder || ''">
@@ -3507,20 +3535,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             </div></div>
           <div class="field full"><label>说明</label><input v-model="caseTemplateEdit.description"></div>
           <template v-if="caseTemplateEdit.kind === 'api'">
-            <div class="field"><label>预填方法 method</label>
+            <div class="field"><label>预填请求方式</label>
               <select v-model="caseTemplateEdit.fields.method"><option>get</option><option>post</option>
                 <option>put</option><option>delete</option><option>patch</option></select></div>
-            <div class="field"><label>预填地址 path</label><input class="mono" v-model="caseTemplateEdit.fields.path" list="api-path-suggest"></div>
+            <div class="field"><label>预填接口地址</label><input class="mono" v-model="caseTemplateEdit.fields.path" list="api-path-suggest"></div>
             <div class="field"><label>预填模块</label>
               <ComboBox v-model="caseTemplateEdit.fields.feature" :options="allFeatures" noun="模块" /></div>
             <div class="field"><label>预填场景</label>
               <ComboBox v-model="caseTemplateEdit.fields.story" :options="allStories" noun="场景" /></div>
-            <div class="field full"><label>预填断言 check（原始格式，如 {'code': 200}）</label>
-              <input class="mono" v-model="caseTemplateEdit.fields.check">
+            <div class="field full"><label>预填断言（点选，不用写字典）</label>
+              <input class="mono" v-model="caseTemplateEdit.fields.check" readonly tabindex="-1" aria-readonly="true" placeholder="点下方选项填入">
               <PickChips :options="[{label:'code=200',value:'{\'code\': 200}'},{label:'状态码+code',value:'{\'status_code\': 200, \'code\': 200}'}]"
                 @pick="(v: any) => caseTemplateEdit!.fields.check = v" /></div>
-            <div class="field full"><label>预填提取 jsonExData（原始格式，如 {'token': 'token'}）</label>
-              <input class="mono" v-model="caseTemplateEdit.fields.jsonExData">
+            <div class="field full"><label>预填提取（点选，不用写字典）</label>
+              <input class="mono" v-model="caseTemplateEdit.fields.jsonExData" readonly tabindex="-1" aria-readonly="true" placeholder="点下方选项填入">
               <PickChips :options="[{label:'提取 token',value:'{\'token\': \'token\'}'},{label:'提取 id',value:'{\'id\': \'id\'}'}]"
                 @pick="(v: any) => caseTemplateEdit!.fields.jsonExData = v" /></div>
           </template>
@@ -3542,15 +3570,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             </div>
             <div class="form" style="margin-top:8px">
               <LocatorTpl v-if="stepNeeds(st.fields.keyword).by" :target="st.fields" />
-              <div class="field" v-if="stepNeeds(st.fields.keyword).by"><label>定位方式 by</label>
+              <div class="field" v-if="stepNeeds(st.fields.keyword).by"><label>定位方式</label>
                 <select v-model="st.fields.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
                 <div class="help">{{ locatorGuide(st.fields.by).help }}</div></div>
               <div class="field" v-if="stepNeeds(st.fields.keyword).value">
-                <label>{{ stepLocatorTitle(st.fields.keyword) }} value</label>
+                <label>{{ stepLocatorTitle(st.fields.keyword) }}</label>
                 <input class="mono" v-model="st.fields.value"
                   :placeholder="'例：' + locatorGuide(st.fields.by).example"></div>
               <div class="field" v-if="stepNeeds(st.fields.keyword).data">
-                <label>{{ stepDataGuide(st.fields.keyword).title }} data</label>
+                <label>{{ stepDataGuide(st.fields.keyword).title }}</label>
                 <input class="mono" v-model="st.fields.data"
                   :placeholder="'例：' + stepDataGuide(st.fields.keyword).example">
                 <PickChips :options="stepDataPicks(st.fields.keyword)"

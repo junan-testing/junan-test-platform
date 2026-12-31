@@ -343,6 +343,10 @@ class AssertionMethod(models.Model):
     description = models.CharField(max_length=500, default="", blank=True)
     enabled = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
+    # UI 方式与断言关键字单一数据源：同一行定义两处视图，改一处同步另一处。
+    keyword = models.OneToOneField(
+        Keyword, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="assertion_method")
 
     class Meta:
         db_table = "assertion_methods"
@@ -365,6 +369,28 @@ class AssertionTemplate(models.Model):
 
     class Meta:
         db_table = "assertion_templates"
+
+
+class AssertionComboItem(models.Model):
+    """组合对断言方式的外键引用（assertions JSON 仅作兼容缓存）。
+
+    方式改名时经外键读到新 code/name 自动同步；方式删除后 method 置空，
+    snapshot_code/name 保留原样供组合标红缺失，不悄悄失效。
+    """
+    template = models.ForeignKey(AssertionTemplate, on_delete=models.CASCADE,
+                                 related_name="combo_items")
+    method = models.ForeignKey(AssertionMethod, null=True, blank=True,
+                               on_delete=models.SET_NULL,
+                               related_name="combo_items")
+    position = models.IntegerField(default=0)
+    is_sql = models.BooleanField(default=False)
+    values = models.JSONField(default=dict)  # {value,field,by,element,sql,expected,...}
+    snapshot_code = models.CharField(max_length=80, default="", blank=True)
+    snapshot_name = models.CharField(max_length=120, default="", blank=True)
+
+    class Meta:
+        db_table = "assertion_combo_items"
+        ordering = ["position", "id"]
 
 
 class CaseTemplate(models.Model):

@@ -235,3 +235,18 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .dark .chip.kind-ui{background:#2a1450;border-color:#4a2a7a;color:#bf8bff}
 .dark .chip.kind-api.on{background:#0a84ff;border-color:#0a84ff;color:#fff}
 .dark .chip.kind-ui.on{background:#8e4de8;border-color:#8e4de8;color:#fff}
+.assertkindcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:12px}
+.assertkind{display:flex;align-items:center;gap:12px;text-align:left;background:var(--card,#fff);border:1px solid var(--line);border-radius:14px;padding:12px 14px;cursor:pointer;color:var(--ink)}
+.assertkind b{display:block;font-size:15px}.assertkind .mut{display:block;font-size:12px;margin-top:2px}
+.assertkindtile{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-weight:700;flex:none}
+.assertkind.api .assertkindtile{background:#e8f4ff;color:#0071e3}
+.assertkind.ui .assertkindtile{background:#f3eaff;color:#7d2ae8}
+.assertkind.api.on{background:#0071e3;border-color:#0071e3;color:#fff}
+.assertkind.ui.on{background:#7d2ae8;border-color:#7d2ae8;color:#fff}
+.assertkind.on .mut{color:rgba(255,255,255,.85)}
+.assertkind.on .assertkindtile{background:rgba(255,255,255,.22);color:#fff}
+.assertkindcheck{margin-left:auto;font-weight:700}
+.missingassert{color:#d70015;font-weight:600}
+.dark .assertkind.api .assertkindtile{background:#0a2a4a;color:#409cff}
+.dark .assertkind.ui .assertkindtile{background:#2a1450;color:#bf8bff}
+.dark .missingassert{color:#ff453a}
