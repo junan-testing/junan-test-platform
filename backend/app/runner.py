@@ -12,7 +12,8 @@ Literal cells are parsed with ast.literal_eval (no eval). Cells containing
 function calls (e.g. captcha OCR get_res_sn_text()) fail honestly; that
 pre-processing is still unimplemented.
 """
-import ast, json, mimetypes, os, re, time
+import ast, json, mimetypes, os, re, shlex, time
+from app.datasources import parse_ds_prefix, route as ds_route
 from datetime import date, datetime
 from decimal import Decimal
 import requests
@@ -124,64 +125,164 @@ class DbError(Exception):
     """Database not configured / unreachable / SQL error; message is user-facing."""
 
 def _scrub(text, env):
-    password = getattr(env, "db_password", "") or ""
-    return text.replace(password, "******") if password else text
+    passwords = [getattr(env, "db_password", "") or ""]
+    for d in getattr(env, "datasource_list", None) or []:
+        passwords.append((d.get("password") if isinstance(d, dict)
+                          else getattr(d, "password", "")) or "")
+    for password in passwords:
+        if password:
+            text = text.replace(password, "******")
+    return text
+
+def _ds_dicts(env):
+    """环境的数据源列表（dict）；无则存量单库字段合成默认主库。"""
+    raw = getattr(env, "datasource_list", None)
+    if raw:
+        out = []
+        for d in raw:
+            out.append(dict(d) if isinstance(d, dict) else {
+                k: getattr(d, k, None) for k in (
+                    "id", "name", "purpose", "db_type", "host", "port", "db_name",
+                    "username", "password", "is_default", "shard_enabled",
+                    "logical_name", "shard_strategy", "shard_field",
+                    "shard_count", "shard_range_size", "table_template",
+                    "db_template")})
+        if out:
+            return out
+    if getattr(env, "db_host", "") or getattr(env, "db_name", ""):
+        return [{"name": "主库", "purpose": "主库", "db_type": "mysql",
+                 "host": env.db_host or "", "port": env.db_port or 3306,
+                 "db_name": env.db_name or "", "username": env.db_user or "",
+                 "password": env.db_password or "", "is_default": True,
+                 "shard_enabled": False}]
+    return []
+
 
 class DbSession:
-    """Lazy PyMySQL connection from the environment config, one per attempt.
+    """多数据源连接池（懒连接，按 数据源+物理库 缓存），一次尝试一个。
 
-    `connect` is injectable for tests; production uses pymysql with DictCursor,
-    matching the old framework's Database.get_one (first row as dict).
-    """
+    SQL 前缀 /*ds:订单库;shard:键值*/ 选数据源并分片路由；不写用默认库。
+    `connect` 可注入测试（MySQL 口径 kwargs）；生产按类型连
+    PyMySQL / psycopg2 / redis。"""
     def __init__(self, env, connect=None):
         self.env = env
         self._connect = connect
-        self._conn = None
+        self._conns = {}
+        self._sources = _ds_dicts(env)
 
-    def _open(self):
-        if self._conn is not None:
-            return self._conn
-        env = self.env
-        if not getattr(env, "db_host", ""):
-            raise DbError(f"环境「{getattr(env, 'name', '')}」未配置数据库主机 db_host，数据库操作未执行")
-        connect = self._connect
-        if connect is None:
-            import pymysql
-            from pymysql.cursors import DictCursor
-            def connect(**kwargs):
-                return pymysql.connect(cursorclass=DictCursor, **kwargs)
-        try:
-            self._conn = connect(host=env.db_host, port=env.db_port or 3306,
-                                 user=env.db_user or "", password=env.db_password or "",
-                                 database=env.db_name or None, charset="utf8mb4",
-                                 connect_timeout=5, autocommit=True)
-        except Exception as exc:
-            raise DbError(f"数据库连接失败（{env.db_host}:{env.db_port or 3306}/"
-                          f"{env.db_name or ''}）：{_scrub(str(exc), env)}") from exc
-        return self._conn
+    def _pick(self, name):
+        if not self._sources:
+            raise DbError(f"环境「{getattr(self.env, 'name', '')}」未配置数据库主机/数据源，"
+                          "请在环境页添加数据源后重试，数据库操作未执行")
+        if name:
+            for d in self._sources:
+                if str(d.get("name")) == name or str(d.get("id")) == name:
+                    return d
+            names = "、".join(str(d.get("name")) for d in self._sources)
+            raise DbError(f"数据源「{name}」在环境「{getattr(self.env, 'name', '')}」"
+                          f"不存在（现有：{names}），数据库操作未执行")
+        for d in self._sources:
+            if d.get("is_default"):
+                return d
+        return self._sources[0]
 
-    def execute_one(self, sql):
-        """Run one SQL; SELECT returns first row dict (or None), writes return
-        {'affected_rows': n} so cleanup statements can be asserted too."""
-        conn = self._open()
+    def _scrub_ds(self, text, ds):
+        pw = ds.get("password") or ""
+        return text.replace(pw, "******") if pw else text
+
+    def _open(self, ds, db_name):
+        key = (str(ds.get("name")), db_name)
+        if key in self._conns:
+            return self._conns[key]
+        if not ds.get("host"):
+            raise DbError(f"数据源「{ds.get('name')}」未配置数据库主机，数据库操作未执行")
+        db_type = str(ds.get("db_type") or "mysql").lower()
         try:
-            with conn.cursor() as cur:
-                cur.execute(sql)
-                if cur.description is None:
-                    return {"affected_rows": cur.rowcount}
-                return cur.fetchone()
+            if self._connect is not None:
+                conn = self._connect(
+                    host=ds["host"], port=ds.get("port") or 3306,
+                    user=ds.get("username") or "",
+                    password=ds.get("password") or "",
+                    database=db_name or None, charset="utf8mb4",
+                    connect_timeout=5, autocommit=True)
+            elif db_type == "postgresql":
+                import psycopg2
+                import psycopg2.extras
+                conn = psycopg2.connect(
+                    host=ds["host"], port=ds.get("port") or 5432,
+                    user=ds.get("username") or "",
+                    password=ds.get("password") or "",
+                    dbname=db_name or None, connect_timeout=5)
+                conn.autocommit = True
+                conn._dict_cursor_factory = psycopg2.extras.RealDictCursor
+            elif db_type == "redis":
+                import redis as redis_lib
+                conn = redis_lib.Redis(
+                    host=ds["host"], port=ds.get("port") or 6379,
+                    username=ds.get("username") or None,
+                    password=ds.get("password") or None,
+                    db=int(db_name) if str(db_name or "").isdigit() else 0,
+                    socket_connect_timeout=5, decode_responses=True)
+                conn.ping()
+            else:
+                import pymysql
+                from pymysql.cursors import DictCursor
+                conn = pymysql.connect(
+                    host=ds["host"], port=ds.get("port") or 3306,
+                    user=ds.get("username") or "",
+                    password=ds.get("password") or "",
+                    database=db_name or None, charset="utf8mb4",
+                    connect_timeout=5, autocommit=True, cursorclass=DictCursor)
         except DbError:
             raise
         except Exception as exc:
-            raise DbError(f"SQL 执行失败：{_scrub(str(exc), self.env)}") from exc
+            raise DbError(f"数据库连接失败（数据源「{ds.get('name')}」"
+                          f"（{ds['host']}:{ds.get('port')}/{db_name or ''}）："
+                          f"{self._scrub_ds(str(exc), ds)}") from exc
+        self._conns[key] = conn
+        return conn
+
+    def execute_one(self, sql):
+        """跑一条 SQL/命令：先解析 ds 前缀选源+分片路由，再执行。
+        SELECT 返回首行 dict（或 None），写语句返回 {'affected_rows': n}；
+        Redis 数据源把文本当命令执行（如 GET key），返回 {'result': ...}。"""
+        ds_name, shard_key, clean = parse_ds_prefix(sql)
+        ds = self._pick(ds_name)
+        try:
+            routed = ds_route(ds, shard_key, clean)
+        except ValueError as exc:
+            raise DbError(str(exc)) from exc
+        conn = self._open(ds, routed["db_name"])
+        db_type = str(ds.get("db_type") or "mysql").lower()
+        try:
+            if db_type == "redis" and self._connect is None:
+                parts = shlex.split(routed["sql"])
+                if not parts:
+                    raise DbError("Redis 命令为空")
+                result = conn.execute_command(*parts)
+                return {"result": result}
+            factory = getattr(conn, "_dict_cursor_factory", None)
+            cur_ctx = conn.cursor(cursor_factory=factory) if factory else conn.cursor()
+            with cur_ctx as cur:
+                cur.execute(routed["sql"])
+                if cur.description is None:
+                    return {"affected_rows": cur.rowcount}
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+        except DbError:
+            raise
+        except Exception as exc:
+            raise DbError(f"SQL 执行失败（数据源「{ds.get('name')}」"
+                          f"{' 分片 ' + str(routed['shard']) if routed['shard'] is not None else ''}）："
+                          f"{self._scrub_ds(str(exc), ds)}") from exc
 
     def close(self):
-        if self._conn is not None:
+        for conn in self._conns.values():
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
+        self._conns = {}
 
 def _as_sql_list(value):
     """Single SQL/expected -> [value]; tuple/list literal -> list (multi)."""

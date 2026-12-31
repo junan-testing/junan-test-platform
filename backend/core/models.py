@@ -73,6 +73,42 @@ class Environment(models.Model):
         db_table = "environments"
 
 
+class DataSource(models.Model):
+    """环境下的数据源（一环境多库）：主库/订单库/日志库等各自一条。
+
+    shard_enabled 时本行是数据源组：logical_name 逻辑库/表名 + 分片规则
+    （mod 取模 / range 范围 / hash 哈希）+ 库名模板 order_db_{shard} +
+    表名模板 orders_{shard}，执行时按分片键值路由到物理库表。
+    用例 SQL 前缀 /*ds:名称;shard:键值*/ 选数据源，不写用默认库。
+    密码接口返回脱敏。"""
+    environment = models.ForeignKey(Environment, on_delete=models.CASCADE,
+                                    related_name="datasources")
+    name = models.CharField(max_length=80)
+    purpose = models.CharField(max_length=80, default="主库", blank=True)
+    db_type = models.CharField(max_length=20, default="mysql")  # mysql/postgresql/redis
+    host = models.CharField(max_length=200, default="", blank=True)
+    port = models.IntegerField(default=3306)
+    db_name = models.CharField(max_length=120, default="", blank=True)
+    username = models.CharField(max_length=120, default="", blank=True)
+    password = models.CharField(max_length=200, default="", blank=True)
+    is_default = models.BooleanField(default=False)
+    sort_order = models.IntegerField(default=0)
+    # 分库分表（数据源组）
+    shard_enabled = models.BooleanField(default=False)
+    logical_name = models.CharField(max_length=120, default="", blank=True)
+    shard_strategy = models.CharField(max_length=20, default="mod")
+    shard_field = models.CharField(max_length=80, default="", blank=True)
+    shard_count = models.IntegerField(default=0)
+    shard_range_size = models.IntegerField(default=0)
+    table_template = models.CharField(max_length=160, default="", blank=True)
+    db_template = models.CharField(max_length=160, default="", blank=True)
+
+    class Meta:
+        db_table = "data_sources"
+        ordering = ["sort_order", "id"]
+        unique_together = [("environment", "name")]
+
+
 class Run(models.Model):
     project = models.ForeignKey(Project, on_delete=models.CASCADE, null=True,
                                 related_name="runs")

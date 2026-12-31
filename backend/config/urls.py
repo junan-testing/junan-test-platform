@@ -43,6 +43,10 @@ urlpatterns = [
     path("api/environments", views.environments_view),
     path("api/environments/<int:env_id>", views.environment_detail),
     path("api/environments/<int:env_id>/db-test", views.environment_db_test),
+    path("api/environments/<int:env_id>/datasources", views.datasources_view),
+    path("api/datasources/preview", views.datasource_preview),
+    path("api/datasources/<int:ds_id>", views.datasource_detail),
+    path("api/datasources/<int:ds_id>/test", views.datasource_test),
     # 工具
     path("api/tools/keywords", views.tools_keywords),
     path("api/tools/field-guide", views.tools_field_guide),

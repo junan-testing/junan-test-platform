@@ -912,11 +912,10 @@ const ICONS = {
   chev: 'm9 5 7 7-7 7',
 }
 function newEnv() {
-  envEdit.value = { id: null, name: '', base_url: '', mock_url: '', db_host: '',
-    db_port: 3306, db_name: '', db_user: '', db_password: '' }
+  envEdit.value = { id: null, name: '', base_url: '', mock_url: '' }
 }
 function editEnv(e: AnyObj) {
-  envEdit.value = { ...e, db_password: e.db_password ? '******' : '' }
+  envEdit.value = { id: e.id, name: e.name, base_url: e.base_url, mock_url: e.mock_url }
 }
 async function saveEnvEdit() {
   const e = envEdit.value!
@@ -935,6 +934,96 @@ async function deleteEnv(e: AnyObj) {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
     message.value = `环境 ${e.name} 已删除`; await loadAll()
   })
+}
+
+// 一环境多数据源：环境 -> 数据源列表（分库分表为数据源组）
+const dsEdit = ref<AnyObj | null>(null)
+const dsTestResult = ref<Record<number, AnyObj>>({})
+const expandedEnv = ref<number | null>(null)
+const DS_PURPOSES = ['主库', '订单库', '日志库', '用户库', '商品库', '支付库', '报表库', '缓存']
+const DS_TYPES = [{ value: 'mysql', label: 'MySQL', port: 3306 },
+  { value: 'postgresql', label: 'PostgreSQL', port: 5432 },
+  { value: 'redis', label: 'Redis', port: 6379 }]
+function newDs(e: AnyObj) {
+  expandedEnv.value = e.id
+  dsEdit.value = { id: null, environment_id: e.id, name: '', purpose: '主库',
+    db_type: 'mysql', host: '', port: 3306, db_name: '', username: '',
+    password: '', is_default: !(e.datasources || []).length,
+    shard_enabled: false, logical_name: '', shard_strategy: 'mod',
+    shard_field: '', shard_count: 4, shard_range_size: 1000,
+    table_template: '', db_template: '' }
+}
+function editDs(e: AnyObj, d: AnyObj) {
+  expandedEnv.value = e.id
+  dsEdit.value = { ...d, environment_id: e.id,
+    password: d.password ? '******' : '' }
+}
+async function saveDs() {
+  const d = dsEdit.value!
+  await guard(async () => {
+    if (d.id) await api(`/api/datasources/${d.id}`, { method: 'PUT',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) })
+    else await api(`/api/environments/${d.environment_id}/datasources`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(d) })
+    message.value = `数据源 ${d.name} 已保存`; dsEdit.value = null; await loadAll()
+  })
+}
+async function deleteDs(d: AnyObj) {
+  if (!confirm(`删除数据源「${d.name}」？被用例引用的会被后端拦截并提示。`)) return
+  await guard(async () => {
+    await api(`/api/datasources/${d.id}`, { method: 'DELETE' })
+    message.value = `数据源 ${d.name} 已删除`; await loadAll()
+  })
+}
+async function testDs(d: AnyObj) {
+  dsTestResult.value[d.id] = { ok: null, message: '连接中…' }
+  try { dsTestResult.value[d.id] = await api(`/api/datasources/${d.id}/test`, { method: 'POST' }) }
+  catch (err) { dsTestResult.value[d.id] = { ok: false, message: String(err) } }
+}
+function dsTypeLabel(t: string) {
+  return DS_TYPES.find(x => x.value === t)?.label || t
+}
+function onDsTypeChange() {
+  const t = DS_TYPES.find(x => x.value === dsEdit.value!.db_type)
+  if (t) dsEdit.value!.port = t.port
+}
+// 用例填写选数据源：跨环境按名称去重（执行时按所选环境同名数据源连）
+function dsOptions() {
+  const seen = new Map<string, AnyObj>()
+  for (const e of envs.value) for (const d of e.datasources || [])
+    if (!seen.has(d.name)) seen.set(d.name, d)
+  return [...seen.values()]
+}
+function dsByName(name: string) {
+  return dsOptions().find(d => d.name === name) || null
+}
+function crc32(text: string) {
+  let crc = 0xffffffff
+  for (const byte of new TextEncoder().encode(text)) {
+    crc ^= byte
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+function shardPreview(ds: AnyObj | null, shardKey: string) {
+  if (!ds) return '默认库（环境默认数据源）'
+  if (!ds.shard_enabled) return `库 ${ds.db_name || '-'}（未分片）`
+  const key = String(shardKey || '').trim()
+  if (!key || key.includes('{{'))
+    return `分片库：填分片键值（${ds.shard_field || '分片键'}）后预览路由`
+  const count = Number(ds.shard_count) || 0
+  if (!count) return '分片数未配置'
+  let idx = 0
+  const num = /^-?\d+(\.\d+)?$/.test(key) ? Math.trunc(Number(key)) : null
+  if (ds.shard_strategy === 'hash') idx = crc32(key) % count
+  else if (ds.shard_strategy === 'range') {
+    if (num === null) return '范围分片需数字分片键'
+    idx = Math.min(Math.floor(Math.abs(num) / (Number(ds.shard_range_size) || 1)), count - 1)
+  } else idx = num === null ? crc32(key) % count : Math.abs(num) % count
+  const db = String(ds.db_template || ds.db_name || '').replace('{shard}', String(idx))
+  const table = String(ds.table_template || '').replace('{shard}', String(idx))
+  return `分片 ${idx} → 库 ${db || '-'}${table ? ' / 表 ' + table : ''}`
 }
 // --- 傻瓜式填写整包：向导/变量池/数据资产/影响清单 -------------------------------
 const keywords = ref<AnyObj[]>([])
@@ -2037,8 +2126,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <button class="xbtn" @click="easy.assertions.splice(i, 1)">×</button>
             </div>
             <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 加一条断言</button>
-            <div class="sect" style="margin-top:16px">SQL 断言（可选多行，执行时连环境数据库校验）</div>
+            <div class="sect" style="margin-top:16px">SQL 断言（可选多行，选数据源执行；不选走默认库，分片库填分片键值自动路由）</div>
             <div class="kvrow" v-for="(row, i) in easy.sql_assertions" :key="i">
+              <div><label>数据源</label>
+                <select v-model="row.datasource">
+                  <option value="">默认库</option>
+                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
+                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
+              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
+                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
               <div><label>SQL 查询</label><input class="mono" v-model="row.sql"
                 placeholder="select name from ...">
                 <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'sql' })"
@@ -2048,7 +2144,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @pick="(v: any) => row.expected = v" /></div>
               <button class="xbtn" @click="easy.sql_assertions.splice(i, 1)">×</button>
             </div>
-            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '' })">＋ 加一条 SQL 断言</button>
+            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 加一条 SQL 断言</button>
             <div class="sect" style="margin-top:16px">提取变量（可加多行，类型可混搭）</div>
             <p class="mut">执行后存进变量池，后面用例用双花括号变量名引用；同一条用例可同时提取多个。</p>
             <div v-for="(row, i) in easy.extracts" :key="i" class="extractrow">
@@ -2064,6 +2160,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>{{ extractMeta(row.type).title }}</label>
                 <input class="mono" v-model="row.expression" :placeholder="extractMeta(row.type).ph">
                 <PickChips :options="extractPicks(row.type)" @pick="(v: any) => row.expression = v" /></div>
+              <div class="kvrow" v-if="row.type === 'sql'" style="margin-top:8px">
+                <div><label>数据源</label>
+                <select v-model="row.datasource">
+                  <option value="">默认库</option>
+                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
+                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
+              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
+                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
+              <span></span>
+              </div>
             </div>
             <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 加提取</button>
           </template>
@@ -2350,23 +2456,99 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'env'">
-      <div class="top"><h1>环境与数据库</h1><div class="sub">环境与数据库配置增删改；密钥脱敏显示（****** 表示不修改），不写入用例与 Excel。</div></div>
+      <div class="top"><h1>环境与数据库</h1><div class="sub">一环境多数据源：主库/订单库/日志库各一条，分库分表配数据源组（逻辑名+分片规则+库表模板）；用例 SQL 断言/提取时选数据源。密码脱敏（****** 表示不修改）。</div></div>
       <div class="card c2card">
-        <div class="c2group">环境与数据库<span class="c2line"></span></div>
-        <div class="c2item" v-for="(e, i) in envs" :key="e.id">
+        <div class="c2group">环境<span class="c2line"></span></div>
+        <template v-for="(e, i) in envs" :key="e.id">
+        <div class="c2item">
           <div class="c2tile" :class="ENV_TILES[i % ENV_TILES.length]">
             <svg viewBox="0 0 24 24"><path :d="i % 2 ? ICONS.server : ICONS.db" /></svg></div>
           <div class="c2grow"><span class="c2name">{{ e.name }} 环境</span>
             <span class="tag ok" v-if="e.name === envName">当前</span>
-            <div class="c2meta">{{ e.base_url || '未配置 base_url' }} · {{ e.db_host || '未配置数据库' }}<template v-if="e.db_host">:{{ e.db_port }}/{{ e.db_name }}</template>
+            <div class="c2meta">{{ e.base_url || '未配置 base_url' }} · {{ (e.datasources || []).length }} 个数据源
               <template v-if="dbTestResult[e.id]"> · {{ dbTestResult[e.id].message }}</template></div></div>
-          <button class="c2icon test" title="测试连接" @click="testDb(e)">
+          <button class="c2icon chev" :title="expandedEnv === e.id ? '收起数据源' : '展开数据源'"
+            @click="expandedEnv = expandedEnv === e.id ? null : e.id">
+            <svg viewBox="0 0 24 24" :style="{ transform: expandedEnv === e.id ? 'rotate(90deg)' : '' }"><path :d="ICONS.chev" /></svg></button>
+          <button class="c2icon test" title="测试默认数据源连接" @click="testDb(e)">
             <svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></button>
-          <button class="c2icon edit" title="编辑" :disabled="!canWrite" @click="editEnv(e)">
+          <button class="c2icon edit" title="编辑环境" :disabled="!canWrite" @click="editEnv(e)">
             <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon del" title="删除" :disabled="!canWrite" @click="deleteEnv(e)">
+          <button class="c2icon del" title="删除环境" :disabled="!canWrite" @click="deleteEnv(e)">
             <svg viewBox="0 0 24 24"><path :d="ICONS.trash" /></svg></button>
         </div>
+        <div v-if="expandedEnv === e.id" class="dslist">
+          <div class="c2item dsitem" v-for="(d, j) in e.datasources || []" :key="d.id">
+            <div class="c2tile" :class="ENV_TILES[(i + j + 1) % ENV_TILES.length]">
+              <svg viewBox="0 0 24 24"><path :d="ICONS.db" /></svg></div>
+            <div class="c2grow"><span class="c2name">{{ d.name }}</span>
+              <span class="tag ok" v-if="d.is_default">默认库</span>
+              <span class="tag" v-if="d.shard_enabled">分片×{{ d.shard_count }}</span>
+              <div class="c2meta">{{ d.purpose }} · {{ dsTypeLabel(d.db_type) }} · {{ d.host || '未配置主机' }}:{{ d.port }}/{{ d.shard_enabled && d.db_template ? d.db_template : d.db_name }}
+                <template v-if="dsTestResult[d.id]"> · {{ dsTestResult[d.id].message }}</template></div></div>
+            <button class="c2icon test" title="测试连接" @click="testDs(d)">
+              <svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></button>
+            <button class="c2icon edit" title="编辑数据源" :disabled="!canWrite" @click="editDs(e, d)">
+              <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
+            <button class="c2icon del" title="删除数据源" :disabled="!canWrite" @click="deleteDs(d)">
+              <svg viewBox="0 0 24 24"><path :d="ICONS.trash" /></svg></button>
+          </div>
+          <p class="mut" v-if="!(e.datasources || []).length" style="padding:8px 4px">暂无数据源，点下方新增（第一个自动为默认库）。</p>
+          <button class="c2add" :disabled="!canWrite" @click="newDs(e)">
+            <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增数据源</button>
+          <div class="c2form" v-if="dsEdit && dsEdit.environment_id === e.id">
+            <div class="sect">{{ dsEdit.id ? '编辑数据源 · ' + dsEdit.name : '新增数据源' }}（{{ e.name }} 环境）</div>
+            <div class="form">
+              <div class="field"><label>数据源名称（用例里按此名选）</label><input v-model="dsEdit.name" placeholder="订单库">
+                <PickChips :options="DS_PURPOSES" @pick="(v: any) => { dsEdit!.name = v; dsEdit!.purpose = v }" /></div>
+              <div class="field"><label>用途（点选或自定义）</label><input v-model="dsEdit.purpose" placeholder="主库/订单库/日志库">
+                <PickChips :options="DS_PURPOSES" @pick="(v: any) => dsEdit!.purpose = v" /></div>
+              <div class="field"><label>类型</label>
+                <select v-model="dsEdit.db_type" @change="onDsTypeChange">
+                  <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
+              <div class="field"><label>主机</label><input class="mono" v-model="dsEdit.host">
+                <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => dsEdit!.host = v" /></div>
+              <div class="field"><label>端口</label><input type="number" v-model.number="dsEdit.port"></div>
+              <div class="field"><label>{{ dsEdit.db_type === 'redis' ? 'DB 编号' : '库名' }}</label><input v-model="dsEdit.db_name"></div>
+              <div class="field"><label>用户名</label><input v-model="dsEdit.username"></div>
+              <div class="field"><label>密码（****** 表示不修改）</label>
+                <input type="password" v-model="dsEdit.password"></div>
+              <div class="field"><label>是否默认库（用例不选数据源时用它）</label>
+                <select v-model="dsEdit.is_default">
+                  <option :value="true">是，默认库</option><option :value="false">否</option></select></div>
+              <div class="field"><label>分库分表</label>
+                <select v-model="dsEdit.shard_enabled">
+                  <option :value="false">不分片，单库单表</option>
+                  <option :value="true">分片（数据源组）</option></select></div>
+            </div>
+            <template v-if="dsEdit.shard_enabled">
+              <div class="sect" style="margin-top:14px">分片规则（数据源组）</div>
+              <div class="form">
+                <div class="field"><label>逻辑表名（SQL 里写这个名）</label><input class="mono" v-model="dsEdit.logical_name" placeholder="orders"></div>
+                <div class="field"><label>分片方式</label>
+                  <select v-model="dsEdit.shard_strategy">
+                    <option value="mod">按字段取模</option>
+                    <option value="range">按范围分段</option>
+                    <option value="hash">哈希取模</option></select></div>
+                <div class="field"><label>分片字段</label><input class="mono" v-model="dsEdit.shard_field" placeholder="user_id">
+                  <PickChips :options="['user_id', 'order_id', 'id', 'merchant_id']" @pick="(v: any) => dsEdit!.shard_field = v" /></div>
+                <div class="field"><label>分片数</label><input type="number" v-model.number="dsEdit.shard_count">
+                  <PickChips :options="[2, 4, 8, 16, 32, 64]" @pick="(v: any) => dsEdit!.shard_count = v" /></div>
+                <div class="field" v-if="dsEdit.shard_strategy === 'range'"><label>每段大小（范围分片）</label>
+                  <input type="number" v-model.number="dsEdit.shard_range_size"></div>
+                <div class="field"><label>表名模板</label><input class="mono" v-model="dsEdit.table_template" placeholder="orders_{shard}"></div>
+                <div class="field"><label>库名模板</label><input class="mono" v-model="dsEdit.db_template" placeholder="order_db_{shard}"></div>
+                <div class="field"><label>预览：分片键值</label><input class="mono" v-model="dsEdit._previewKey" placeholder="如 1001">
+                  <div class="help">{{ shardPreview(dsEdit, dsEdit._previewKey || '') }}</div></div>
+              </div>
+            </template>
+            <div style="margin-top:14px;display:flex;gap:8px">
+              <button class="btn" @click="saveDs">保存数据源</button>
+              <button class="btn ghost" @click="dsEdit = null">取消</button></div>
+            <p class="mut" style="margin-top:8px">删除被用例引用的数据源会被拦截并提示影响用例；改名后用例 SQL 前缀需同步。</p>
+          </div>
+        </div>
+        </template>
         <p class="mut" v-if="!envs.length" style="padding:12px 4px">暂无环境，点下方新增。</p>
         <button class="c2add" :disabled="!canWrite" @click="newEnv">
           <span class="c2tile blue"><svg viewBox="0 0 24 24"><path :d="ICONS.plus" /></svg></span>新增环境</button>
@@ -2378,15 +2560,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="field"><label>接口地址 base_url</label><input class="mono" v-model="envEdit.base_url">
               <PickChips :options="['http://127.0.0.1:5173', 'https://staging.example.com', 'https://example.com']"
                 @pick="(v: any) => envEdit!.base_url = v" /></div>
-            <div class="field"><label>数据库主机</label><input class="mono" v-model="envEdit.db_host">
-              <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => envEdit!.db_host = v" /></div>
-            <div class="field"><label>端口</label><input type="number" v-model.number="envEdit.db_port">
-              <PickChips :options="[{label:'MySQL 3306',value:3306},{label:'PostgreSQL 5432',value:5432}]"
-                @pick="(v: any) => envEdit!.db_port = v" /></div>
-            <div class="field"><label>库名</label><input v-model="envEdit.db_name"></div>
-            <div class="field"><label>用户名</label><input v-model="envEdit.db_user"></div>
-            <div class="field"><label>密码（****** 表示不修改）</label>
-              <input type="password" v-model="envEdit.db_password"></div>
             <div class="field"><label>Mock 地址（填 builtin 指向内建 Mock）</label>
               <input class="mono" v-model="envEdit.mock_url" placeholder="builtin 或 https://mock.example.com">
               <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" /></div>
@@ -2394,7 +2567,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div style="margin-top:14px;display:flex;gap:8px">
             <button class="btn" @click="saveEnvEdit">保存</button>
             <button class="btn ghost" @click="envEdit = null">取消</button></div>
-          <p class="mut" style="margin-top:8px">删除二次确认；被套件/定时引用的环境删除时后端会拦截并提示影响。</p>
+          <p class="mut" style="margin-top:8px">数据库在环境行展开后按数据源增删改；删除被套件/定时引用的环境会被拦截。</p>
         </div>
       </div>
     </section>
@@ -3129,7 +3302,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <template v-if="assertionEdit.kind !== 'ui'">
         <div class="sect" style="margin-top:16px">SQL 断言行（可选多行）</div>
         <div class="kvrow" v-for="(row, i) in assertionEdit.sql_assertions" :key="i">
-          <div><label>SQL 查询</label><input class="mono" v-model="row.sql">
+          <div><label>数据源</label>
+                <select v-model="row.datasource">
+                  <option value="">默认库</option>
+                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
+                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
+              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
+                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
+              <div><label>SQL 查询</label><input class="mono" v-model="row.sql">
             <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'sql' })"
               @pick="(v: any) => row.sql = v" /></div>
           <div><label>期望包含</label><input class="mono" v-model="row.expected">
@@ -3137,7 +3317,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               @pick="(v: any) => row.expected = v" /></div>
           <button class="xbtn" @click="assertionEdit.sql_assertions.splice(i, 1)">×</button>
         </div>
-        <button class="addrow" @click="assertionEdit.sql_assertions.push({ sql: '', expected: '' })">＋ 加一条 SQL 断言</button>
+        <button class="addrow" @click="assertionEdit.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 加一条 SQL 断言</button>
         </template>
         <div style="margin-top:14px;display:flex;gap:8px">
           <button class="btn" @click="saveAssertionTemplate">保存</button>

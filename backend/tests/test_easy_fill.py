@@ -37,8 +37,10 @@ def test_easy_assemble_roundtrip_mixed_extracts_and_multi_assert():
                       "expression": "'id': '(.*?)'"},
                      {"type": "sql", "name": "row",
                       "expression": "select id from store"}],
-        "sql_assertions": [{"sql": "select name from store", "expected": "测试仓库"},
-                           {"sql": "select operator from log", "expected": "管理员"}],
+        "sql_assertions": [{"sql": "select name from store", "expected": "测试仓库",
+                            "datasource": "", "shard_key": ""},
+                           {"sql": "select operator from log", "expected": "管理员",
+                            "datasource": "", "shard_key": ""}],
         "files": [{"field": "file", "filename": "a.txt", "path": "/tmp/a.txt"}],
     }
     fields = assemble_easy({}, easy)

@@ -219,3 +219,6 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .dark .distbar.ui i{background:#6d4fa3}
 .assertsplit .num{color:var(--ink)}
 .clickcard:hover{transform:none;box-shadow:0 4px 14px rgba(0,0,0,.08)}
+.dslist{margin:0 0 8px 52px;border-left:2px solid var(--line);padding-left:14px}
+.dsitem{padding:9px 4px}
+@media(max-width:760px){.dslist{margin-left:8px}}

@@ -50,7 +50,7 @@ API_FIELDS_GUIDE = [
      "description": "只在 check 单字段填法时使用：填该字段的预期值。check 填多重断言字典时这里留空；check 留空只填 expected 时，断言响应文本包含 expected。",
      "example": "200"},
     {"field": "sql_check", "group": "断言", "title": "数据库校验 sql_check",
-     "description": "执行后连环境 MySQL 校验。单条：直接写一条 SQL。 多条：写元组 (\"SQL1\",\"SQL2\")，与 sql_expected 元组一一对应。判定：预期值包含在查询首行结果中即通过；insert/update/delete 写语句按影响行数判定，可用来做数据清理。sql_check 与 sql_expected 必须同时填，只填一个会如实报错。支持 {{变量名}}。",
+     "description": "执行后连所选数据源校验（环境页一环境多库：主库/订单库/日志库等；向导里下拉选，不选走默认库。Excel 原始写法在 SQL 前加前缀 /*ds:订单库;shard:{{user_id}}*/，分片库按分片键值路由到物理库表，SQL 里写逻辑表名即可）。单条：直接写一条 SQL。 多条：写元组 (\"SQL1\",\"SQL2\")，与 sql_expected 元组一一对应。判定：预期值包含在查询首行结果中即通过；insert/update/delete 写语句按影响行数判定，可用来做数据清理。sql_check 与 sql_expected 必须同时填，只填一个会如实报错。支持 {{变量名}}。",
      "example": "select name from base_data_store_center where code='test_ck_05';"},
     {"field": "sql_expected", "group": "断言", "title": "数据库预期 sql_expected",
      "description": "与 sql_check 配对。单条填预期值；多条填元组 (\"预期1\",\"预期2\") 与 sql_check 的 SQL 顺序一一对应。",

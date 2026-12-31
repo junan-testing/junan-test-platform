@@ -30,6 +30,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from app.excel_io import (API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook,
                           parse_workbook, template_workbook)
+from app.datasources import parse_ds_prefix, preview as ds_preview
 from app.easy_fill import assemble_easy
 from app.field_guide import FIELD_GUIDE
 from app.notify import MASK, make_summary, mask_webhook, send_notifications
@@ -39,7 +40,7 @@ from app.scheduler import next_run as cron_next_run
 from app.ui_runner import run_ui_case
 
 from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase,
-                     CaseIdCounter,
+                     CaseIdCounter, DataSource,
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
                      OperationLog, PlatformConfig, Project, ProjectMember, Run,
                      AssertionTemplate, Keyword, RunResult, Schedule, Suite,
@@ -158,11 +159,47 @@ def ui_out(c):
             "steps": [{"id": s.id, "fields": s.fields} for s in c.steps.all()]}
 
 
+DS_FIELDS = ("name", "purpose", "db_type", "host", "port", "db_name",
+             "username", "password", "is_default", "sort_order",
+             "shard_enabled", "logical_name", "shard_strategy", "shard_field",
+             "shard_count", "shard_range_size", "table_template", "db_template")
+
+
+def ds_out(d):
+    out = {"id": d.id, "environment_id": d.environment_id}
+    for k in DS_FIELDS:
+        out[k] = "******" if (k == "password" and d.password) else getattr(d, k)
+    return out
+
+
+def ensure_datasources(e):
+    """存量单库（seed/旧备份直写 env 字段）懒迁移为默认数据源，不丢配置。"""
+    if e.id and not e.datasources.exists() and (e.db_host or e.db_name or e.db_user):
+        DataSource.objects.create(
+            environment=e, name="主库", purpose="主库", db_type="mysql",
+            host=e.db_host or "", port=e.db_port or 3306,
+            db_name=e.db_name or "", username=e.db_user or "",
+            password=e.db_password or "", is_default=True)
+    return list(e.datasources.all()) if e.id else []
+
+
+def _sync_env_legacy(e):
+    """默认数据源镜像回 env 旧字段（兼容旧接口/旧测试口径）。"""
+    d = e.datasources.filter(is_default=True).first() or e.datasources.first()
+    if d:
+        e.db_host, e.db_port = d.host, d.port
+        e.db_name, e.db_user, e.db_password = d.db_name, d.username, d.password
+        e.save(update_fields=["db_host", "db_port", "db_name", "db_user",
+                              "db_password"])
+
+
 def env_out(e):
+    sources = ensure_datasources(e)
     return {"id": e.id, "project_id": e.project_id, "name": e.name,
             "base_url": e.base_url, "mock_url": e.mock_url,
             "db_host": e.db_host, "db_port": e.db_port, "db_name": e.db_name,
-            "db_user": e.db_user, "db_password": "******" if e.db_password else ""}
+            "db_user": e.db_user, "db_password": "******" if e.db_password else "",
+            "datasources": [ds_out(d) for d in sources]}
 
 
 def in_project_qs(model, p):
@@ -1065,6 +1102,7 @@ def environments_view(request):
             e = Environment(project=p, name=data.get("name") or "")
         _apply_env(e, data)
         e.save()
+        _sync_default_from_legacy(e, data)
         op_log(p.id, "environment", e.id, e.name,
                "create" if created else "update", actor=actor_of(request))
         return JsonResponse(env_out(e))
@@ -1086,6 +1124,7 @@ def environment_detail(request, env_id):
             return err(f"环境名 {data.get('name')} 在本项目已存在", 409)
         _apply_env(e, data)
         e.save()
+        _sync_default_from_legacy(e, data)
         op_log(e.project_id, "environment", e.id, e.name, "update",
                actor=actor_of(request))
         return JsonResponse(env_out(e))
@@ -1115,23 +1154,244 @@ def environment_db_test(request, env_id):
     _, denied = resolve_project(request, e.project_id, level=1)
     if denied:
         return denied
-    if not e.db_host:
-        return JsonResponse({"ok": False, "message": "未配置数据库主机"})
+    sources = ensure_datasources(e)
+    if not sources:
+        return JsonResponse({"ok": False, "message": "未配置数据源"})
+    d = next((x for x in sources if x.is_default), sources[0])
+    return JsonResponse(_test_datasource(d))
+
+
+def _sync_default_from_legacy(e, data):
+    """旧口径带 db_* 保存环境时，同步/新建默认数据源（兼容存量调用）。"""
+    if not any(k in data for k in ("db_host", "db_port", "db_name", "db_user",
+                                   "db_password")):
+        return
+    ensure_datasources(e)
+    d = e.datasources.filter(is_default=True).first() or e.datasources.first()
+    if d is None:
+        if not (e.db_host or e.db_name or e.db_user):
+            return
+        d = DataSource(environment=e, name="主库", purpose="主库",
+                       is_default=True)
+    d.host, d.port = e.db_host or "", e.db_port or 3306
+    d.db_name, d.username = e.db_name or "", e.db_user or ""
+    if data.get("db_password") != "******":
+        d.password = e.db_password or ""
+    d.save()
+
+
+def _apply_ds(d, data):
+    for k in DS_FIELDS:
+        if k not in data:
+            continue
+        if k == "password" and data[k] == "******":
+            continue
+        setattr(d, k, data[k])
+    if d.db_type not in ("mysql", "postgresql", "redis"):
+        d.db_type = "mysql"
+    if d.shard_strategy not in ("mod", "range", "hash"):
+        d.shard_strategy = "mod"
+    for k in ("port", "shard_count", "shard_range_size", "sort_order"):
+        try:
+            setattr(d, k, int(getattr(d, k) or 0))
+        except (TypeError, ValueError):
+            setattr(d, k, 0)
+    if not d.port:
+        d.port = {"mysql": 3306, "postgresql": 5432, "redis": 6379}[d.db_type]
+
+
+def _set_default_ds(d):
+    if d.is_default:
+        d.environment.datasources.exclude(id=d.id).update(is_default=False)
+    elif not d.environment.datasources.filter(is_default=True).exists():
+        d.is_default = True
+        d.save(update_fields=["is_default"])
+
+
+def _ds_references(d):
+    """查引用该数据源的用例/组合（SQL 前缀 ds:名称 或行内 datasource）。"""
+    env = d.environment
+    refs = []
+    for c in ApiCase.objects.filter(project_id=env.project_id):
+        f = c.fields or {}
+        hit = False
+        for key in ("sql_check", "sqlExData"):
+            text = str(f.get(key) or "")
+            if f"ds:{d.name}" in text or f"ds: {d.name}" in text:
+                hit = True
+        if hit:
+            refs.append(f"{c.case_uid} {f.get('title') or ''}".strip())
+    for t in AssertionTemplate.objects.filter(project_id=env.project_id):
+        if any(str(r.get("datasource") or "") == d.name
+               for r in (t.sql_assertions or []) if isinstance(r, dict)):
+            refs.append(f"多重断言组合「{t.name}」")
+    return refs
+
+
+@csrf_exempt
+def datasources_view(request, env_id):
+    e = Environment.objects.filter(id=env_id).first()
+    if not e:
+        return err("环境不存在", 404)
+    if request.method == "GET":
+        _, denied = resolve_project(request, e.project_id, level=1)
+        if denied:
+            return denied
+        return JsonResponse([ds_out(d) for d in ensure_datasources(e)],
+                            safe=False)
+    if request.method == "POST":
+        _, denied = resolve_project(request, e.project_id, level=2)
+        if denied:
+            return denied
+        data = body_of(request)
+        name = str(data.get("name") or "").strip()
+        if not name:
+            return err("数据源名称不能为空", 422)
+        if e.datasources.filter(name=name).exists():
+            return err(f"数据源「{name}」在环境「{e.name}」已存在", 409)
+        d = DataSource(environment=e, name=name)
+        _apply_ds(d, data)
+        if not e.datasources.exists():
+            d.is_default = True
+        d.save()
+        _set_default_ds(d)
+        _sync_env_legacy(e)
+        op_log(e.project_id, "datasource", d.id, d.name, "create",
+               f"环境 {e.name}", actor=actor_of(request))
+        return JsonResponse(ds_out(d))
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def datasource_detail(request, ds_id):
+    d = DataSource.objects.filter(id=ds_id).select_related("environment").first()
+    if not d:
+        return err("数据源不存在", 404)
+    e = d.environment
+    _, denied = resolve_project(request, e.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        new_name = str(data.get("name") or d.name).strip()
+        if e.datasources.filter(name=new_name).exclude(id=ds_id).exists():
+            return err(f"数据源「{new_name}」在环境「{e.name}」已存在", 409)
+        refs = _ds_references(d) if new_name != d.name else []
+        _apply_ds(d, data)
+        d.save()
+        _set_default_ds(d)
+        _sync_env_legacy(e)
+        op_log(e.project_id, "datasource", d.id, d.name, "update",
+               f"环境 {e.name}" + (f"；改名影响引用 {len(refs)} 处，用例 SQL 前缀需同步改名" if refs else ""),
+               actor=actor_of(request))
+        out = ds_out(d)
+        if refs:
+            out["rename_warning"] = (f"原名称被 {len(refs)} 处引用："
+                                     + "、".join(refs[:10])
+                                     + "，用例 SQL 前缀 ds:旧名 需改为新名")
+        return JsonResponse(out)
+    if request.method == "DELETE":
+        refs = _ds_references(d)
+        if refs:
+            return err(f"数据源「{d.name}」被 {len(refs)} 处引用："
+                       + "、".join(refs[:10])
+                       + (" 等" if len(refs) > 10 else "")
+                       + "，请先改用例的数据源选择后再删", 409)
+        was_default = d.is_default
+        name = d.name
+        op_log(e.project_id, "datasource", d.id, name, "delete",
+               f"环境 {e.name}", actor=actor_of(request))
+        d.delete()
+        if was_default:
+            nxt = e.datasources.first()
+            if nxt:
+                nxt.is_default = True
+                nxt.save(update_fields=["is_default"])
+        _sync_env_legacy(e)
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+@csrf_exempt
+def datasource_test(request, ds_id):
+    d = DataSource.objects.filter(id=ds_id).select_related("environment").first()
+    if not d:
+        return err("数据源不存在", 404)
+    _, denied = resolve_project(request, d.environment.project_id, level=1)
+    if denied:
+        return denied
+    return JsonResponse(_test_datasource(d))
+
+
+def _test_datasource(d):
+    if not d.host:
+        return {"ok": False, "message": f"数据源「{d.name}」未配置主机"}
+    # 分片组用分片 0 的物理库测连接
+    db_name = d.db_name
+    if d.shard_enabled and d.db_template:
+        db_name = d.db_template.replace("{shard}", "0")
     try:
+        if d.db_type == "redis":
+            import redis as redis_lib
+            conn = redis_lib.Redis(host=d.host, port=d.port or 6379,
+                                   username=d.username or None,
+                                   password=d.password or None,
+                                   socket_connect_timeout=5)
+            try:
+                conn.ping()
+                version = conn.info("server").get("redis_version", "")
+            finally:
+                conn.close()
+            return {"ok": True, "message": f"连接成功，Redis {version}"}
+        if d.db_type == "postgresql":
+            import psycopg2
+            conn = psycopg2.connect(host=d.host, port=d.port or 5432,
+                                    user=d.username or "",
+                                    password=d.password or "",
+                                    dbname=db_name or None, connect_timeout=5)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT version()")
+                    version = str(cur.fetchone()[0])[:60]
+            finally:
+                conn.close()
+            return {"ok": True, "message": f"连接成功，{version}"}
         import pymysql
-        conn = pymysql.connect(host=e.db_host, port=e.db_port or 3306,
-                               user=e.db_user or "", password=e.db_password or "",
-                               database=e.db_name or None, connect_timeout=5)
+        conn = pymysql.connect(host=d.host, port=d.port or 3306,
+                               user=d.username or "", password=d.password or "",
+                               database=db_name or None, connect_timeout=5)
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT VERSION()")
                 version = cur.fetchone()[0]
         finally:
             conn.close()
-        return JsonResponse({"ok": True, "message": f"连接成功，MySQL {version}"})
+        return {"ok": True, "message": f"连接成功，MySQL {version}"}
     except Exception as exc:
-        message = str(exc).replace(e.db_password, "******") if e.db_password else str(exc)
-        return JsonResponse({"ok": False, "message": f"连接失败：{message}"})
+        message = str(exc).replace(d.password, "******") if d.password else str(exc)
+        return {"ok": False, "message": f"连接失败：{message}"}
+
+
+@csrf_exempt
+def datasource_preview(request):
+    """分片路由预览（不连库）：传 datasource_id 或内联配置 + shard_key + sql。"""
+    data = body_of(request)
+    if data.get("datasource_id"):
+        d = DataSource.objects.filter(id=data["datasource_id"]).select_related(
+            "environment").first()
+        if not d:
+            return err("数据源不存在", 404)
+        _, denied = resolve_project(request, d.environment.project_id, level=1)
+        if denied:
+            return denied
+        cfg = {k: getattr(d, k) for k in DS_FIELDS}
+    else:
+        cfg = {k: data.get(k) for k in DS_FIELDS}
+    try:
+        return JsonResponse(ds_preview(cfg, data.get("shard_key") or "",
+                                       data.get("sql") or ""))
+    except ValueError as exc:
+        return err(str(exc), 422)
 
 
 # --- 工具：关键字 / 填写说明 / 通知 -----------------------------------------------------
@@ -1268,10 +1528,19 @@ def _resolve_env(env, project_id):
     return env
 
 
+def _attach_datasources(env):
+    if env.id:
+        env.datasource_list = [{k: getattr(d, k) for k in ("id",) + DS_FIELDS}
+                           for d in ensure_datasources(env)]
+    else:
+        env.datasource_list = []
+    return env
+
+
 def _find_env(project_id, env_name):
     env = (Environment.objects.filter(project_id=project_id, name=env_name).first()
            or Environment(name=env_name, project_id=project_id))
-    return _resolve_env(env, project_id)
+    return _resolve_env(_attach_datasources(env), project_id)
 
 
 @csrf_exempt
@@ -1285,7 +1554,7 @@ def debug_api_case(request):
     env = Environment.objects.filter(project=p, name=env_name).first()
     if not env:
         return err(f"环境「{env_name}」不存在，请先在环境页创建", 404)
-    env = _resolve_env(env, p.id)
+    env = _resolve_env(_attach_datasources(env), p.id)
     fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
     variables = {**_global_vars(p.id, env_name), **dict(data.get("variables") or {})}
@@ -2271,12 +2540,21 @@ def backup_import(request):
             if password == MASK:
                 password = ""
                 warnings.append(f"环境「{e.get('name')}」数据库密码为脱敏值，恢复后为空，请重新填写")
-            Environment.objects.create(
+            env_row = Environment.objects.create(
                 project=p, name=e.get("name") or "test",
                 base_url=e.get("base_url") or "", mock_url=e.get("mock_url") or "",
                 db_host=e.get("db_host") or "", db_port=e.get("db_port") or 3306,
                 db_name=e.get("db_name") or "", db_user=e.get("db_user") or "",
                 db_password=password)
+            for ds in e.get("datasources") or []:
+                ds_pw = ds.get("password") or ""
+                if ds_pw == MASK:
+                    ds_pw = ""
+                    warnings.append(f"数据源「{ds.get('name')}」密码为脱敏值，恢复后为空，请重新填写")
+                row = DataSource(environment=env_row,
+                                 name=ds.get("name") or "主库")
+                _apply_ds(row, {**ds, "password": ds_pw})
+                row.save()
         suite_id_by_name = {}
         for s in item.get("suites") or []:
             suite = Suite.objects.create(

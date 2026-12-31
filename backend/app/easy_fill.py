@@ -8,6 +8,8 @@ raw_extra，组装时若行未改动则回写原文，避免无损往返被破�
 import ast
 import re
 
+from app.datasources import parse_ds_prefix, with_ds_prefix
+
 
 def _literal(value):
     if value is None or value == "":
@@ -153,8 +155,13 @@ def parse_extracts(fields):
         parsed = _literal(fields.get(field))
         if isinstance(parsed, dict):
             for var, expr in parsed.items():
-                rows.append({"type": typ, "name": str(var),
-                             "expression": "" if expr is None else str(expr)})
+                row = {"type": typ, "name": str(var),
+                       "expression": "" if expr is None else str(expr),
+                       "datasource": "", "shard_key": ""}
+                if typ == "sql":
+                    ds, shard, clean = parse_ds_prefix(row["expression"])
+                    row.update(datasource=ds, shard_key=shard, expression=clean)
+                rows.append(row)
     return rows
 
 
@@ -165,6 +172,9 @@ def assemble_extracts(rows):
         expr = str((r or {}).get("expression") or "").strip()
         typ = (r or {}).get("type") or "jsonpath"
         if name and expr and typ in buckets:
+            if typ == "sql":
+                expr = with_ds_prefix(expr, r.get("datasource"),
+                                      r.get("shard_key"))
             buckets[typ][name] = expr
     return {field: (repr(buckets[typ]) if buckets[typ] else "")
             for field, typ in (("jsonExData", "jsonpath"),
@@ -183,18 +193,23 @@ def _sql_list(value):
 def parse_sql_assertions(fields):
     checks = _sql_list(fields.get("sql_check"))
     expecteds = _sql_list(fields.get("sql_expected"))
-    return [{"sql": checks[i],
-             "expected": expecteds[i] if i < len(expecteds) else ""}
-            for i in range(len(checks))]
+    rows = []
+    for i in range(len(checks)):
+        ds, shard, clean = parse_ds_prefix(checks[i])
+        rows.append({"sql": clean, "datasource": ds, "shard_key": shard,
+                     "expected": expecteds[i] if i < len(expecteds) else ""})
+    return rows
 
 
 def assemble_sql_assertions(rows):
     rows = [r for r in (rows or []) if str((r or {}).get("sql") or "").strip()]
     if not rows:
         return "", ""
+    sqls = [with_ds_prefix(r["sql"], r.get("datasource"), r.get("shard_key"))
+            for r in rows]
     if len(rows) == 1:
-        return rows[0]["sql"], rows[0].get("expected", "")
-    return (repr(tuple(r["sql"] for r in rows)),
+        return sqls[0], rows[0].get("expected", "")
+    return (repr(tuple(sqls)),
             repr(tuple(r.get("expected", "") for r in rows)))
 
 
@@ -254,7 +269,7 @@ def assemble_easy(fields, easy):
         sql_rows = list(easy.get("sql_assertions") or [])
         for r in easy.get("assertions") or []:
             if (r or {}).get("type") == "sql_contains" and str(r.get("sql") or "").strip():
-                sql_rows.append({"sql": r.get("sql"), "expected": r.get("expected", "")})
+                sql_rows.append({"sql": r.get("sql"), "expected": r.get("expected", ""), "datasource": r.get("datasource", ""), "shard_key": r.get("shard_key", "")})
         if "sql_assertions" in easy or sql_rows:
             out["sql_check"], out["sql_expected"] = assemble_sql_assertions(sql_rows)
     if "files" in easy:
