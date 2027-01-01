@@ -132,6 +132,8 @@ const schedules = ref<AnyObj[]>([])
 const variables = ref<AnyObj[]>([])
 const latestExtracted = ref<AnyObj>({ variables: {} })
 const mockRules = ref<AnyObj[]>([])
+const codeTools = ref<AnyObj[]>([])
+const codeKinds = ref<AnyObj[]>([])
 const opLogs = ref<AnyObj[]>([])
 const logFilter = ref('')
 const users = ref<AnyObj[]>([])
@@ -437,13 +439,14 @@ async function loadAll() {
   const pid = currentProjectId.value ? `?project_id=${currentProjectId.value}` : ''
   ;[dash.value, apiCases.value, uiCases.value, envs.value, runs.value, notify.value,
     fieldGuide.value, suites.value, schedules.value, variables.value,
-    latestExtracted.value, mockRules.value, opLogs.value, redisCfg.value] = await Promise.all([
+    latestExtracted.value, mockRules.value, opLogs.value, redisCfg.value, codeTools.value, codeKinds.value] = await Promise.all([
     api(`/api/dashboard${pid}`), api(`/api/cases/api${pid}`), api(`/api/cases/ui${pid}`),
     api(`/api/environments${pid}`), api(`/api/runs${pid}`),
     api('/api/tools/notify-config'), api('/api/tools/field-guide'),
     api(`/api/suites${pid}`), api(`/api/schedules${pid}`), api(`/api/variables${pid}`),
     api(`/api/variables/latest-extracted${pid}`), api(`/api/mock-rules${pid}`),
-    api(`/api/operation-logs${pid}`), api('/api/tools/redis-config')])
+    api(`/api/operation-logs${pid}`), api('/api/tools/redis-config'),
+    api(`/api/code-tools${pid}`), api(`/api/code-tools/kinds${pid}`)])
   const [kw, at, ct, am] = await Promise.all([
     api(`/api/keywords${pid}`), api(`/api/assertion-templates${pid}`),
     api(`/api/case-templates${pid}`), api(`/api/assertion-methods${pid}`)])
@@ -476,6 +479,7 @@ async function refreshParts(parts: string[]) {
     vars: async () => { variables.value = await api(`/api/variables${pid}`);
       latestExtracted.value = await api(`/api/variables/latest-extracted${pid}`) },
     mock: async () => { mockRules.value = await api(`/api/mock-rules${pid}`) },
+    codetools: async () => { codeTools.value = await api(`/api/code-tools${pid}`); codeKinds.value = await api(`/api/code-tools/kinds${pid}`) },
     logs: async () => { opLogs.value = await api(`/api/operation-logs${pid}`) },
     redis: async () => { redisCfg.value = await api('/api/tools/redis-config') },
     keywords: async () => { const kw = await api(`/api/keywords${pid}`);
@@ -493,7 +497,7 @@ async function refreshCurrent() {
   const map: AnyObj = { dash: ['dash','api','ui','env','vars'], api: ['api','dash'],
     ui: ['ui','dash','keywords'], run: ['runs','dash'], suites: ['suites','api','ui'],
     schedules: ['schedules','suites'], vars: ['vars'], keywords: ['keywords'],
-    caseTemplates: ['templates'], env: ['env'], tools: ['notify','mock','redis','logs'],
+    caseTemplates: ['templates'], env: ['env'], tools: ['notify','mock','redis','logs','codetools'],
     users: ['users'], logs: ['logs'], backup: ['dash'] }
   await refreshParts(map[page.value] || ['dash'])
 }
@@ -806,6 +810,130 @@ async function deleteVariable(v: AnyObj) {
   await guard(async () => {
     await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await refreshCurrent()
     message.value = `变量「${v.name}」已删除`
+  })
+}
+
+// Python 代码管理：类型可自定义，示例只是示例
+const codeEdit = ref<AnyObj | null>(null)
+const codeKindFilter = ref('')
+const newKindName = ref('')
+const kindRename = ref<AnyObj | null>(null)  // {old, name}
+const codeTestArgs = ref('["abc"]')
+const codeTestResult = ref('')
+const filteredCodeTools = computed(() => codeKindFilter.value
+  ? codeTools.value.filter(t => t.kind === codeKindFilter.value) : codeTools.value)
+const CODE_TEMPLATES: AnyObj[] = [
+  { label: '接口工具函数', name: 'make_phone', kind: '接口工具函数', description: '造一个手机号（接口参数里引用）',
+    code: 'import random\n\ndef make_phone(prefix="138"):\n    return str(prefix) + "".join(str(random.randint(0, 9)) for _ in range(8))\n', args: '[]' },
+  { label: 'UI 关键字实现', name: 'clean_text', kind: 'UI 关键字实现', description: '清理页面文字（UI 步骤参数里引用；不替换内置关键字实现）',
+    code: 'import re\n\ndef clean_text(text):\n    return re.sub(r"\\s+", " ", str(text)).strip()\n', args: '["  hello   world "]' },
+  { label: '断言扩展', name: 'check_amount', kind: '断言/提取扩展', description: '金额容差比较（返回 True/False，断言里引用结果）',
+    code: 'def check_amount(actual, expected, tolerance=0.01):\n    return abs(float(actual) - float(expected)) <= float(tolerance)\n', args: '[10.005, 10]' },
+  { label: '数据预处理', name: 'clean_phone', kind: '数据预处理', description: '手机号去空格横线（参数里引用）',
+    code: 'import re\n\ndef clean_phone(phone):\n    return re.sub(r"[\\s-]", "", str(phone))\n', args: '["138-0000 1111"]' },
+  { label: '加密', name: 'md5_sign', kind: '加密', description: 'MD5 签名（接口参数里引用）',
+    code: 'import hashlib\n\ndef md5_sign(text):\n    return hashlib.md5(str(text).encode()).hexdigest()\n', args: '["abc"]' },
+  { label: '解密', name: 'base64_decode', kind: '解密', description: 'Base64 解码（参数里引用）',
+    code: 'import base64\n\ndef base64_decode(text):\n    return base64.b64decode(str(text)).decode()\n', args: '["aGVsbG8="]' },
+]
+function codeUsagePlace(t: AnyObj) {
+  if (t.kind === 'UI 关键字实现') return `UI 步骤参数 {{ ${t.name}(参数) }}（不替换内置关键字实现）`
+  return `用例参数 {{ ${t.name}(参数) }}`
+}
+function newCodeTool(tpl?: AnyObj) {
+  codeEdit.value = tpl
+    ? { id: null, name: tpl.name, kind: tpl.kind, description: tpl.description, code: tpl.code, enabled: true }
+    : { id: null, name: '', kind: codeKindFilter.value || '接口工具函数', description: '',
+        code: 'def my_tool(text):\n    return str(text)\n', enabled: true }
+  codeTestArgs.value = tpl?.args || '["abc"]'; codeTestResult.value = ''
+}
+function editCodeTool(t: AnyObj) {
+  codeEdit.value = { ...JSON.parse(JSON.stringify(t)) }
+  codeTestArgs.value = '["abc"]'; codeTestResult.value = ''
+}
+async function saveCodeTool() {
+  await runBusy('saveCodeTool', () => guard(async () => {
+    const r = codeEdit.value!
+    const saved = await api(r.id ? `/api/code-tools/${r.id}` : '/api/code-tools',
+      { method: r.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pidBody({ name: r.name, kind: r.kind, description: r.description,
+          code: r.code, enabled: r.enabled })) })
+    await refreshParts(['codetools'])
+    codeEdit.value = { ...saved }; message.value = `已保存 ${saved.name}（类型「${saved.kind}」）`
+  }))
+}
+async function toggleCodeTool(t: AnyObj) {
+  if (!canWrite.value) return
+  const next = !t.enabled
+  t.enabled = next  // 先拨动，失败回滚
+  if (codeEdit.value?.id === t.id) codeEdit.value!.enabled = next
+  try {
+    const saved = await api(`/api/code-tools/${t.id}`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }) })
+    t.enabled = saved.enabled
+    message.value = next ? `${t.name} 已启用` : `${t.name} 已停用，引用它的用例执行会明确报错`
+  } catch (err) {
+    t.enabled = !next
+    if (codeEdit.value?.id === t.id) codeEdit.value!.enabled = !next
+    message.value = '开关保存失败，已拨回：' + String((err as Error).message || err)
+  }
+}
+async function toggleCodeEdit() {
+  const r = codeEdit.value!
+  if (r.id) { const t = codeTools.value.find(x => x.id === r.id); if (t) await toggleCodeTool(t); return }
+  r.enabled = !r.enabled
+}
+async function deleteCodeTool(t: AnyObj) {
+  const refs = t.ref_count ?? 0
+  if (!await askConfirm(`删除代码「${t.name}」？用例中被引用 ${refs} 次，删除后这些引用执行时会报错。`)) return
+  await guard(async () => {
+    await api(`/api/code-tools/${t.id}`, { method: 'DELETE' }); await refreshParts(['codetools'])
+    if (codeEdit.value?.id === t.id) codeEdit.value = null
+    message.value = `代码 ${t.name} 已删除`
+  })
+}
+async function testCodeTool() {
+  const r = codeEdit.value!
+  let args: any
+  try { args = JSON.parse(codeTestArgs.value || '[]') }
+  catch { codeTestResult.value = '参数不是合法 JSON 数组，如 ["abc"]'; return }
+  if (!Array.isArray(args)) { codeTestResult.value = '参数填 JSON 数组，如 ["abc"]'; return }
+  codeTestResult.value = '试运行中…'
+  try {
+    const out = await api('/api/code-tools/test',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pidBody({ name: r.name, code: r.code, args })) })
+    codeTestResult.value = '结果：' + JSON.stringify(out.result)
+  } catch (err) { codeTestResult.value = '试运行失败：' + String((err as Error).message || err) }
+}
+async function addCodeKind() {
+  const name = newKindName.value.trim(); if (!name) return
+  await guard(async () => {
+    await api('/api/code-tools/kinds', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ name })) })
+    newKindName.value = ''; await refreshParts(['codetools'])
+    codeKindFilter.value = name; message.value = `类型「${name}」已新增`
+  })
+}
+async function renameCodeKind() {
+  const r = kindRename.value!; const name = String(r.name || '').trim(); if (!name) return
+  await guard(async () => {
+    const out = await api('/api/code-tools/kinds', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ old_name: r.old, new_name: name })) })
+    if (codeKindFilter.value === r.old) codeKindFilter.value = name
+    kindRename.value = null; await refreshParts(['codetools'])
+    message.value = `类型已改名为「${name}」，${out.count} 段代码自动跟随`
+  })
+}
+async function deleteCodeKind(k: AnyObj) {
+  if (!await askConfirm(`删除类型「${k.name}」？有 ${k.count} 段代码在用它，删除后这些代码归入「未分类」，代码本身不删。`)) return
+  await guard(async () => {
+    const out = await api('/api/code-tools/kinds', { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ name: k.name })) })
+    if (codeKindFilter.value === k.name) codeKindFilter.value = ''
+    await refreshParts(['codetools'])
+    message.value = `类型「${k.name}」已删除，${out.moved_to_uncategorized} 段代码归入未分类`
   })
 }
 // Mock
@@ -2876,6 +3004,7 @@ function saveCurrentEdit() {
   if (caseTemplateEdit.value) return saveCaseTemplate()
   if (suiteEdit.value) return saveSuite()
   if (variableEdit.value) return saveVariable()
+  if (codeEdit.value) return saveCodeTool()
   if (mockEdit.value) return saveMockRule()
   if (dsEdit.value) return saveDs()
   if (envEdit.value) return saveEnvEdit()
@@ -4823,10 +4952,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'tools'">
       <div class="top"><h1>工具</h1>
-        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Redis / 模板下载。</div></div>
+        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Python 代码 / Redis / 模板下载。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'">通知</button>
         <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'">Mock</button>
+        <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'">Python 代码</button>
         <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'">Redis</button>
         <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'">模板下载</button>
       </div>
@@ -4908,6 +5038,91 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <p class="mut" v-if="notifyMsg" style="margin-top:8px">{{ notifyMsg }}</p>
       </div>
       
+
+      <div class="card" v-if="toolTab === 'code'"><div class="sect">Python 代码管理（类型可自定义）</div>
+        <p class="mut" style="margin-bottom:10px">需要用代码扩展的地方都放一处管，例如接口工具函数、UI 关键字实现、断言/提取扩展、数据预处理、加密解密等，包括但不限于这些。像框架里写函数一样，写好后用例里直接引用，如参数里写 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动算好填进去。通知、Mock、数据库/缓存连接、报告等已在各自页面选填配置，不用写代码，不放这里。</p>
+        <p class="mut" style="margin-bottom:10px">边界说明：UI 关键字实现类代码目前能在 UI 步骤参数里引用、也能试运行，但不会替换 UI 执行引擎的内置关键字实现（点击、输入等仍按内置实现跑）；要改基础操作实现还需改平台代码。</p>
+        <div class="toolbar">
+          <button class="btn" :disabled="!canWrite" @click="newCodeTool()">＋ 新增代码</button>
+          <span class="mut">从示例开始：</span>
+          <button v-for="tpl in CODE_TEMPLATES" :key="tpl.label" class="chip" :disabled="!canWrite" @click="newCodeTool(tpl)">{{ tpl.label }}</button>
+        </div>
+        <p class="mut">上面只是预置示例，类型不限于这几个——可以自己新增、改名、删除类型，以后有别的代码也能自成一类。编辑时直接输入一个新类型名保存，就会新建这个类型。</p>
+        <div class="toolbar" style="margin-top:10px">
+          <span class="mut">按类型看：</span>
+          <button class="chip" :class="{ on: !codeKindFilter }" @click="codeKindFilter = ''">全部 {{ codeTools.length }}</button>
+          <button v-for="k in codeKinds" :key="k.name" class="chip" :class="{ on: codeKindFilter === k.name }"
+            @click="codeKindFilter = k.name">{{ k.name }} {{ k.count }}</button>
+          <span v-if="canWrite" style="display:inline-flex;gap:6px;align-items:center">
+            <input v-model="newKindName" placeholder="输入新类型名" style="border:1px dashed var(--line);border-radius:999px;padding:6px 12px" @keyup.enter="addCodeKind">
+            <button class="chip" @click="addCodeKind">＋ 新增类型</button></span>
+        </div>
+        <div style="overflow-x:auto"><table>
+          <tr><th>名称</th><th>类型</th><th>用途</th><th>引用处</th><th>引用次数</th><th>启用</th><th></th></tr>
+          <tr v-for="t in filteredCodeTools" :key="t.id">
+            <td class="mono"><b>{{ t.name }}</b></td>
+            <td><span class="tag">{{ t.kind }}</span></td>
+            <td class="mut">{{ t.description || '—' }}</td>
+            <td class="mono mut">{{ codeUsagePlace(t) }}</td>
+            <td class="mut">{{ t.ref_count ?? 0 }} 次</td>
+            <td><span class="swrow"><button type="button" class="switch" :class="{ off: !t.enabled }"
+              :disabled="!canWrite" :aria-label="(t.enabled ? '停用 ' : '启用 ') + t.name"
+              @click="toggleCodeTool(t)"></button><span :class="t.enabled ? 'on-t' : 'off-t'">{{ t.enabled ? '启用' : '停用' }}</span></span></td>
+            <td style="white-space:nowrap">
+              <button class="chip" @click="editCodeTool(t)">{{ canWrite ? '编辑' : '查看' }}</button>
+              <button class="chip" :disabled="!canWrite" @click="deleteCodeTool(t)">删除</button></td></tr>
+        </table></div>
+        <div class="empty" v-if="!filteredCodeTools.length">还没有这类代码，点「＋ 新增代码」或从上面的示例开始</div>
+        <div class="toolbar" style="margin-top:12px">
+          <span class="mut">类型管理：</span>
+          <span v-for="k in codeKinds" :key="'m'+k.name" class="tag" style="padding:5px 10px">{{ k.name }}（{{ k.count }}）
+            <button class="linkbtn" :disabled="!canWrite" @click="kindRename = { old: k.name, name: k.name }">改名</button> ·
+            <button class="linkbtn" :disabled="!canWrite" @click="deleteCodeKind(k)">删除</button></span>
+        </div>
+        <div v-if="kindRename" class="toolbar">
+          <span class="mut">把类型「{{ kindRename.old }}」改名为：</span>
+          <input v-model="kindRename.name" style="border:1px solid var(--line);border-radius:999px;padding:6px 12px" @keyup.enter="renameCodeKind">
+          <button class="btn" @click="renameCodeKind">保存</button>
+          <button class="chip" @click="kindRename = null">取消</button>
+        </div>
+        <p class="help">删除类型前会提示有几个代码在用它，删除后代码归入「未分类」，不会删代码；改名后代码自动跟着变。停用后引用它的用例执行会明确报错，不会静默跳过。仅编辑者以上可新增/修改/试运行，仅查看只能看列表。</p>
+        <div v-if="codeEdit" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px">
+          <div class="sect">{{ codeEdit.id ? '编辑 ' + codeEdit.name : '新增代码' }}</div>
+          <div class="form">
+            <div class="field"><label>函数名（用例里引用的名字）</label>
+              <input class="mono" v-model="codeEdit.name" :disabled="!canWrite" placeholder="如 md5_sign">
+              <div class="help">字母或下划线开头；代码里函数名要和它一致。</div></div>
+            <div class="field"><label>类型（可自定义）</label>
+              <input v-model="codeEdit.kind" list="code-kind-list" :disabled="!canWrite" placeholder="选择已有类型，或直接输入新类型">
+              <datalist id="code-kind-list"><option v-for="k in codeKinds" :key="k.name" :value="k.name"></option></datalist>
+              <div class="help">直接输入一个新名字保存，就会新建这个类型；不用先去别处建分类。</div></div>
+            <div class="field"><label>说明（干什么的）</label>
+              <input v-model="codeEdit.description" :disabled="!canWrite" placeholder="如 登录参数 MD5 签名"></div>
+            <div class="field"><label>启用 / 停用</label>
+              <div class="swrow" style="padding:7px 0">
+                <button type="button" class="switch" :class="{ off: !codeEdit.enabled }" :disabled="!canWrite"
+                  :aria-label="codeEdit.enabled ? '停用' : '启用'" @click="toggleCodeEdit"></button>
+                <span :class="codeEdit.enabled ? 'on-t' : 'off-t'">{{ codeEdit.enabled ? '已启用' : '已停用' }}</span>
+                <span class="mut">{{ codeEdit.id ? '点开关立即保存，列表里也能直接拨' : '保存后生效' }}</span></div></div>
+            <div class="field full"><label>Python 代码</label>
+              <div class="codeeditor">
+                <pre class="codelines">{{ codeEdit.code.split('\n').map((_: any, i: number) => i + 1).join('\n') }}</pre>
+                <textarea class="mono" v-model="codeEdit.code" :disabled="!canWrite" spellcheck="false"
+                  rows="10" placeholder="def my_tool(text):&#10;    return str(text)"></textarea>
+              </div>
+              <div class="help">可导入：hashlib / hmac / base64 / json / time / datetime / re / math / random / uuid 等；不允许读文件、联网、执行命令，保存时自动检查并指出问题。执行在独立沙箱里跑（3 秒超时）。</div></div>
+            <div class="field full"><label>试运行参数（JSON 数组）</label>
+              <input class="mono" v-model="codeTestArgs" :disabled="!canWrite" placeholder='["abc"]'>
+              <div class="help">按函数参数顺序填，如两个参数 ["abc", "key"]。</div></div>
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn" :disabled="!canWrite || isBusy('saveCodeTool')" @click="saveCodeTool">保存</button>
+            <button class="btn ghost" :disabled="!canWrite" @click="testCodeTool">试运行</button>
+            <button class="chip" @click="codeEdit = null">取消</button>
+            <span class="mut mono" v-if="codeTestResult">{{ codeTestResult }}</span>
+          </div>
+        </div>
+      </div>
       <div class="card" v-if="toolTab === 'templates'"><div class="sect">Excel 模板下载</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">接口用例模板（22 列）</button>

@@ -437,3 +437,30 @@ class CaseIdCounter(models.Model):
     class Meta:
         db_table = "case_id_counters"
         unique_together = [("project", "module_en")]
+
+
+class CodeTool(models.Model):
+    """Python 代码工具：例如接口工具/UI关键字实现/断言扩展/预处理/加密等，包括但不限于这些。用例 {{ name(args) }} 引用。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="code_tools")
+    name = models.CharField(max_length=80)  # 函数名，项目内唯一
+    description = models.CharField(max_length=500, default="", blank=True)
+    kind = models.CharField(max_length=80, default="未分类")  # 自由文本类型，可自定义
+    code = models.TextField(default="", blank=True)
+    enabled = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+    updated_at = models.DateTimeField(auto_now=True, null=True)
+
+    class Meta:
+        db_table = "code_tools"
+        unique_together = [("project", "name")]
+
+
+class CodeToolKind(models.Model):
+    """代码类型（可自定义）：预置示例只是示例，可新增/改名/删除。"""
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="code_tool_kinds")
+    name = models.CharField(max_length=80)
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        db_table = "code_tool_kinds"
+        unique_together = [("project", "name")]

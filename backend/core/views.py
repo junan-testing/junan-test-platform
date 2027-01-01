@@ -35,6 +35,7 @@ from app.allure_report import (allure_cli, allure_results_zip,
                                generate_allure_report, redact_text,
                                write_allure_results)
 from app.datasources import parse_ds_prefix, preview as ds_preview
+from app.code_tools import make_callable, run_code_tool, validate_code
 from app.easy_fill import assemble_easy
 from app.field_guide import FIELD_GUIDE
 from app.notify import MASK, make_summary, mask_webhook, send_notifications
@@ -49,7 +50,7 @@ from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
                      OperationLog, PlatformConfig, Project, ProjectMember,
                      ReportShare, Run,
-                     AssertionTemplate, Keyword, RunResult, Schedule, Suite,
+                     AssertionTemplate, CodeTool, CodeToolKind, Keyword, RunResult, Schedule, Suite,
                      UiCase, UiStep, UserProfile)
 
 User = get_user_model()
@@ -2022,7 +2023,7 @@ def debug_api_case(request):
     env = _resolve_env(_attach_datasources(env), p.id)
     fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
-    variables = {**_global_vars(p.id, env_name), **dict(data.get("variables") or {})}
+    variables = {**_global_vars(p.id, env_name), **_code_tool_vars(p.id), **dict(data.get("variables") or {})}
     result = run_api_case_detailed(fields, env, variables, force=True, retries=0)
     if fields.get("reruns"):
         result["log"] = [f"试运行只执行一次，忽略 reruns={fields['reruns']}"] + result["log"]
@@ -2109,6 +2110,7 @@ def _execute_api(run_id, case_ids, env_name, concurrency=1, variables=None,
             cases.sort(key=lambda c: (str((c.fields or {}).get("order") or 0),
                                       c.row_order))
         variables = dict(variables or {})
+        variables.update(_code_tool_vars(run.project_id))
         initial = dict(variables)
         lines = list(initial_lines or [])
         if run.warning and not initial_lines:
@@ -2181,6 +2183,7 @@ def _execute_ui(run_id, case_ids, env_name, variables=None,
             cases.sort(key=lambda c: (c.sheet, c.row_order))
         shot_dir = SCREENSHOT_DIR / f"run_{run_id}"
         variables = dict(variables or {})
+        variables.update(_code_tool_vars(run.project_id))
         initial = dict(variables)
         lines = list(initial_lines or [])
         if run.warning and not initial_lines:
@@ -3140,6 +3143,205 @@ def _validate_mock_rule(data):
                        "纯文本不要以 { 或 [ 开头", 422)
     return None
 
+
+
+# --- Python 代码管理 ---------------------------------------------------------
+# 范围开放：例如接口工具函数/UI 关键字实现/断言提取扩展/数据预处理/加密解密等，
+# 包括但不限于这些；类型是自由文本，可自定义。UI 关键字实现类代码目前只作
+# 参数引用与试运行，不替换 UI 执行引擎内置关键字实现（界面明说此边界）。
+CODE_TOOL_PRESET_KINDS = ["接口工具函数", "UI 关键字实现", "断言/提取扩展",
+                          "数据预处理", "加密", "解密"]
+
+def _ensure_code_kinds(project):
+    for name in CODE_TOOL_PRESET_KINDS:
+        CodeToolKind.objects.get_or_create(project=project, name=name)
+    # 已有代码用到的类型也补进类型表（保存即建类）
+    for name in CodeTool.objects.filter(project=project).values_list("kind", flat=True).distinct():
+        if name:
+            CodeToolKind.objects.get_or_create(project=project, name=name)
+
+def _code_tool_ref_count(project_id, name):
+    """用例中 {{ name(...) }} 出现次数（接口字段 + UI 字段/步骤）。"""
+    pat = re.compile(r"\b" + re.escape(name) + r"\s*\(")
+    total = 0
+    for model in (ApiCase, UiCase):
+        for fields in model.objects.filter(project_id=project_id).values_list("fields", flat=True):
+            total += len(pat.findall(json.dumps(fields or {}, ensure_ascii=False)))
+    for fields in UiStep.objects.filter(case__project_id=project_id).values_list("fields", flat=True):
+        total += len(pat.findall(json.dumps(fields or {}, ensure_ascii=False)))
+    return total
+
+def _code_tool_vars(project_id):
+    out = {}
+    for t in CodeTool.objects.filter(project_id=project_id):
+        if t.enabled:
+            out[t.name] = make_callable(t)
+        else:
+            def _disabled(*a, _n=t.name, **k):
+                raise ValueError(f"代码工具 {_n} 已停用：到工具 → Python 代码里启用后再执行，或改用例引用")
+            out[t.name] = _disabled
+    return out
+
+def _code_tool_out(t, ref_count=None):
+    return {"id": t.id, "name": t.name, "description": t.description,
+            "kind": t.kind, "code": t.code, "enabled": t.enabled,
+            "ref_count": _code_tool_ref_count(t.project_id, t.name) if ref_count is None else ref_count,
+            "usage": "{{ " + t.name + "(参数) }}"}
+
+def _clean_kind(data):
+    kind = str(data.get("kind") or "").strip() or "未分类"
+    return kind[:80] if len(kind) <= 80 else None
+
+def _validate_code_tool(data, project, exclude_id=None):
+    name = str(data.get("name") or "").strip()
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name):
+        return err("函数名：字母或下划线开头，只含字母数字下划线，如 md5_sign", 422)
+    if CodeTool.objects.filter(project=project, name=name).exclude(id=exclude_id).exists():
+        return err(f"函数名 {name} 已存在，换一个", 422)
+    if _clean_kind(data) is None:
+        return err("类型名太长（最多 80 字），改短一点", 422)
+    bad = validate_code(name, str(data.get("code") or ""))
+    if bad:
+        return err(bad, 422)
+    return None
+
+@csrf_exempt
+def code_tools_view(request):
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+        if denied:
+            return denied
+        _ensure_code_kinds(p)
+        return JsonResponse([_code_tool_out(t) for t in
+                             CodeTool.objects.filter(project=p).order_by("id")], safe=False)
+    if request.method == "POST":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        invalid = _validate_code_tool(data, p)
+        if invalid:
+            return invalid
+        kind = _clean_kind(data)
+        CodeToolKind.objects.get_or_create(project=p, name=kind)
+        t = CodeTool.objects.create(
+            project=p, name=str(data["name"]).strip(),
+            description=str(data.get("description") or "")[:500],
+            kind=kind, code=str(data.get("code") or ""),
+            enabled=bool(data.get("enabled", True)))
+        op_log(p.id, "code_tool", t.id, t.name, "create", actor=actor_of(request))
+        return JsonResponse(_code_tool_out(t))
+    return err("方法不允许", 405)
+
+@csrf_exempt
+def code_tool_detail(request, tool_id):
+    t = CodeTool.objects.filter(id=tool_id).first()
+    if not t:
+        return err("这段代码不存在（可能已被删除）", 404)
+    _, denied = resolve_project(request, t.project_id, level=2)
+    if denied:
+        return denied
+    if request.method == "PUT":
+        data = body_of(request)
+        # 只拨启用开关时可只传 enabled
+        if set(data) <= {"enabled"}:
+            t.enabled = bool(data.get("enabled"))
+            t.save(update_fields=["enabled", "updated_at"])
+            op_log(t.project_id, "code_tool", t.id, t.name,
+                   "enable" if t.enabled else "disable", actor=actor_of(request))
+            return JsonResponse(_code_tool_out(t))
+        invalid = _validate_code_tool(data, t.project, exclude_id=t.id)
+        if invalid:
+            return invalid
+        t.name = str(data["name"]).strip()
+        t.description = str(data.get("description") or "")[:500]
+        t.kind = _clean_kind(data)
+        CodeToolKind.objects.get_or_create(project=t.project, name=t.kind)
+        t.code = str(data.get("code") or "")
+        t.enabled = bool(data.get("enabled", True))
+        t.save()
+        op_log(t.project_id, "code_tool", t.id, t.name, "update", actor=actor_of(request))
+        return JsonResponse(_code_tool_out(t))
+    if request.method == "DELETE":
+        op_log(t.project_id, "code_tool", t.id, t.name, "delete", actor=actor_of(request))
+        t.delete()
+        return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+@csrf_exempt
+def code_tool_kinds_view(request):
+    """类型管理：列表（含在用数）/新增/改名（代码自动跟随）/删除（代码归入未分类）。"""
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
+        if denied:
+            return denied
+        _ensure_code_kinds(p)
+        counts = {}
+        for k in CodeTool.objects.filter(project=p).values_list("kind", flat=True):
+            counts[k] = counts.get(k, 0) + 1
+        return JsonResponse([{"name": k.name, "count": counts.get(k.name, 0)}
+                             for k in CodeToolKind.objects.filter(project=p).order_by("id")],
+                            safe=False)
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    _ensure_code_kinds(p)
+    if request.method == "POST":
+        name = str(data.get("name") or "").strip()
+        if not name or len(name) > 80:
+            return err("类型名必填，最多 80 字", 422)
+        _, created = CodeToolKind.objects.get_or_create(project=p, name=name)
+        return JsonResponse({"name": name, "count": CodeTool.objects.filter(project=p, kind=name).count(),
+                             "created": created})
+    if request.method == "PUT":  # 改名
+        old = str(data.get("old_name") or "").strip()
+        new = str(data.get("new_name") or "").strip()
+        if not old or not new or len(new) > 80:
+            return err("新类型名必填，最多 80 字", 422)
+        if old != new and CodeToolKind.objects.filter(project=p, name=new).exists():
+            return err(f"类型「{new}」已存在，换一个名字", 422)
+        kind = CodeToolKind.objects.filter(project=p, name=old).first()
+        if not kind:
+            return err(f"类型「{old}」不存在", 404)
+        with transaction.atomic():
+            kind.name = new
+            kind.save(update_fields=["name"])
+            moved = CodeTool.objects.filter(project=p, kind=old).update(kind=new)
+        op_log(p.id, "code_tool_kind", kind.id, f"{old}→{new}", "rename", actor=actor_of(request))
+        return JsonResponse({"name": new, "count": moved})
+    if request.method == "DELETE":
+        name = str(data.get("name") or "").strip()
+        kind = CodeToolKind.objects.filter(project=p, name=name).first()
+        if not kind:
+            return err(f"类型「{name}」不存在", 404)
+        with transaction.atomic():
+            moved = CodeTool.objects.filter(project=p, kind=name).update(kind="未分类")
+            if moved:
+                CodeToolKind.objects.get_or_create(project=p, name="未分类")
+            kind.delete()
+        op_log(p.id, "code_tool_kind", None, name, "delete", actor=actor_of(request))
+        return JsonResponse({"ok": True, "moved_to_uncategorized": moved})
+    return err("方法不允许", 405)
+
+@csrf_exempt
+def code_tool_test(request):
+    """试运行：编辑者以上，沙箱执行未保存/已保存代码，args 为 JSON 数组。"""
+    if request.method != "POST":
+        return err("方法不允许", 405)
+    data = body_of(request)
+    p, denied = resolve_project(request, data.get("project_id"), level=2)
+    if denied:
+        return denied
+    name = str(data.get("name") or "").strip()
+    args = data.get("args") or []
+    if not isinstance(args, list):
+        return err("试运行参数填 JSON 数组，如 [\"abc\"]", 422)
+    try:
+        result = run_code_tool(name, str(data.get("code") or ""), args)
+    except ValueError as e:
+        return err(str(e), 422)
+    return JsonResponse({"result": result})
 
 def _apply_mock_rule(r, data):
     r.name = data.get("name") or ""

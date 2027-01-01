@@ -348,3 +348,17 @@ input.invalid{border-color:var(--bad)!important;outline:1px solid var(--bad)}
   .nav{position:fixed;left:0;top:0;bottom:0;z-index:70;box-shadow:8px 0 24px rgba(0,0,0,.18);overflow-y:auto}
   .app.navclosed .nav{display:none}
 }
+
+/* Python 代码管理：开关 / 代码编辑器 */
+.switch{width:46px;height:26px;border-radius:999px;background:#34c759;position:relative;display:inline-block;vertical-align:middle;flex:none;border:0;cursor:pointer;padding:0}
+.switch::after{content:"";position:absolute;top:2px;right:2px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.switch.off{background:#d2d2d7}.switch.off::after{right:auto;left:2px}
+.switch:disabled{opacity:.5;cursor:not-allowed}
+.swrow{display:inline-flex;align-items:center;gap:8px;font-size:13px;white-space:nowrap}
+.swrow .on-t{color:var(--ok);font-weight:600}.swrow .off-t{color:var(--mut)}
+.linkbtn{background:none;border:0;color:var(--acc);cursor:pointer;font-size:12px;padding:0}
+.linkbtn:disabled{color:var(--mut);cursor:not-allowed}
+.codeeditor{display:flex;background:#1d1d1f;border-radius:12px;overflow:hidden}
+.codeeditor .codelines{margin:0;padding:14px 8px 14px 14px;color:#8e8e93;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;line-height:1.7;text-align:right;user-select:none}
+.codeeditor textarea{flex:1;min-width:0;background:transparent;color:#e8e8ed;border:0;outline:none;padding:14px 16px 14px 8px;font-size:13.5px;line-height:1.7;resize:vertical;white-space:pre;overflow-x:auto}
+@media(max-width:760px){.switch{width:42px;height:24px}.switch::after{width:20px;height:20px}.codeeditor textarea{font-size:12.5px}}
