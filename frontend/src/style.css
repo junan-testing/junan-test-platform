@@ -289,10 +289,10 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .hintcard{width:264px;max-height:min(calc(100vh - 16px),420px);overflow:auto;max-width:calc(100vw - 24px);background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:12px 14px;position:fixed;z-index:60;box-shadow:0 8px 28px rgba(0,0,0,.16);animation:hintin .18s ease;font-size:13px;line-height:1.6}
 .sheetgrid tr.draftrow td{background:#fff8e1}
 @keyframes hintin{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
-/* Excel 角标：每格右上角红色三角，悬浮出提示，点击固定/收起 */
-.cornermark{position:absolute;top:0;right:0;width:13px;height:13px;padding:0;z-index:2;cursor:pointer;background:#d70015;clip-path:polygon(0 0,100% 0,100% 100%)}
-.cornermark:hover{width:17px;height:17px}
-.cornermark.pinned{width:17px;height:17px;background:#ff3b30}
+/* 提示图标：默认不显示，悬浮/选中/固定才出小问号，横滑不常驻（Leo定第一种） */
+.cornermark{position:absolute;top:2px;right:2px;width:16px;height:16px;padding:0;z-index:2;cursor:pointer;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--mut);font-size:11px;line-height:1;opacity:0;pointer-events:none;transition:opacity .12s}
+.sheetgrid td:hover .cornermark,.sheetgrid td.sel .cornermark,.sheetgrid td:focus-within .cornermark,.cornermark.pinned{opacity:1;pointer-events:auto}
+.cornermark:hover,.cornermark.pinned{color:var(--acc);border-color:var(--acc)}
 .sheetgrid td:has(input,select) .cornermark{display:none}
 .colpick{position:relative}
 .colpickbox{position:absolute;z-index:30;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:6px;min-width:320px;box-shadow:0 8px 28px rgba(0,0,0,.12)}

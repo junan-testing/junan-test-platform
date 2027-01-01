@@ -460,6 +460,43 @@ async function loadAll() {
     members.value = await api(`/api/projects/${currentProjectId.value}/members`)
   }
 }
+
+// 保存后只刷当前页相关数据，不再全量18请求（P0局部刷新）
+async function refreshParts(parts: string[]) {
+  const pid = currentProjectId.value ? `?project_id=${currentProjectId.value}` : ''
+  const jobs: AnyObj = {
+    dash: async () => { dash.value = await api(`/api/dashboard${pid}`) },
+    api: async () => { apiCases.value = await api(`/api/cases/api${pid}`); selectedApi.value = [] },
+    ui: async () => { uiCases.value = await api(`/api/cases/ui${pid}`); selectedUi.value = [] },
+    env: async () => { envs.value = await api(`/api/environments${pid}`) },
+    runs: async () => { runs.value = await api(`/api/runs${pid}`) },
+    notify: async () => { notify.value = await api('/api/tools/notify-config') },
+    suites: async () => { suites.value = await api(`/api/suites${pid}`) },
+    schedules: async () => { schedules.value = await api(`/api/schedules${pid}`) },
+    vars: async () => { variables.value = await api(`/api/variables${pid}`);
+      latestExtracted.value = await api(`/api/variables/latest-extracted${pid}`) },
+    mock: async () => { mockRules.value = await api(`/api/mock-rules${pid}`) },
+    logs: async () => { opLogs.value = await api(`/api/operation-logs${pid}`) },
+    redis: async () => { redisCfg.value = await api('/api/tools/redis-config') },
+    keywords: async () => { const kw = await api(`/api/keywords${pid}`);
+      keywordGroups.value = kw.groups; keywordTotal.value = kw.total; keywords.value = kw.keywords || [] },
+    templates: async () => { assertionTemplates.value = await api(`/api/assertion-templates${pid}`);
+      caseTemplates.value = await api(`/api/case-templates${pid}`);
+      assertionMethods.value = (await api(`/api/assertion-methods${pid}`)).methods || [] },
+    users: async () => { if (isGlobalAdmin.value) users.value = await api('/api/users');
+      if (currentProjectId.value) members.value = await api(`/api/projects/${currentProjectId.value}/members`) },
+    projects: async () => { projects.value = await api('/api/projects') },
+  }
+  await Promise.all(parts.filter(k => jobs[k]).map(k => jobs[k]()))
+}
+async function refreshCurrent() {
+  const map: AnyObj = { dash: ['dash','api','ui','env','vars'], api: ['api','dash'],
+    ui: ['ui','dash','keywords'], run: ['runs','dash'], suites: ['suites','api','ui'],
+    schedules: ['schedules','suites'], vars: ['vars'], keywords: ['keywords'],
+    caseTemplates: ['templates'], env: ['env'], tools: ['notify','mock','redis','logs'],
+    users: ['users'], logs: ['logs'], backup: ['dash'] }
+  await refreshParts(map[page.value] || ['dash'])
+}
 async function switchProject(id: number) {
   if (id !== currentProjectId.value && !await confirmLeaveSheet()) return
   currentProjectId.value = id
@@ -477,7 +514,7 @@ async function guard(fn: () => Promise<void>) {
 async function copyCase(kind: string, id: number) {
   await runBusy('copy:' + kind + id, () => guard(async () => {
     const r = await api(`/api/cases/${kind}/${id}/copy`, { method: 'POST' })
-    await loadAll()
+    await refreshCurrent()
     // 后端复制只分配新编号、不改标题：明说，避免两条同名分不清
     message.value = `已复制为 ${r.case_uid}「${r.fields?.title || ''}」：标题与原用例相同，请改名区分`
   }))
@@ -486,7 +523,7 @@ async function deleteCase(kind: string, c: AnyObj) {
   if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？套件/模板里对它的引用会失效；删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/cases/${kind}/${c.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `已删除用例「${c.case_uid} ${c.fields.title || ''}」`
+    await refreshCurrent(); message.value = `已删除用例「${c.case_uid} ${c.fields.title || ''}」`
   })
 }
 async function batchCases(kind: string, action: string) {
@@ -505,7 +542,7 @@ async function batchCases(kind: string, action: string) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids, action }) })
     message.value = `批量${{delete:'删除',enable:'启用',disable:'停用'}[action]}完成：${r.count} 条`
-    await loadAll()
+    await refreshCurrent()
   })
 }
 // 套件与定时
@@ -522,6 +559,10 @@ function suiteSelected(kind: 'api' | 'ui') {
   const ids: number[] = suiteEdit.value?.[kind + '_case_ids'] || []
   const pool = kind === 'api' ? apiCases.value : uiCases.value
   return ids.map(id => pool.find(c => c.id === id)).filter((c): c is AnyObj => !!c)
+}
+function suitePickAll(kind: 'api' | 'ui', on: boolean) {
+  const ids: number[] = suiteEdit.value?.[kind + '_case_ids'] || []
+  for (const c of suitePickCases(kind)) toggleList(ids, c.id, on)
 }
 function moveSuiteCase(kind: 'api' | 'ui', idx: number, dir: number) {
   const ids: number[] = suiteEdit.value?.[kind + '_case_ids'] || []
@@ -553,14 +594,14 @@ async function saveSuite() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody(s)) }
     await api(s.id ? `/api/suites/${s.id}` : '/api/suites', opts)
-    await loadAll(); message.value = `套件「${s.name}」已保存`; suiteEdit.value = null
+    await refreshCurrent(); message.value = `套件「${s.name}」已保存`; suiteEdit.value = null
   }))
 }
 async function deleteSuite(suite: AnyObj) {
   if (!await askConfirm(`删除套件「${suite.name}」？它的定时任务一并删除，用例本身不删；删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/suites/${suite.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `套件「${suite.name}」已删除（其定时任务一并删除）`
+    await refreshCurrent(); message.value = `套件「${suite.name}」已删除（其定时任务一并删除）`
   })
 }
 async function runSuite(suite: AnyObj) {
@@ -571,7 +612,7 @@ async function runSuite(suite: AnyObj) {
     page.value = 'run'; currentRun.value = run
     const timer = setInterval(async () => {
       currentRun.value = await api(`/api/runs/${run.id}`)
-      if (currentRun.value?.status === 'finished') { clearInterval(timer); await loadAll() }
+      if (currentRun.value?.status === 'finished') { clearInterval(timer); await refreshCurrent() }
     }, 800)
   }))
 }
@@ -699,7 +740,7 @@ async function saveSchedule() {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       message.value = '定时任务已创建'
     }
-    resetScheduleForm(); await loadAll()
+    resetScheduleForm(); await refreshCurrent()
   }))
 }
 async function toggleSchedule(sch: AnyObj) {
@@ -708,13 +749,13 @@ async function toggleSchedule(sch: AnyObj) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ suite_id: sch.suite_id, cron_expr: sch.cron_expr,
                              enabled: !sch.enabled }) })
-    await loadAll()
+    await refreshCurrent()
   })
 }
 async function deleteSchedule(sch: AnyObj) {
   if (!await askConfirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${describeCron(sch.cron_expr)}」？只删这条定时，不删套件和用例；删除后不可恢复。`)) return
   await guard(async () => {
-    await api(`/api/schedules/${sch.id}`, { method: 'DELETE' }); await loadAll()
+    await api(`/api/schedules/${sch.id}`, { method: 'DELETE' }); await refreshCurrent()
     message.value = '定时任务已删除'
   })
 }
@@ -746,7 +787,7 @@ async function saveVariable() {
       const saved = await api(v.id ? `/api/variables/${v.id}` : '/api/variables',
         { method: v.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(pidBody(v)) })
-      await loadAll()
+      await refreshCurrent()
       message.value = saved?.name && saved.name !== v.name
         ? `变量已保存，但名称被改成了「${saved.name}」（原填「${v.name}」），请核对引用`
         : `变量「${v.name}」已保存`
@@ -763,11 +804,12 @@ async function deleteVariable(v: AnyObj) {
   const refs = variableRefCount(v)
   if (!await askConfirm(`删除变量「${v.name}」？当前有 ${refs} 条用例引用它，删除后这些用例执行时会无值。`)) return
   await guard(async () => {
-    await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await loadAll()
+    await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await refreshCurrent()
     message.value = `变量「${v.name}」已删除`
   })
 }
 // Mock
+
 function newMockRule() {
   mockEdit.value = { id: null, name: '', method: 'GET', path: '/', status_code: 200,
     headers_text: '{}', body: '{"code": 200}', delay_ms: 0, enabled: true }
@@ -802,7 +844,7 @@ async function saveMockRule() {
     const saved = await api(r.id ? `/api/mock-rules/${r.id}` : '/api/mock-rules',
       { method: r.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody({ ...r, headers })) })
-    await loadAll()
+    await refreshCurrent()
     message.value = saved?.name && r.name && saved.name !== r.name
       ? `Mock 规则已保存，但名称被改成了「${saved.name}」（原填「${r.name}」）`
       : 'Mock 规则已保存（名称按填写保存）'
@@ -812,7 +854,7 @@ async function saveMockRule() {
 async function deleteMockRule(r: AnyObj) {
   if (!await askConfirm(`删除 Mock 规则「${r.name || '未命名'}」${r.method} ${r.path}？删除后请求该路径不再按此规则返回。`)) return
   await guard(async () => {
-    await api(`/api/mock-rules/${r.id}`, { method: 'DELETE' }); await loadAll()
+    await api(`/api/mock-rules/${r.id}`, { method: 'DELETE' }); await refreshCurrent()
     message.value = `Mock 规则 ${r.method} ${r.path} 已删除`
   })
 }
@@ -910,7 +952,7 @@ async function createUser() {
       toast(userMsg.value.text)
       userForm.value = { username: '', password: '', role: 'editor', email: '',
         project_id: null, project_role: 'editor' }
-      await loadAll()
+      await refreshCurrent()
     } catch (err) {
       userMsg.value = { kind: 'error', text: String((err as Error).message || err) }
     }
@@ -921,7 +963,7 @@ async function updateUser(u: AnyObj, patch: AnyObj) {
     const ok = await askConfirm(
       `把用户「${u.username}」的全局角色从「${ROLE_LABEL[u.role]}」改成「${ROLE_LABEL[patch.role]}」？` +
       (patch.role === 'admin' ? '\n管理员能管理全部用户与项目，请确认。' : ''))
-    if (!ok) { await loadAll(); return }
+    if (!ok) { await refreshCurrent(); return }
   }
   if ('is_active' in patch) {
     const ok = await askConfirm(`${patch.is_active ? '启用' : '停用'}用户「${u.username}」？` +
@@ -933,11 +975,11 @@ async function updateUser(u: AnyObj, patch: AnyObj) {
     try {
       await api(`/api/users/${u.id}`, { method: 'PUT',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) })
-      await loadAll()
+      await refreshCurrent()
       userMsg.value = { kind: 'ok', text: `用户「${u.username}」已更新` }
     } catch (err) {
       userMsg.value = { kind: 'error', text: String((err as Error).message || err) }
-      await loadAll().catch(() => {})
+      await refreshCurrent().catch(() => {})
     }
   })
 }
@@ -954,7 +996,7 @@ async function deleteUser(u: AnyObj) {
   userMsg.value = null
   await runBusy('deleteUser:' + u.id, async () => {
     try {
-      await api(`/api/users/${u.id}`, { method: 'DELETE' }); await loadAll()
+      await api(`/api/users/${u.id}`, { method: 'DELETE' }); await refreshCurrent()
       userMsg.value = { kind: 'ok', text: `用户「${u.username}」已删除` }
     } catch (err) { userMsg.value = { kind: 'error', text: String((err as Error).message || err) } }
   })
@@ -972,7 +1014,7 @@ async function addMember() {
     await api(`/api/projects/${currentProjectId.value}/members`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(memberForm.value) })
-    await loadAll(); message.value = `成员「${target?.username || ''}」已设为${ROLE_LABEL[memberForm.value.role]}`
+    await refreshCurrent(); message.value = `成员「${target?.username || ''}」已设为${ROLE_LABEL[memberForm.value.role]}`
   }))
 }
 async function removeMember(m: AnyObj) {
@@ -980,7 +1022,7 @@ async function removeMember(m: AnyObj) {
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}/members/${m.id}`,
       { method: 'DELETE' })
-    await loadAll(); message.value = `「${m.username}」已移出当前项目`
+    await refreshCurrent(); message.value = `「${m.username}」已移出当前项目`
   })
 }
 async function createProject() {
@@ -1001,7 +1043,7 @@ async function deleteProject() {
   if (!await askConfirm(`删除项目「${currentProject.value.name}」？项目下有用例/环境等数据时会被拦截，不会误删；空项目删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}`, { method: 'DELETE' })
-    currentProjectId.value = null; await loadAll()
+    currentProjectId.value = null; await refreshCurrent()
   })
 }
 async function changePassword() {
@@ -1075,7 +1117,7 @@ const sheetCollapsed = ref<AnyObj>({})
 const sheetCell = ref<AnyObj | null>(null)  // 当前选中格
 const sheetHintCell = ref<AnyObj | null>(null)  // 提示弹窗对应的格（悬浮或固定）
 const sheetHintOpen = ref(false)
-const sheetHintPinned = ref(false)  // 点右上角红角标固定展开，再点收起；未固定时移出单元格自动消失
+const sheetHintPinned = ref(false)  // 点提示图标固定展开，再点收起；未固定时移出单元格自动消失
 const sheetHintPos = ref<AnyObj>({ top: 44, left: 12 })
 let sheetHintTimer: any = null
 function makeSheetCell(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
@@ -1119,7 +1161,7 @@ function sheetHintClose() {
   sheetHintPinned.value = false
   sheetHintOpen.value = false
 }
-// 点右上角红角标：展开并固定 / 再点收起
+// 点悬浮提示图标：展开并固定 / 再点收起
 function sheetCornerToggle(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
   const cell = makeSheetCell(kind, c, col, step, stepIdx)
   if (sheetHintPinned.value && sameSheetCell(sheetHintCell.value, cell)) { sheetHintClose(); return }
@@ -1200,7 +1242,7 @@ async function saveSheetDraft(kind: string) {
     rememberModuleEn(d.fields.feature, module_en)
     message.value = `已新增 ${saved.case_uid}（与预览一致）`
     sheetDraft.value[kind] = null
-    await loadAll()
+    await refreshCurrent()
   }))
 }
 const sheetEditing = ref<string>('')
@@ -1225,6 +1267,10 @@ async function confirmLeaveSheet(): Promise<boolean> {
 function toggleSheetCol(kind: string, field: string, on: boolean) {
   const list = sheetCols.value[kind]
   sheetCols.value[kind] = on ? [...list, field] : list.filter((f: string) => f !== field)
+  localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
+}
+function showSheetCols(kind: string, all: boolean) {
+  sheetCols.value[kind] = all ? SHEET_COLS[kind].map((c: any[]) => c[0]) : [...SHEET_DEFAULT[kind]]
   localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
 }
 function visibleCols(kind: string) {
@@ -1299,7 +1345,7 @@ function confirmSheetNewModule() {
     : `新模块「${m.feature}」还没填英文名，以后新建用例时再填`
   sheetNewModule.value = null
 }
-function sheetPaste(kind: string, ev: ClipboardEvent) {
+async function sheetPaste(kind: string, ev: ClipboardEvent) {
   const cell = sheetCell.value
   if (!cell || cell.kind !== kind) return
   const text = ev.clipboardData?.getData('text') || ''
@@ -1310,17 +1356,32 @@ function sheetPaste(kind: string, ev: ClipboardEvent) {
   const cols = visibleCols(kind)
   const startCol = cols.findIndex((c: any[]) => c[0] === cell.field)
   if (startRow < 0 || startCol < 0) return
-  const edits = { ...sheetEdits.value }
-  text.replace(/\r/g, '').split('\n').filter(Boolean).forEach((line, ri) => {
-    const target = pool[startRow + ri]
-    if (!target) return
-    line.split('\t').forEach((val, ci) => {
-      const col = cols[startCol + ci]
-      if (col && col[2]) edits[sheetKey(kind, target.id, col[0])] = val
-    })
+  const lines = text.replace(/\r/g, '').split('\n').filter(Boolean)
+  const edits = { ...sheetEdits.value }; let pasted = 0; const overflow: AnyObj[] = []
+  lines.forEach((line, ri) => {
+    const target = pool[startRow + ri]; const vals = line.split('\t')
+    if (!target) { // 超出现有行：接口按可见列组装新用例（编号列忽略，自动生成）
+      if (kind === 'api') { const fields: AnyObj = { method: 'get', is_true: true, reruns: 0 }
+        vals.forEach((val, ci) => { const col = cols[startCol + ci]
+          if (col && col[0] !== 'id') fields[col[0]] = val })
+        if (fields.feature && fields.title) overflow.push(fields) }
+      return }
+    vals.forEach((val, ci) => { const col = cols[startCol + ci]
+      if (col && col[0] !== 'id') { edits[sheetKey(kind, target.id, col[0])] = val; pasted++ } })
   })
   sheetEdits.value = edits
-  message.value = '已粘贴到表格（黄色为待保存），点保存提交'
+  let created = 0
+  for (const fields of overflow) {
+    try { await api('/api/cases/api', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ fields,
+        module_en: knownModuleEn(fields.feature) || suggestModuleEn(fields.feature) })) }); created++ }
+    catch { /* 单行失败不阻断其余，计数如实报 */ } }
+  if (created) await refreshParts(['api', 'dash'])
+  message.value = `已粘贴 ${pasted} 格（黄色待保存）` +
+    (created ? `，新建 ${created} 条` : '') +
+    (overflow.length > created ? `，${overflow.length - created} 行新建失败（查模块/标题）` : '') +
+    (kind === 'ui' && lines.length > pool.length - startRow ? '；UI 超出行未新建，请用新增' : '')
 }
 function sheetDirtyCount(kind: string) {
   return Object.keys(sheetEdits.value).filter(k => k.startsWith(kind + ':')).length +
@@ -1399,7 +1460,7 @@ async function saveSheet(kind: string) {
     message.value = r.errors?.length
       ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存（点红格看原因，改好再保存）`
       : `表格已保存 ${r.saved.length} 条`
-    await loadAll()
+    await refreshCurrent()
   }))
 }
 async function undoSheet() {
@@ -1415,7 +1476,7 @@ async function undoSheet() {
       body: JSON.stringify(pidBody({ rows })) })
     message.value = r.errors?.length ? '撤销时有冲突，请刷新查看' : '已撤销上次表格保存'
     sheetUndo.value = null
-    await loadAll()
+    await refreshCurrent()
   }))
 }
 async function sheetDeleteStep(c: AnyObj, step: AnyObj) {
@@ -1451,6 +1512,29 @@ function sheetPickValue(v: string) {
     cell.stepId ? c.steps?.find((s: AnyObj) => s.id === cell.stepId) : undefined)
 }
 
+function sheetEnterNext(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
+  sheetCommit(kind, c, col, step)
+  const pool = kind === 'api' ? filteredApi.value : filteredUi.value
+  if (kind === 'api') {
+    const next = pool[pool.findIndex((x: AnyObj) => x.id === c.id) + 1]
+    if (next && col[2]) { sheetEditing.value = sheetKey(kind, next.id, col[0]);
+      sheetEditValue.value = sheetVal(kind, next, col[0]) ?? '';
+      sheetCell.value = makeSheetCell(kind, next, col) }
+    else if (!next) sheetNewDraft('api')
+  } else if (step) {
+    const steps = uiSheetSteps(c); const ns = steps[(stepIdx ?? steps.findIndex((x: AnyObj) => x.id === step.id)) + 1]
+    if (ns && col[2]) { const caseLevel = ['feature','story','title','is_true'].includes(col[0]);
+      sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : ns.id);
+      sheetEditValue.value = sheetVal(kind, c, col[0], ns) ?? '' }
+  }
+}
+async function sheetDraftEnter(kind: string) {
+  const d = sheetDraft.value[kind]; if (!d) return
+  const keep = { feature: d.fields.feature, story: d.fields.story, method: d.fields.method }
+  await saveSheetDraft(kind)
+  if (!sheetDraft.value[kind]) { sheetNewDraft(kind);
+    Object.assign(sheetDraft.value[kind].fields, keep); refreshDraftPreview(kind) }
+}
 function sheetCommitComplex() {
   const cell = sheetHintCell.value || sheetCell.value
   if (!cell || cell.simple || cell.field === 'id' || !canWrite.value) return
@@ -1512,7 +1596,7 @@ async function saveApi() {
   const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
   await recordTemplateApply('case', saved)
   rememberModuleEn(c.fields.feature, moduleEn.value)
-  await loadAll(); message.value = `接口用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
+  await refreshCurrent(); message.value = `接口用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
   editingApi.value = null
   }))
 }
@@ -1538,7 +1622,7 @@ async function saveUi() {
   const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
   await recordTemplateApply('case', saved)
   rememberModuleEn(c.fields.feature, moduleEn.value)
-  await loadAll(); message.value = `UI 用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
+  await refreshCurrent(); message.value = `UI 用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
   editingUi.value = null
   }))
 }
@@ -1550,8 +1634,14 @@ function importColLabel(col: string) {
 async function onImportFile(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  input.value = ''  // 同一文件改好后可再次选择
-  if (!file) return
+  input.value = ''
+  if (file) await importFile(file)
+}
+async function onImportDrop(e: DragEvent) {
+  const file = e.dataTransfer?.files?.[0]
+  if (file) { showImport.value = true; await importFile(file) }
+}
+async function importFile(file: File) {
   if (!/\.xlsx$/i.test(file.name)) {
     importResult.value = { kind: '', sheets: [], imported: { api: 0, ui: 0 },
       errors: [], conflicts: [], skipped: 0, overwritten: 0,
@@ -1577,7 +1667,7 @@ async function onImportFile(e: Event) {
         (res.skipped ? ` · 跳过 ${res.skipped} 条` : '') +
         (res.overwritten ? ` · 覆盖 ${res.overwritten} 条` : '') +
         (res.errors?.length ? ` · ${res.errors.length} 行有误未导入，见下方逐行说明` : '')
-      await loadAll()
+      await refreshCurrent()
     } catch (err) {
       importResult.value = { kind: '', sheets: [], imported: { api: 0, ui: 0 },
         errors: [], conflicts: [], skipped: 0, overwritten: 0,
@@ -1593,7 +1683,7 @@ async function startRun(body: AnyObj) {
   if (run.warning) message.value = '⚠ ' + run.warning
   const timer = setInterval(async () => {
     currentRun.value = await api(`/api/runs/${run.id}`)
-    if (currentRun.value?.status === 'finished') { clearInterval(timer); await loadAll() }
+    if (currentRun.value?.status === 'finished') { clearInterval(timer); await refreshCurrent() }
   }, 800)
 }
 async function runApi(ids: number[] = []) {
@@ -1807,7 +1897,7 @@ async function saveEnvEdit() {
       else await api(`/api/environments/${envId}/datasources`, { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) })
     }
-    await loadAll(); message.value = `环境「${e.name}」已保存`; envEdit.value = null
+    await refreshCurrent(); message.value = `环境「${e.name}」已保存`; envEdit.value = null
   } catch (err) {
     const text = String((err as Error).message || err)
     if (/已存在|重复|unique|duplicate/i.test(text))
@@ -1819,7 +1909,7 @@ async function deleteEnv(e: AnyObj) {
   if (!await askConfirm(`删除环境「${e.name}」（${(e.datasources || []).length} 个数据源）？删除后不可恢复；被套件/定时引用的会被拦截。`)) return
   await guard(async () => {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `环境「${e.name}」已删除`
+    await refreshCurrent(); message.value = `环境「${e.name}」已删除`
   })
 }
 
@@ -1870,7 +1960,7 @@ async function saveDs() {
     else await api(`/api/environments/${d.environment_id}/datasources`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(d) })
-    await loadAll(); message.value = `数据源「${d.name}」已保存`; dsEdit.value = null
+    await refreshCurrent(); message.value = `数据源「${d.name}」已保存`; dsEdit.value = null
   }))
 }
 function dsRefCount(name: string) {
@@ -1892,7 +1982,7 @@ async function deleteDs(d: AnyObj, e?: AnyObj) {
   if (!ok) return
   await guard(async () => {
     await api(`/api/datasources/${d.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `数据源「${d.name}」已删除`
+    await refreshCurrent(); message.value = `数据源「${d.name}」已删除`
   })
 }
 async function removeEnvDsRow(di: number) {
@@ -2066,7 +2156,7 @@ function rowPointerDown(kind: string, c: AnyObj, ev: PointerEvent) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids }) })
       message.value = '排序已保存'
-      await loadAll()
+      await refreshCurrent()
     })
     setTimeout(() => suppressClick = false, 50)
   }
@@ -2249,7 +2339,7 @@ async function saveAssertionsAsCombo(kind: string) {
         description: '从用例断言存入' })) })
     comboSaveName.value = ''
     message.value = `已存为组合「${name}」，以后套用是复制行进来，改组合不回写本用例`
-    await loadAll()
+    await refreshCurrent()
   })
 }
 // UI 用例断言步（第③步逐条编辑）：断言步就是步骤里的断言关键字行
@@ -2357,13 +2447,13 @@ async function saveKeyword() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ ...body, confirm_rename: true }) })
             message.value = '关键字已改名，引用已同步'; keywordEdit.value = null
-            await loadAll()
+            await refreshCurrent()
           }, `/api/keywords/${k.id}/impact`)
         return
       }
       throw err
     }
-    await loadAll(); message.value = '关键字已保存'; keywordEdit.value = null
+    await refreshCurrent(); message.value = '关键字已保存'; keywordEdit.value = null
   }))
 }
 async function deleteKeyword(k: AnyObj) {
@@ -2375,7 +2465,7 @@ async function deleteKeyword(k: AnyObj) {
         body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
       message.value = `关键字 ${k.name} 已删除（删前备份已存操作日志，可恢复）`
       ;(window as any).__lastKeywordBackup = r.backup
-      await loadAll()
+      await refreshCurrent()
     }
     if (!detail.impact?.total_cases) {
       if (await askConfirm(`删除关键字 ${k.name}？没有用例引用它。`)) await doDelete(false)
@@ -2392,7 +2482,7 @@ async function restoreKeyword() {
     await api('/api/keywords/restore', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody(backup ? { backup } : {})) })
-    await loadAll(); message.value = '关键字已按删前备份恢复'; 
+    await refreshCurrent(); message.value = '关键字已按删前备份恢复'; 
   })
 }
 
@@ -2423,7 +2513,7 @@ async function saveCaseTemplate() {
     await api(t.id ? `/api/case-templates/${t.id}` : '/api/case-templates',
       { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody(t)) })
-    await loadAll(); message.value = '用例模板已保存'; caseTemplateEdit.value = null
+    await refreshCurrent(); message.value = '用例模板已保存'; caseTemplateEdit.value = null
   }))
 }
 async function saveAsTemplate(kind: string, c: AnyObj) {
@@ -2433,7 +2523,7 @@ async function saveAsTemplate(kind: string, c: AnyObj) {
     await api('/api/case-templates/from-case', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ kind, case_id: c.id, name })) })
-    await loadAll(); message.value = `已存为用例模板「${name}」`
+    await refreshCurrent(); message.value = `已存为用例模板「${name}」`
   })
 }
 async function deleteTemplate(entity: string, t: AnyObj) {
@@ -2444,7 +2534,7 @@ async function deleteTemplate(entity: string, t: AnyObj) {
       await api(`${base}/${t.id}`, { method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ confirm: true, viewed_impact: viewed }) })
-      await loadAll(); message.value = `模板「${t.name}」已删除（已建用例不受影响）`; 
+      await refreshCurrent(); message.value = `模板「${t.name}」已删除（已建用例不受影响）`; 
     }
     if (!detail.impact?.total_cases) {
       if (await askConfirm(`删除模板「${t.name}」？没有用例引用它，已建用例不受影响；删除后不可恢复。`)) await doDelete(false)
@@ -3083,6 +3173,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             @click="saveSheet('api')">保存</button>
           <span class="mut" v-if="sheetDirtyCount('api')">{{ sheetDirtyCount('api') }} 处未保存修改（黄色）</span>
           <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
+          <button class="chip" @click="showSheetCols('api', true)">全部列</button>
+          <button class="chip" @click="showSheetCols('api', false)">常用列</button>
+          <button class="chip" @click="showSheetCols('ui', true)">全部列</button>
+          <button class="chip" @click="showSheetCols('ui', false)">常用列</button>
           <details class="colpick"><summary class="chip">显示列</summary>
             <div class="colpickbox">
               <label v-for="col in SHEET_COLS.api" :key="col[0]">
@@ -3090,7 +3184,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
                 {{ col[1] }}</label>
             </div></details>
-          <span class="mut">悬浮单元格看提示，点右上角红角标固定；点格直接改，复杂字段在提示里填。</span>
+          <span class="mut">点格直接改，回车到下一行，可粘贴多行；悬浮才出提示图标，复杂字段在提示里填原始写法。</span>
         </template>
       </div>
       <div class="card guidecard" v-if="sheetNewModule?.kind === 'api'">
@@ -3106,7 +3200,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
       </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap"
-        @paste="sheetPaste('api', $event)">
+        @paste="sheetPaste('api', $event)" @dragover.prevent @drop.prevent="onImportDrop">
         <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]"
             :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th></tr>
@@ -3125,14 +3219,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               @dblclick="sheetDblClick('api', c, col, undefined, undefined, $event)">
               <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'api' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] }"
                 title="填写提示（点击固定/收起）" aria-label="填写提示"
-                @click.stop="sheetCornerToggle('api', c, col, undefined, undefined, $event)"></button>
+                @click.stop="sheetCornerToggle('api', c, col, undefined, undefined, $event)">?</button>
               <template v-if="sheetEditing === sheetKey('api', c.id, col[0])">
                 <select v-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetEditValue"
-                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)">
+                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetEnterNext('api', c, col)">
                   <option v-for="o in (col[0] === 'method' ? ['get','post','put','delete','patch'] : [true, false])"
                     :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
                 <input v-else v-model="sheetEditValue" autofocus
-                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetCommit('api', c, col)"
+                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetEnterNext('api', c, col)"
                   @keyup.esc="sheetEditing = ''">
               </template>
               <span v-else>{{ sheetDisplay('api', c, col[0]) }}</span>
@@ -3148,7 +3242,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <input v-else-if="col[2]" v-model="sheetDraft.api.fields[col[0]]"
                 :list="col[0] === 'feature' ? 'api-feature-list' : undefined"
                 :placeholder="col[0] === 'feature' ? '选已有模块，或输入新名新建' : col[1]"
-                @input="col[0] === 'feature' && onDraftFeature('api')" @change="col[0] === 'feature' && refreshDraftPreview('api')">
+                @input="col[0] === 'feature' && onDraftFeature('api')" @change="col[0] === 'feature' && refreshDraftPreview('api')" @keyup.enter="sheetDraftEnter('api')">
               <span v-else class="mut">保存后补</span>
             </td>
           </tr>
@@ -3175,7 +3269,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <b>{{ sheetHintCell.header }}</b>
           <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
           <p>{{ guideEntry('api', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
-          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetHintCell.field)?.example || '—' }}</span></p>
+          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetHintCell.field)?.example || '—' }}</span></p><p class="mut" v-if="!sheetHintCell.simple">熟手可直接填原始写法，与列表里人话拼装等效，保存后以这里为准。</p>
           <div v-if="!sheetHintCell.simple && sheetHintCell.field !== 'id'">
             <textarea class="mono" rows="4" v-model="sheetHintCell.value" style="width:100%"
               :placeholder="'按举例格式填'"></textarea>
@@ -3512,7 +3606,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           @click="sheetFilter = s">{{ s }}</button>
       </div>
       <div v-if="caseView.ui === 'sheet'" class="sheetwrap"
-        @paste="sheetPaste('ui', $event)">
+        @paste="sheetPaste('ui', $event)" @dragover.prevent @drop.prevent="onImportDrop">
         <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
           <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]"
             :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th><th></th></tr>
@@ -3539,17 +3633,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 @dblclick="sheetDblClick('ui', c, col, step, si, $event)">
                 <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'ui' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] && sheetHintCell.stepId === step.id }"
                   title="填写提示（点击固定/收起）" aria-label="填写提示"
-                  @click.stop="sheetCornerToggle('ui', c, col, step, si, $event)"></button>
+                  @click.stop="sheetCornerToggle('ui', c, col, step, si, $event)">?</button>
                 <template v-if="sheetEditing === sheetKey('ui', c.id, col[0], step.id) || sheetEditing === sheetKey('ui', c.id, col[0])">
                   <select v-if="col[0] === 'keyword'" v-model="sheetEditValue"
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)">
                     <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select>
                   <select v-else-if="['by','is_true'].includes(col[0])" v-model="sheetEditValue"
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)">
                     <option v-for="o in (col[0] === 'by' ? ['xpath','css selector','id','name','class name','tag name','link text','partial link text'] : [true, false])"
                       :key="String(o)" :value="o">{{ col[0] === 'by' ? byLabel(String(o)) : (o ? '是' : '否') }}</option></select>
                   <input v-else v-model="sheetEditValue" autofocus
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)"
+                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)"
                     @keyup.esc="sheetEditing = ''">
                 </template>
                 <span v-else>{{ sheetDisplay('ui', c, col[0], step, si) }}</span>
@@ -4364,7 +4458,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </table>
         </template>
         <p class="mut" style="margin:8px 0">说明：上移/下移整理的是已选清单顺序并随套件保存；真正执行顺序由后端按接口「执行顺序」、UI 页签与行序决定，勾选顺序不改变执行顺序。按模块/场景命中的用例也会一并执行（取并集）。</p>
-        <div class="sect">勾选接口用例</div>
+        <div class="sect">勾选接口用例 <button class="chip" @click="suitePickAll('api', true)">勾选当前筛选全部</button> <button class="chip" @click="suitePickAll('api', false)">取消当前筛选</button></div>
         <div style="max-height:220px;overflow:auto"><table>
           <tr v-for="c in suitePickCases('api')" :key="c.id">
             <td style="width:36px"><input type="checkbox" :checked="suiteEdit.api_case_ids.includes(c.id)"
@@ -4375,7 +4469,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="empty" v-if="!suitePickCases('api').length">没有符合筛选的接口用例
             <button class="chip" @click="suitePick = { q: '', kind: 'all', module: '' }">一键清除全部筛选</button></div>
         </div>
-        <div class="sect" style="margin-top:12px">勾选 UI 用例</div>
+        <div class="sect" style="margin-top:12px">勾选 UI 用例 <button class="chip" @click="suitePickAll('ui', true)">勾选当前筛选全部</button> <button class="chip" @click="suitePickAll('ui', false)">取消当前筛选</button></div>
         <div style="max-height:180px;overflow:auto"><table>
           <tr v-for="c in suitePickCases('ui')" :key="c.id">
             <td style="width:36px"><input type="checkbox" :checked="suiteEdit.ui_case_ids.includes(c.id)"
@@ -4813,6 +4907,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <p class="mut" v-if="notifyMsg" style="margin-top:8px">{{ notifyMsg }}</p>
       </div>
+      
       <div class="card" v-if="toolTab === 'templates'"><div class="sect">Excel 模板下载</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">接口用例模板（22 列）</button>
@@ -5147,7 +5242,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </div>
   </div>
 
-  <div class="mask" v-if="showImport" @click.self="showImport = false">
+  <div class="mask" v-if="showImport" @click.self="showImport = false" @dragover.prevent @drop.prevent="onImportDrop">
     <div class="modal">
       <h3 style="font-size:17px">导入用例</h3>
       <p class="mut" style="margin-top:6px">只接受 .xlsx 文件，自动识别两种格式：接口用例 22 列、UI 用例 12 列；
@@ -5167,7 +5262,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           : importConflict === 'skip' ? '跳过的行数会在结果里报出来。'
           : '只要有一条编号冲突，整批都不导入。' }}</div></div>
       <label class="drop" style="display:block" :style="isBusy('import') ? 'opacity:.6;pointer-events:none' : ''">
-        {{ isBusy('import') ? '导入中…' : '点击选择 .xlsx 文件（选好立即导入）' }}
+        {{ isBusy('import') ? '导入中…' : '点击选择或拖入 .xlsx 文件（选好立即导入）' }}
         <input type="file" accept=".xlsx" style="display:none" :disabled="isBusy('import')"
           @change="onImportFile"></label>
       <div v-if="importResult">
