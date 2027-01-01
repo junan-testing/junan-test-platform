@@ -307,3 +307,44 @@ input[readonly],textarea[readonly],input:disabled,select:disabled,textarea:disab
 .sheetgrid th:first-child,.sheetgrid td:first-child{position:sticky;left:0;z-index:3;background:var(--panel)}
 .sheetgrid th:nth-child(2),.sheetgrid td:nth-child(2){position:sticky;left:44px;z-index:3;background:var(--panel)}
 input.invalid{border-color:var(--bad)!important;outline:1px solid var(--bad)}
+
+/* 盲审修复：新手引导左边框白卡 / 字段错误 / 窄屏冻结 / 图标按钮带文字 */
+.guidecard{border:1px solid var(--line);border-left:4px solid var(--acc);background:var(--panel)}
+.guidesteps{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.guidesteps>div{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel)}
+.guidesteps p{margin:6px 0 10px;line-height:1.6}
+.guidesteps .chip{margin:0 6px 6px 0}
+@media(max-width:760px){.guidesteps{grid-template-columns:1fr}}
+.fielderror{color:var(--bad);font-size:12.5px;margin-top:5px;line-height:1.5}
+.iconbtn.wide{width:auto;padding:0 14px;border-radius:999px;display:inline-flex;gap:6px;align-items:center;font-size:13px}
+/* Excel 窄屏横滚时冻结行号、编号、标题三列 */
+.sheetgrid th.freeze-id,.sheetgrid td.freeze-id{position:sticky;left:44px;z-index:3;background:var(--panel);min-width:132px;max-width:132px}
+.sheetgrid th.freeze-title,.sheetgrid td.freeze-title{position:sticky;left:176px;z-index:3;background:var(--panel);min-width:200px;max-width:260px;box-shadow:6px 0 8px -6px rgba(0,0,0,.25)}
+.sheetgrid td.freeze-id.dirty,.sheetgrid td.freeze-title.dirty{background:#fff3cd}
+.sheetgrid td.freeze-id.bad,.sheetgrid td.freeze-title.bad{background:#ffe3e0}
+.sheetgrid td.freeze-id.sel,.sheetgrid td.freeze-title.sel{outline:2px solid var(--acc);outline-offset:-2px}
+/* 列表视图窄屏冻结勾选、编号、标题 */
+.listtable{min-width:860px}
+.listtable th:nth-child(1),.listtable td:nth-child(1){position:sticky;left:0;z-index:3;background:var(--panel);width:40px}
+.listtable th:nth-child(2),.listtable td:nth-child(2){position:sticky;left:40px;z-index:3;background:var(--panel);min-width:132px}
+.listtable th:nth-child(3),.listtable td:nth-child(3){position:sticky;left:172px;z-index:3;background:var(--panel);min-width:190px;box-shadow:6px 0 8px -6px rgba(0,0,0,.25)}
+.listtable tr.clickable:hover td:nth-child(-n+3){background:var(--soft)}
+@media(max-width:760px){
+  .sheetgrid th.freeze-title,.sheetgrid td.freeze-title{min-width:150px}
+  .listtable th:nth-child(3),.listtable td:nth-child(3){min-width:140px}
+  .main{overflow-x:hidden}
+  .card{overflow-x:auto}
+}
+/* 易懂性补充：高级折叠 / 保存进度 / 导航收起保持 / 操作列冻结 */
+.advanced{border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;background:var(--panel);padding:10px 14px}
+.advanced>summary{cursor:pointer;color:var(--mut);font-size:13px}
+.advanced.full{grid-column:1/-1}
+.saveprogress{position:sticky;top:8px;z-index:55;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:10px 14px;margin-bottom:12px;font-size:13.5px;box-shadow:0 4px 16px rgba(0,0,0,.08)}
+.navtoggle{margin-bottom:10px}
+.app.navclosed .nav{display:none}
+.listtable th:last-child,.listtable td:last-child{position:sticky;right:0;z-index:3;background:var(--panel);box-shadow:-6px 0 8px -6px rgba(0,0,0,.25)}
+.sheetgrid th:last-child,.sheetgrid td:last-child{position:sticky;right:0;z-index:3;background:var(--panel)}
+@media(max-width:760px){
+  .nav{position:fixed;left:0;top:0;bottom:0;z-index:70;box-shadow:8px 0 24px rgba(0,0,0,.18);overflow-y:auto}
+  .app.navclosed .nav{display:none}
+}

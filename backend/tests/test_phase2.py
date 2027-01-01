@@ -1,4 +1,4 @@
-"""Phase 2: UI execution (33 keywords), HTML report, notifications,
+"""Phase 2: UI execution (34 keywords), HTML report, notifications,
 parallel API runs, field guide. Real-browser test runs only when a
 Chrome/Chromium binary is discoverable; otherwise it is skipped and the
 mock-driver tests still cover keyword dispatch / parameter parsing."""
@@ -149,8 +149,8 @@ def step(keyword, by=None, value=None, data=None, index=None, num=1, name="æ­¥éª
 
 
 # --- keyword dispatch / parameter parsing --------------------------------
-def test_all_33_keywords_dispatchable():
-    assert len(KEYWORDS) == 33
+def test_all_34_keywords_dispatchable():
+    assert len(KEYWORDS) == 34
     for keyword in KEYWORDS:
         assert callable(getattr(UiKeywords, keyword, None)), keyword
 

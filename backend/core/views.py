@@ -5,6 +5,7 @@ dict，DRF serializer 反而要多维护一层；少一个依赖、行为完全�
 权限：全局角色 admin/editor/readonly + 项目成员角色；非全局管理员只能访问
 自己加入的项目。仅查看的账号可查看与导出，编辑者可维护与执行，管理员管用户与平台配置。
 """
+import ast
 import copy
 import hashlib
 import json
@@ -16,6 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
@@ -143,6 +145,76 @@ def actor_of(request):
     return user.username if user and user.is_authenticated else ""
 
 
+# --- 通用字段校验（错误中文指出字段，不静默改名/改值） -------------------------------
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+def _int_value(value):
+    """int 或数字字符串 -> int；布尔/浮点/其他 -> None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        return int(value.strip())
+    return None
+
+
+def _check_port(value, label, lo=1, hi=65535):
+    """返回 (int值, error_response)。"""
+    port = _int_value(value)
+    if port is None or not lo <= port <= hi:
+        return None, err(f"{label} 应为 {lo}~{hi} 的整数，实际为 {value!r}，"
+                         "请改成如 3306", 422)
+    return port, None
+
+
+def _check_http_url(value, label, allow_builtin=False):
+    """空放行；非空须 http(s) URL（mock_url 另可 builtin）。返回 error 或 None。"""
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return None
+    if allow_builtin and text in ("builtin", "/mock"):
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc \
+            or any(ch.isspace() for ch in text):
+        hint = "，或填 builtin 使用平台内置 Mock" if allow_builtin else ""
+        return err(f"{label} 应填 http(s):// 开头的完整地址{hint}，"
+                   f"实际为 {value!r}，请改成如 https://example.com", 422)
+    return None
+
+
+def _check_host(value, label):
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return None
+    if "://" in text or not _HOST_RE.fullmatch(text) or ".." in text:
+        return err(f"{label} 应填主机名或 IP（不要带 http:// 和端口），"
+                   f"实际为 {value!r}，请改成如 smtp.example.com 或 127.0.0.1", 422)
+    return None
+
+
+def _check_email(value, label):
+    text = "" if value is None else str(value).strip()
+    if text and not _EMAIL_RE.fullmatch(text):
+        return err(f"{label} 应填邮箱地址，实际为 {value!r}，"
+                   "请改成如 name@example.com", 422)
+    return None
+
+
+def _check_email_list(value, label):
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return None
+    for item in re.split(r"[,;，；\s]+", text):
+        if item and not _EMAIL_RE.fullmatch(item):
+            return err(f"{label} 里有不合法的邮箱：{item!r}，"
+                       "多个收件人用逗号分隔，如 a@example.com,b@example.com", 422)
+    return None
+
+
 def project_out(p, user=None):
     my_role = None
     if user is not None:
@@ -218,10 +290,21 @@ def in_project_qs(model, p):
 
 # --- 认证与用户管理 ---------------------------------------------------------------
 def user_out(user):
+    memberships = (ProjectMember.objects.filter(user=user)
+                   .select_related("project").order_by("project_id"))
+    projects = [{"project_id": m.project_id, "project_name": m.project.name,
+                 "role": m.role} for m in memberships]
     return {"id": user.id, "username": user.username, "email": user.email or "",
             "role": global_role(user), "is_active": user.is_active,
             "is_superuser": user.is_superuser,
+            "projects": projects,
+            "project_ids": [p["project_id"] for p in projects],
             "date_joined": user.date_joined.isoformat() if user.date_joined else None}
+
+
+def _active_admin_ids():
+    return {u.id for u in User.objects.filter(is_active=True)
+            if global_role(u) == ROLE_ADMIN}
 
 
 def _issue_token(user):
@@ -319,19 +402,46 @@ def users_view(request):
         password = str(data.get("password") or "")
         role = data.get("role") or ROLE_EDITOR
         if role not in ROLE_LEVEL:
-            return err("role 只能是 admin/editor/readonly", 422)
+            return err("role（全局角色）只能是 admin/editor/readonly", 422)
         if not username or not password:
             return err("用户名与密码不能为空", 422)
+        bad = _check_email(data.get("email"), "email（邮箱）")
+        if bad:
+            return bad
+        # 可选加入指定项目：project_id + project_role（不填 project_role 用 role）
+        project = None
+        project_role = data.get("project_role") or role
+        if data.get("project_id") not in (None, ""):
+            project = Project.objects.filter(id=data.get("project_id")).first()
+            if not project:
+                return err(f"project_id 指定的项目不存在：{data.get('project_id')!r}，"
+                           "请确认项目 id 后重试", 404)
+            if project_role not in ROLE_LEVEL:
+                return err("project_role（项目内角色）只能是 "
+                           "admin/editor/readonly", 422)
         if User.objects.filter(username=username).exists():
             return err(f"用户 {username} 已存在", 409)
         try:
             validate_password(password)
         except ValidationError as exc:
             return err("；".join(exc.messages), 422)
-        user = User.objects.create_user(username=username, password=password,
-                                        email=str(data.get("email") or ""))
-        UserProfile.objects.create(user=user, role=role)
-        return JsonResponse(user_out(user))
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=username, password=password,
+                email=str(data.get("email") or "").strip())
+            UserProfile.objects.create(user=user, role=role)
+            if project is not None:
+                ProjectMember.objects.create(project=project, user=user,
+                                             role=project_role)
+        op_log(None, "user", user.id, user.username, "create",
+               f"role={role}" + (f"，加入项目「{project.name}」"
+                                  f"（{project_role}）" if project else ""),
+               actor=actor_of(request))
+        out = user_out(user)
+        if project is not None:
+            out["project_id"] = project.id
+            out["project_role"] = project_role
+        return JsonResponse(out)
     return err("方法不允许", 405)
 
 
@@ -345,32 +455,81 @@ def user_detail(request, user_id):
         return err("用户不存在", 404)
     if request.method == "PUT":
         data = body_of(request)
+        old_role, old_active = global_role(user), bool(user.is_active)
+        # 乐观校验（防两人同时改互相覆盖）：传了期望值就必须与当前一致
+        if "expected_role" in data and data["expected_role"] != old_role:
+            return err(f"用户角色已被他人修改：当前为 {old_role}，"
+                       f"你打开页面时为 {data['expected_role']}，"
+                       "请刷新后确认再改", 409)
+        if "expected_is_active" in data and \
+                bool(data["expected_is_active"]) != old_active:
+            return err("用户启用状态已被他人修改：当前为"
+                       f"{'启用' if old_active else '停用'}，请刷新后确认再改", 409)
         role = data.get("role")
-        if role is not None:
-            if role not in ROLE_LEVEL:
-                return err("role 只能是 admin/editor/readonly", 422)
-            if user.id == request.user.id and role != ROLE_ADMIN:
-                return err("不能把自己的管理员角色降级", 422)
-            UserProfile.objects.update_or_create(user=user, defaults={"role": role})
-        if "is_active" in data:
-            if user.id == request.user.id and not data["is_active"]:
-                return err("不能停用自己", 422)
-            user.is_active = bool(data["is_active"])
+        if role is not None and role not in ROLE_LEVEL:
+            return err("role 只能是 admin/editor/readonly", 422)
+        if "is_active" in data and not isinstance(data["is_active"], bool):
+            return err("is_active（是否启用）应填 true/false", 422)
+        if "email" in data:
+            bad = _check_email(data.get("email"), "email（邮箱）")
+            if bad:
+                return bad
         if data.get("password"):
             try:
                 validate_password(str(data["password"]), user)
             except ValidationError as exc:
                 return err("；".join(exc.messages), 422)
-            user.set_password(str(data["password"]))
-            ApiToken.objects.filter(user=user).delete()
-        if "email" in data:
-            user.email = str(data.get("email") or "")
-        user.save()
+        demoting = role is not None and role != ROLE_ADMIN \
+            and old_role == ROLE_ADMIN
+        deactivating = data.get("is_active") is False and old_active
+        if demoting or deactivating:
+            last_admin = _active_admin_ids() <= {user.id}
+            if user.id == request.user.id:
+                if last_admin:
+                    return err("不能降级/停用最后一个管理员：请先把其他用户"
+                               "设为管理员，再改这个账号", 422)
+                return err("不能把自己的管理员角色降级" if demoting
+                           else "不能停用自己", 422)
+            if last_admin:
+                return err("不能降级/停用最后一个管理员：请先把其他用户"
+                           "设为管理员，再改这个账号", 409)
+        with transaction.atomic():
+            if role is not None:
+                UserProfile.objects.update_or_create(
+                    user=user, defaults={"role": role})
+            if "is_active" in data:
+                user.is_active = data["is_active"]
+            if data.get("password"):
+                user.set_password(str(data["password"]))
+                ApiToken.objects.filter(user=user).delete()
+            if "email" in data:
+                user.email = str(data.get("email") or "").strip()
+            user.save()
+        user._state.fields_cache.pop("profile", None)  # 角色刚改，清关系缓存
+        if role is not None and role != old_role:
+            op_log(None, "user", user.id, user.username, "role_change",
+                   f"全局角色 {old_role} -> {role}", actor=actor_of(request))
+        if "is_active" in data and bool(data["is_active"]) != old_active:
+            op_log(None, "user", user.id, user.username, "update",
+                   f"启用状态 {'启用' if old_active else '停用'} -> "
+                   f"{'启用' if data['is_active'] else '停用'}",
+                   actor=actor_of(request))
         return JsonResponse(user_out(user))
     if request.method == "DELETE":
+        last_admin = _active_admin_ids() <= {user.id} \
+            and global_role(user) == ROLE_ADMIN and user.is_active
         if user.id == request.user.id:
+            if last_admin:
+                return err("不能删除最后一个管理员：请先把其他用户设为管理员，"
+                           "再删这个账号", 422)
             return err("不能删除自己", 422)
+        if last_admin:
+            return err("不能删除最后一个管理员：请先把其他用户设为管理员，"
+                       "再删这个账号", 409)
+        username = user.username
         user.delete()
+        op_log(None, "user", user_id, username, "delete",
+               actor=actor_of(request))
         return JsonResponse({"ok": True})
     return err("方法不允许", 405)
 
@@ -1239,6 +1398,32 @@ def _apply_env(e, data):
         setattr(e, k, data[k])
 
 
+def _validate_env(data, existing=None):
+    """环境字段校验：base_url/mock_url 地址、db_port 范围、名称非空。
+    返回 (清洗后的 data, error)。名称原样保留，不静默改名。"""
+    data = dict(data)
+    name = data.get("name", getattr(existing, "name", ""))
+    if name is not None and not str(name).strip():
+        return None, err("环境名称（name）不能为空", 422)
+    for field, label, builtin in (
+            ("base_url", "base_url（被测地址）", False),
+            ("mock_url", "mock_url（Mock 地址）", True)):
+        if field in data:
+            bad = _check_http_url(data.get(field), label,
+                                  allow_builtin=builtin)
+            if bad:
+                return None, bad
+            data[field] = str(data.get(field) or "").strip()
+    if "db_port" in data and data["db_port"] not in (None, ""):
+        port, bad = _check_port(data["db_port"], "db_port（数据库端口）")
+        if bad:
+            return None, bad
+        data["db_port"] = port
+    elif "db_port" in data:
+        data.pop("db_port")  # 空端口保持原值/默认，不写坏数据
+    return data, None
+
+
 @csrf_exempt
 def environments_view(request):
     if request.method == "GET":
@@ -1255,6 +1440,9 @@ def environments_view(request):
             return denied
         e = Environment.objects.filter(project=p, name=data.get("name")).first()
         created = e is None
+        data, bad = _validate_env(data, e)
+        if bad:
+            return bad
         if created:
             e = Environment(project=p, name=data.get("name") or "")
         _apply_env(e, data)
@@ -1276,9 +1464,14 @@ def environment_detail(request, env_id):
         return denied
     if request.method == "PUT":
         data = body_of(request)
-        if Environment.objects.filter(project_id=e.project_id,
-                                      name=data.get("name")).exclude(id=env_id).exists():
-            return err(f"环境名 {data.get('name')} 在本项目已存在", 409)
+        data, bad = _validate_env(data, e)
+        if bad:
+            return bad
+        if "name" in data and Environment.objects.filter(
+                project_id=e.project_id,
+                name=data.get("name")).exclude(id=env_id).exists():
+            return err(f"环境名「{data.get('name')}」在本项目已存在，"
+                       "请换一个环境名称", 409)
         _apply_env(e, data)
         e.save()
         _sync_default_from_legacy(e, data)
@@ -1406,6 +1599,19 @@ def datasources_view(request, env_id):
             return err("数据源名称不能为空", 422)
         if e.datasources.filter(name=name).exists():
             return err(f"数据源「{name}」在环境「{e.name}」已存在", 409)
+        if data.get("port") not in (None, ""):
+            _, bad = _check_port(data["port"], "port（数据源端口）")
+            if bad:
+                return bad
+        if data.get("db_type") and data["db_type"] not in (
+                "mysql", "postgresql", "redis"):
+            return err(f"db_type（数据库类型）只能填 mysql/postgresql/redis，"
+                       f"实际为 {data['db_type']!r}，不会自动改成 mysql", 422)
+        if data.get("shard_strategy") and data["shard_strategy"] not in (
+                "mod", "range", "hash"):
+            return err("shard_strategy（分片方式）只能填 mod（取模）/"
+                       "range（范围）/hash（哈希），"
+                       f"实际为 {data['shard_strategy']!r}", 422)
         d = DataSource(environment=e, name=name)
         _apply_ds(d, data)
         if not e.datasources.exists():
@@ -1433,6 +1639,19 @@ def datasource_detail(request, ds_id):
         new_name = str(data.get("name") or d.name).strip()
         if e.datasources.filter(name=new_name).exclude(id=ds_id).exists():
             return err(f"数据源「{new_name}」在环境「{e.name}」已存在", 409)
+        if data.get("port") not in (None, ""):
+            _, bad = _check_port(data["port"], "port（数据源端口）")
+            if bad:
+                return bad
+        if data.get("db_type") and data["db_type"] not in (
+                "mysql", "postgresql", "redis"):
+            return err(f"db_type（数据库类型）只能填 mysql/postgresql/redis，"
+                       f"实际为 {data['db_type']!r}，不会自动改成 mysql", 422)
+        if data.get("shard_strategy") and data["shard_strategy"] not in (
+                "mod", "range", "hash"):
+            return err("shard_strategy（分片方式）只能填 mod（取模）/"
+                       "range（范围）/hash（哈希），"
+                       f"实际为 {data['shard_strategy']!r}", 422)
         refs = _ds_references(d) if new_name != d.name else []
         _apply_ds(d, data)
         d.save()
@@ -1589,6 +1808,52 @@ NOTIFY_FIELDS = ("dingtalk_enabled", "dingtalk_webhook", "dingtalk_secret",
                  "smtp_use_tls", "email_from", "email_recipients", "report_link")
 
 
+def _validate_notify(data, config):
+    """通知配置校验：webhook 地址、邮箱列表、smtp host/port。
+    脱敏回填值（******）跳过；启用渠道时对应配置不能为空。"""
+    def final(key):
+        value = data.get(key, getattr(config, key))
+        return value
+    for key, label in (("dingtalk_webhook", "dingtalk_webhook（钉钉 Webhook 地址）"),
+                       ("wechat_webhook", "wechat_webhook（企业微信 Webhook 地址）")):
+        value = final(key)
+        if value and MASK in str(value):
+            continue
+        bad = _check_http_url(value, label)
+        if bad:
+            return bad
+    for key, enabled_key, label in (
+            ("dingtalk_webhook", "dingtalk_enabled", "钉钉 Webhook 地址"),
+            ("wechat_webhook", "wechat_enabled", "企业微信 Webhook 地址")):
+        if final(enabled_key) and not str(final(key) or "").strip():
+            return err(f"已启用通知但{label}为空，请先填写{label}再保存", 422)
+    bad = _check_host(final("smtp_host"), "smtp_host（邮件服务器）")
+    if bad:
+        return bad
+    if "smtp_port" in data and data["smtp_port"] not in (None, ""):
+        port, bad = _check_port(data["smtp_port"], "smtp_port（邮件服务器端口）")
+        if bad:
+            return bad
+        data["smtp_port"] = port
+    elif "smtp_port" in data:
+        data.pop("smtp_port")
+    bad = _check_email(final("email_from"), "email_from（发件邮箱）")
+    if bad:
+        return bad
+    bad = _check_email_list(final("email_recipients"),
+                            "email_recipients（收件邮箱）")
+    if bad:
+        return bad
+    if final("email_enabled"):
+        if not str(final("smtp_host") or "").strip():
+            return err("已启用邮件通知但 smtp_host（邮件服务器）为空，"
+                       "请先填写如 smtp.example.com", 422)
+        if not str(final("email_recipients") or "").strip():
+            return err("已启用邮件通知但 email_recipients（收件邮箱）为空，"
+                       "请先填写收件邮箱", 422)
+    return None
+
+
 @csrf_exempt
 def notify_config_view(request):
     config = notify_config()
@@ -1599,6 +1864,9 @@ def notify_config_view(request):
         if denied:
             return denied
         data = body_of(request)
+        bad = _validate_notify(data, config)
+        if bad:
+            return bad
         for key in NOTIFY_FIELDS:
             if key not in data:
                 continue
@@ -2453,10 +2721,20 @@ def suite_run(request, suite_id):
 # --- 定时任务 ---------------------------------------------------------------------------
 def schedule_out(sch):
     suite = sch.suite
+    skipped = (OperationLog.objects.filter(
+        entity_type="schedule", entity_id=str(sch.id),
+        action="trigger_skipped").order_by("-id").first())
     return {"id": sch.id, "suite_id": sch.suite_id,
             "suite_name": suite.name if suite else "(套件已删除)",
             "project_id": suite.project_id if suite else None,
             "cron_expr": sch.cron_expr, "enabled": bool(sch.enabled),
+            # cron 按服务器本地时区解释（app/scheduler），同套件运行中跳过本次
+            "timezone": "服务器本地时区",
+            "timezone_name": datetime.now().astimezone().tzname() or "",
+            "overlap_policy": "跳过重叠",
+            "last_skipped_at": (skipped.created_at.isoformat()
+                                if skipped and skipped.created_at else None),
+            "last_skip_reason": skipped.detail if skipped else "",
             "next_run_at": (sch.next_run_at.isoformat()
                             if sch.enabled and sch.next_run_at else None),
             "last_run_at": sch.last_run_at.isoformat() if sch.last_run_at else None,
@@ -2559,6 +2837,16 @@ def run_due_schedules(now=None):
                 sch.save()
                 if not suite:
                     continue
+                running = (Run.objects.filter(suite_id=suite.id,
+                                              status="running")
+                           .order_by("-id").first())
+                if running:
+                    # 防重叠：同套件还在跑就跳过本次（下次时刻已推进），并记录
+                    op_log(suite.project_id, "schedule", sch.id, suite.name,
+                           "trigger_skipped",
+                           f"套件已有运行中的执行 #{running.id}，"
+                           "本次定时跳过（跳过重叠）", actor="schedule")
+                    continue
                 run, failed = _run_suite(suite, trigger="schedule")
                 if run:
                     sch.last_run_id = run.id
@@ -2594,11 +2882,81 @@ def start_scheduler():
 
 
 # --- 全局变量 ---------------------------------------------------------------------------
-def variable_out(v):
+_VAR_REF_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _dict_keys_of(value):
+    """字典形单元格的键（提取目标变量名）；解析不了返回空。"""
+    if isinstance(value, dict):
+        return [str(k) for k in value]
+    if not isinstance(value, str) or not value.strip().startswith("{"):
+        return []
+    for parser in (json.loads, ast.literal_eval):
+        try:
+            parsed = parser(value)
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(parsed, dict):
+            return [str(k) for k in parsed]
+    return []
+
+
+def _variable_references(project_id):
+    """扫描项目内 api/ui 用例：{{变量名}} 引用 + 提取目标，返回 {变量名: [引用]}。"""
+    refs = {}
+
+    def add(name, entry):
+        bucket = refs.setdefault(name, [])
+        if entry not in bucket:
+            bucket.append(entry)
+
+    def scan_value(value, base, where):
+        if isinstance(value, str):
+            for name in _VAR_REF_RE.findall(value):
+                add(name, {**base, "where": where, "usage": "引用"})
+        elif isinstance(value, dict):
+            for item in value.values():
+                scan_value(item, base, where)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                scan_value(item, base, where)
+
+    for case in ApiCase.objects.filter(project_id=project_id):
+        fields = case.fields or {}
+        base = {"kind": "api", "case_id": case.id, "case_uid": case.case_uid,
+                "title": fields.get("title") or case.case_uid}
+        for field, value in fields.items():
+            scan_value(value, base, field)
+            if field in ("jsonExData", "sqlExData", "reExData"):
+                for name in _dict_keys_of(value):
+                    add(name, {**base, "where": field, "usage": "提取目标"})
+    ui_cases = (UiCase.objects.filter(project_id=project_id)
+                .prefetch_related("steps"))
+    for case in ui_cases:
+        fields = case.fields or {}
+        base = {"kind": "ui", "case_id": case.id, "case_uid": case.case_uid,
+                "title": fields.get("title") or case.case_uid}
+        for field, value in fields.items():
+            scan_value(value, base, field)
+        for i, step in enumerate(case.steps.all()):
+            step_fields = step.fields or {}
+            where = f"步骤{step_fields.get('step_num') or i + 1}"
+            for field, value in step_fields.items():
+                scan_value(value, base, f"{where}.{field}")
+            if step_fields.get("keyword") in ("get_attribute", "extract_text"):
+                for name in _dict_keys_of(step_fields.get("data")):
+                    add(name, {**base, "where": where, "usage": "提取目标"})
+    return refs
+
+
+def variable_out(v, refs=None):
+    if refs is None:
+        refs = _variable_references(v.project_id).get(v.name, [])
     return {"id": v.id, "project_id": v.project_id, "name": v.name,
             "value": MASK if (v.is_secret and v.value) else (v.value or ""),
             "description": v.description or "", "is_secret": bool(v.is_secret),
-            "scope": v.scope or "global", "env_name": v.env_name or ""}
+            "scope": v.scope or "global", "env_name": v.env_name or "",
+            "reference_count": len(refs), "references": refs}
 
 
 @csrf_exempt
@@ -2615,8 +2973,10 @@ def variables_view(request):
         env_name = request.GET.get("env_name") or ""
         if env_name:
             qs = qs.filter(env_name=env_name)
-        return JsonResponse([variable_out(v) for v in qs.order_by("id")],
-                            safe=False)
+        all_refs = _variable_references(p.id)
+        return JsonResponse(
+            [variable_out(v, all_refs.get(v.name, []))
+             for v in qs.order_by("id")], safe=False)
     if request.method == "POST":
         data = body_of(request)
         p, denied = resolve_project(request, data.get("project_id"), level=2)
@@ -2624,14 +2984,21 @@ def variables_view(request):
             return denied
         name = str(data.get("name") or "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
-        scope = data.get("scope") if data.get("scope") in ("global", "env") else "global"
+            return err(f"变量名（name）不合法：{name!r}。建议用英文小写加下划线，"
+                       "如 order_no（订单号）、token（令牌）；"
+                       "须字母/下划线开头，后续步骤用 {{变量名}} 引用", 422)
+        scope = data.get("scope") or "global"
+        if scope not in ("global", "env"):
+            return err(f"scope（变量范围）只能填 global（全局）或 env（某个环境），"
+                       f"实际为 {scope!r}，不会自动改成 global", 422)
         env_name = str(data.get("env_name") or "") if scope == "env" else ""
         if scope == "env" and not env_name:
             return err("环境变量必须选择所属环境", 422)
         if GlobalVariable.objects.filter(project=p, name=name, scope=scope,
                                          env_name=env_name).exists():
-            return err(f"变量 {name} 已存在", 409)
+            where = f"环境「{env_name}」" if scope == "env" else "全局"
+            return err(f"变量「{name}」在{where}已存在，"
+                       "请换一个变量名或改已有变量", 409)
         v = GlobalVariable.objects.create(
             project=p, name=name, value=data.get("value") or "",
             description=data.get("description") or "",
@@ -2654,15 +3021,22 @@ def variable_detail(request, variable_id):
         data = body_of(request)
         name = str(data.get("name") or "")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return err("变量名应为字母/下划线开头、字母数字下划线组成（供 {{变量名}} 引用）", 422)
-        scope = data.get("scope") if data.get("scope") in ("global", "env") else (v.scope or "global")
+            return err(f"变量名（name）不合法：{name!r}。建议用英文小写加下划线，"
+                       "如 order_no（订单号）、token（令牌）；"
+                       "须字母/下划线开头，后续步骤用 {{变量名}} 引用", 422)
+        scope = data.get("scope") or (v.scope or "global")
+        if scope not in ("global", "env"):
+            return err(f"scope（变量范围）只能填 global（全局）或 env（某个环境），"
+                       f"实际为 {scope!r}，不会自动改成 global", 422)
         env_name = str(data.get("env_name") or "") if scope == "env" else ""
         if scope == "env" and not env_name:
             return err("环境变量必须选择所属环境", 422)
         if GlobalVariable.objects.filter(project_id=v.project_id, name=name,
                                          scope=scope, env_name=env_name) \
                 .exclude(id=variable_id).exists():
-            return err(f"变量 {name} 已存在", 409)
+            where = f"环境「{env_name}」" if scope == "env" else "全局"
+            return err(f"变量「{name}」在{where}已存在，"
+                       "请换一个变量名或改已有变量", 409)
         v.name = name
         v.scope, v.env_name = scope, env_name
         v.description = data.get("description") or ""
@@ -2696,23 +3070,74 @@ def latest_extracted(request):
 
 
 # --- Mock 规则与内置 Mock 服务 -------------------------------------------------------------
-def mock_rule_out(r):
+def _mock_hit_stats(rule_ids):
+    """从操作日志算命中次数/最近命中（无迁移）。{rule_id: (count, last_at)}"""
+    stats = {}
+    logs = (OperationLog.objects.filter(entity_type="mock_rule", action="hit",
+                                        entity_id__in=[str(i) for i in rule_ids])
+            .order_by("id"))
+    for log in logs:
+        count, _ = stats.get(int(log.entity_id), (0, None))
+        stats[int(log.entity_id)] = (count + 1, log.created_at)
+    return stats
+
+
+def mock_rule_out(r, stats=None):
+    if stats is None:
+        stats = _mock_hit_stats([r.id])
+    hit_count, last_hit_at = stats.get(r.id, (0, None))
     return {"id": r.id, "project_id": r.project_id, "name": r.name or "",
             "method": r.method, "path": r.path, "status_code": r.status_code,
             "headers": r.headers or {}, "body": r.body or "",
-            "delay_ms": r.delay_ms or 0, "enabled": bool(r.enabled)}
+            "delay_ms": r.delay_ms or 0, "enabled": bool(r.enabled),
+            "hit_count": hit_count,
+            "last_hit_at": last_hit_at.isoformat() if last_hit_at else None}
 
 
 def _validate_mock_rule(data):
-    if str(data.get("method") or "GET").upper() not in \
-            ("GET", "POST", "PUT", "DELETE", "PATCH", "ANY"):
-        return err("method 只能是 GET/POST/PUT/DELETE/PATCH/ANY", 422)
-    if not str(data.get("path") or "").strip():
-        return err("路径不能为空，如 /user/{id}", 422)
-    if not 100 <= (data.get("status_code") or 200) <= 599:
-        return err("status_code 应在 100~599", 422)
-    if not 0 <= (data.get("delay_ms") or 0) <= 5000:
-        return err("delay_ms 应在 0~5000", 422)
+    method = data.get("method") or "GET"
+    if not isinstance(method, str) or method.upper() not in \
+            ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "ANY"):
+        return err("method（请求方式）只能是 "
+                   "GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS/ANY，"
+                   f"实际为 {method!r}", 422)
+    path = data.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return err("path（路径）不能为空，如 /user/{id}", 422)
+    if any(ch.isspace() for ch in path.strip()) or "?" in path or "#" in path:
+        return err(f"path（路径）不能含空格、? 或 #，实际为 {path!r}，"
+                   "请改成如 /user/{id}", 422)
+    status = _int_value(data.get("status_code", 200))
+    if status is None or not 100 <= status <= 599:
+        return err("status_code（返回状态码）应为 100~599 的整数，"
+                   f"实际为 {data.get('status_code')!r}，请改成如 200", 422)
+    data["status_code"] = status
+    delay = _int_value(data.get("delay_ms", 0))
+    if delay is None or not 0 <= delay <= 5000:
+        return err("delay_ms（延迟毫秒）应为 0~5000 的整数，"
+                   f"实际为 {data.get('delay_ms')!r}", 422)
+    data["delay_ms"] = delay
+    headers = data.get("headers")
+    if headers is not None:
+        if not isinstance(headers, dict):
+            return err("headers（响应头）应填对象，如 "
+                       "{\"Content-Type\":\"application/json\"}，"
+                       f"实际为 {type(headers).__name__}", 422)
+        for key, value in headers.items():
+            if not str(key).strip() or isinstance(value, (dict, list)):
+                return err(f"headers（响应头）里 {key!r} 的值应填文字，"
+                           f"实际为 {value!r}", 422)
+    body = data.get("body")
+    if body is not None and not isinstance(body, str):
+        return err("body（响应内容）应填文字：JSON 如 {\"code\":200}，"
+                   f"或纯文本；实际为 {type(body).__name__}", 422)
+    if isinstance(body, str) and body.strip()[:1] in "{[":
+        try:
+            json.loads(body)
+        except ValueError:
+            return err("body（响应内容）以 { 或 [ 开头必须是合法 JSON，"
+                       "请检查引号（JSON 要用双引号）、逗号、括号；"
+                       "纯文本不要以 { 或 [ 开头", 422)
     return None
 
 
@@ -2734,8 +3159,9 @@ def mock_rules_view(request):
                                     level=1)
         if denied:
             return denied
-        return JsonResponse([mock_rule_out(r) for r in
-                             MockRule.objects.filter(project=p).order_by("id")],
+        rules = list(MockRule.objects.filter(project=p).order_by("id"))
+        stats = _mock_hit_stats([r.id for r in rules])
+        return JsonResponse([mock_rule_out(r, stats) for r in rules],
                             safe=False)
     if request.method == "POST":
         data = body_of(request)
@@ -2801,6 +3227,14 @@ def _mock_response(project_id, method, path):
         if r.method not in ("ANY", method):
             continue
         if _mock_path_match(r.path, path):
+            try:
+                op_log(project_id, "mock_rule", r.id,
+                       f"{method} /{path.strip('/')}", "hit",
+                       f"命中规则「{r.name or r.path}」"
+                       f"（{r.method} {r.path}）-> {r.status_code}",
+                       actor="mock")
+            except Exception:
+                pass  # 命中日志失败不影响 Mock 响应本身
             if r.delay_ms:
                 time.sleep(min(r.delay_ms, 5000) / 1000)
             headers = {str(k): str(v) for k, v in (r.headers or {}).items()}
@@ -3058,9 +3492,22 @@ def redis_config_view(request):
         if denied:
             return denied
         data = body_of(request)
+        bad = _check_host(data.get("redis_host"), "redis_host（Redis 主机）")
+        if bad:
+            return bad
+        port = 6379
+        if data.get("redis_port") not in (None, ""):
+            port, bad = _check_port(data["redis_port"],
+                                    "redis_port（Redis 端口）")
+            if bad:
+                return bad
+        db = _int_value(data.get("redis_db", 0))
+        if db is None or not 0 <= db <= 15:
+            return err("redis_db（Redis 库号）应为 0~15 的整数，"
+                       f"实际为 {data.get('redis_db')!r}", 422)
         config.redis_host = str(data.get("redis_host") or "").strip()
-        config.redis_port = data.get("redis_port") or 6379
-        config.redis_db = data.get("redis_db") or 0
+        config.redis_port = port
+        config.redis_db = db
         config.redis_username = data.get("redis_username") or ""
         if data.get("redis_password") != MASK:
             config.redis_password = data.get("redis_password") or ""

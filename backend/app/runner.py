@@ -95,11 +95,16 @@ def assert_case(case, resp_json, status_code, elapsed_ms):
             failures.append(f"code {lookup(resp_json, 'code')} != {parsed['code']}")
         if "time" in parsed and elapsed_ms > parsed["time"]:
             failures.append(f"耗时 {elapsed_ms}ms > {parsed['time']}ms")
-        for s in parsed.get("str", []) if isinstance(parsed.get("str"), (list, tuple)) else [parsed.get("str")]:
-            if s and s not in json.dumps(resp_json, ensure_ascii=False):
+        contains = []
+        for key in ("str", "contains"):
+            value = parsed.get(key)
+            contains.extend(value if isinstance(value, (list, tuple))
+                            else [value] if value else [])
+        for s in contains:
+            if s and str(s) not in json.dumps(resp_json, ensure_ascii=False):
                 failures.append(f"响应不包含: {s}")
         for key, want in parsed.items():
-            if key in ("status_code", "code", "time", "str", "type"):
+            if key in ("status_code", "code", "time", "str", "contains", "type"):
                 continue
             if lookup(resp_json, key) != want:
                 failures.append(f"{key} 实际 {lookup(resp_json, key)!r} != 预期 {want!r}")
@@ -113,9 +118,25 @@ def assert_case(case, resp_json, status_code, elapsed_ms):
                 if not isinstance(v, want) or (want is int and isinstance(v, bool)):
                     failures.append(f"字段 {t['check_name']} 类型应为 {want.__name__}，实际 {type(v).__name__}")
     elif check:
-        actual = status_code if check == "status_code" else lookup(resp_json, check)
-        if actual != expected:
-            failures.append(f"{check} 实际 {actual!r} != 预期 {expected!r}")
+        check_name = {"返回状态是": "status_code", "返回码是": "code",
+                      "包含文字": "contains"}.get(str(check).strip(), check)
+        if check_name == "contains":
+            if expected is not None and str(expected) not in \
+                    json.dumps(resp_json, ensure_ascii=False):
+                failures.append(f"响应不包含预期: {expected}")
+        elif check_name == "time":
+            try:
+                limit = float(expected)
+            except (TypeError, ValueError):
+                failures.append(f"time 预期应为毫秒数字，实际为 {expected!r}")
+            else:
+                if elapsed_ms > limit:
+                    failures.append(f"耗时 {elapsed_ms}ms > {expected}ms")
+        else:
+            actual = status_code if check_name == "status_code" \
+                else lookup(resp_json, check_name)
+            if actual != expected:
+                failures.append(f"{check} 实际 {actual!r} != 预期 {expected!r}")
     elif expected is not None:
         if str(expected) not in json.dumps(resp_json, ensure_ascii=False):
             failures.append(f"响应不包含预期: {expected}")

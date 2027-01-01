@@ -1,6 +1,6 @@
 """数据资产 API：关键字 / 断言方式 / 多重断言组合 / 用例模板增删改查 + 引用影响。
 
-关键字不分内置/自定义：预置 33 个按项目懒初始化后与新增的一视同仁。
+关键字不分内置/自定义：预置 34 个按项目懒初始化后与新增的一视同仁。
 删除/改名前查引用，提示受影响用例编号+名称+步号；影响分级
 （≤10 列全 / 11–50 按模块折叠 / >50 汇总+影响清单分页导出）。
 删除前把定义+引用关系备份进操作日志，可按日志恢复。
@@ -155,6 +155,23 @@ def ensure_presets(project):
                     category="操作" if group == "基础" else group,
                     description=desc, sort_order=i)
             for i, (name, (group, desc)) in enumerate(KEYWORD_INFO.items())])
+    else:
+        # 存量项目补齐后加的预置关键字 extract_text（用户删过则不复活）
+        if not Keyword.objects.filter(project=project,
+                                      name="extract_text").exists() and not \
+                OperationLog.objects.filter(
+                    project_id=project.id, entity_type="keyword",
+                    entity_name="extract_text", action="delete").exists():
+            group, desc = KEYWORD_INFO["extract_text"]
+            Keyword.objects.create(
+                project=project, name="extract_text", category=group,
+                description=desc,
+                sort_order=Keyword.objects.filter(project=project).count())
+        # get_attribute 说明口径更新（只改旧预置文案，不动用户改过的）
+        Keyword.objects.filter(
+            project=project, name="get_attribute",
+            description="获取元素属性值").update(
+                description=KEYWORD_INFO["get_attribute"][1])
     if not AssertionMethod.objects.filter(project=project).exists():
         AssertionMethod.objects.bulk_create([
             AssertionMethod(project=project, code=code, name=name, kind=kind,
@@ -286,6 +303,8 @@ def keyword_out(kw, refs=None):
     if refs is not None:
         out["ref_case_count"] = len(refs)
         out["ref_step_count"] = sum(len(r["steps"]) for r in refs)
+        out["reference_count"] = len(refs)
+        out["references"] = refs
     return out
 
 
@@ -868,6 +887,9 @@ def _crud_templates(request, model, out_fn, apply_fn, entity):
         ensure_presets(p)
         if not str(data.get("name") or "").strip():
             return err("模板名称不能为空", 422)
+        if data.get("kind") and data["kind"] not in ("api", "ui"):
+            return err(f"kind（模板类型）只能填 api（接口）或 ui（页面），"
+                       f"实际为 {data['kind']!r}，不会自动改成 api", 422)
         if model is AssertionTemplate and not (
                 data.get("assertions") or data.get("sql_assertions")):
             return err("组合至少要有一条断言（在用例第③步配好再存为组合）", 422)
@@ -899,6 +921,9 @@ def _crud_template_detail(request, model, out_fn, apply_fn, entity, template_id)
         data = body_of(request)
         if not str(data.get("name") or "").strip():
             return err("模板名称不能为空", 422)
+        if data.get("kind") and data["kind"] not in ("api", "ui"):
+            return err(f"kind（模板类型）只能填 api（接口）或 ui（页面），"
+                       f"实际为 {data['kind']!r}，不会自动改成 api", 422)
         if model is AssertionTemplate and not (
                 data.get("assertions") or data.get("sql_assertions")):
             return err("组合至少要有一条断言，不能存空组合", 422)

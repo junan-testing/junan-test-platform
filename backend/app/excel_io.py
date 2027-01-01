@@ -3,7 +3,10 @@
 Dual-layer: raw cell (value+type) is kept verbatim; structured fields hold
 current values. Export writes raw unless the field was edited in platform.
 """
+import ast
 import io
+import json
+import re
 from datetime import datetime
 import openpyxl
 from openpyxl import Workbook
@@ -30,7 +33,9 @@ KEYWORD_INFO = {
     "assert_url": ("断言", "断言当前 URL"), "assert_title": ("断言", "断言页面标题"),
     "assert_text": ("断言", "断言元素文本"), "assert_alert_text": ("断言", "断言弹窗文本"),
     "assert_element_exist": ("断言", "断言元素存在"),
-    "login": ("业务", "登录系统"), "get_attribute": ("业务", "获取元素属性值"),
+    "login": ("业务", "登录系统"),
+    "get_attribute": ("业务", "提取元素属性保存到变量"),
+    "extract_text": ("操作", "把元素文本保存到变量"),
 }
 KEYWORDS = set(KEYWORD_INFO)
 
@@ -57,6 +62,176 @@ def _norm_int(v):
         return int(float(v)) if isinstance(v, (int, float)) else int(str(v).strip())
     except (TypeError, ValueError):
         return "invalid"
+
+_VAR_RE = re.compile(r"\{\{[^{}]*\}\}")
+_FUNC_CALL_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\)(?:\s*\[[^\]]*\])?")
+_BARE_TYPE_RE = re.compile(
+    r"(:\s*)(int|str|float|bool|list|dict)(\s*[,}])")
+_CHECK_TYPES = ("int", "str", "float", "bool", "list", "dict")
+# 字典形字段：填了且以 {/[ 开头就必须能解析且是字典（json 允许数组 body）
+_DICT_FIELDS = {
+    "headers": "请求头", "params": "url参数", "data": "data参数",
+    "files": "文件参数", "jsonExData": "json提取",
+    "sqlExData": "sql提取", "reExData": "正则提取",
+}
+_DICT_EXAMPLES = {
+    "headers": '{"x-auth-token":"{{token}}"}', "params": '{"pageIndex":1}',
+    "data": '{"code":"test_ck_04"}', "files": '{"file":"/data/demo.xlsx"}',
+    "jsonExData": '{"token":"token"}',
+    "sqlExData": '{"store":"select id from t"}',
+    "reExData": '{"ck_id":"id=(\\\\d+)"}',
+}
+
+
+def _parse_literal_cell(text):
+    """解析字典形单元格，兼容真实种子 Excel 的旧写法，不误杀：
+
+    JSON / Python 字面量（单引号、元组、True）/ {{变量}} 占位 /
+    函数调用 get_res_sn_text()["sn"]（未实现但种子里有，导入须保留）/
+    多重断言里的裸类型名 check_type:int。返回 (值, 是否成功)。
+    """
+    raw = str(text).strip()
+    try:
+        return json.loads(raw), True
+    except ValueError:
+        pass
+    normalized = _VAR_RE.sub("0", raw)
+    normalized = _FUNC_CALL_RE.sub('"__func__"', normalized)
+    normalized = _BARE_TYPE_RE.sub(r'\1"\2"\3', normalized)
+    try:
+        return ast.literal_eval(normalized), True
+    except (ValueError, SyntaxError):
+        return None, False
+
+
+def _validate_dict_field(field, value, err):
+    if value is None or not isinstance(value, str) or not value.strip():
+        return
+    text = value.strip()
+    if text[0] not in "{[":
+        return  # 纯文本/函数调用等非字典写法不在此拦截
+    label = _DICT_FIELDS.get(field, field)
+    example = _DICT_EXAMPLES.get(field, '{"键":"值"}')
+    parsed, ok = _parse_literal_cell(text)
+    if not ok:
+        err(field, f"{label}（{field}）格式不对：以 {{ 或 [ 开头必须是合法的"
+                   f"JSON/字典写法，请改成如 {example}，"
+                   "注意引号、逗号、括号要配对")
+        return
+    if field != "json" and not isinstance(parsed, dict):
+        err(field, f"{label}（{field}）应填字典，如 {example}，"
+                   f"不要填数组/列表")
+        return
+    if field in ("jsonExData", "sqlExData", "reExData") \
+            and isinstance(parsed, dict):
+        for var_name in parsed:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(var_name)):
+                err(field, f"{label}（{field}）保存到的变量名不合法："
+                           f"{var_name!r}。建议用英文小写加下划线，"
+                           "如 order_no（订单号）、token（令牌），"
+                           "后面用 {{变量名}} 引用")
+
+
+def _looks_like_bad_number(text):
+    """像数字但写错（如 200.5.1、1..2、--3）；纯文本预期不误杀。"""
+    if not re.fullmatch(r"[+-]?[\d.]+([eE][+-]?\d*)?", text):
+        return False
+    try:
+        float(text)
+        return False
+    except ValueError:
+        return True
+
+
+def _validate_check_expected(vals, err):
+    """check/expected 复杂字段校验（人话定位：说清改什么）。"""
+    check, expected = vals.get("check"), vals.get("expected")
+    check_text = "" if check is None else str(check).strip()
+    if check_text.startswith("{") or check_text.startswith("["):
+        parsed, ok = _parse_literal_cell(check_text)
+        if not ok or not isinstance(parsed, dict):
+            err("check", "校验字段（check）的多重断言格式不对：请改成字典写法，"
+                         "如 {\"status_code\":200,\"code\":200}，"
+                         "或单字段填法 check 填 code、expected 填 200；"
+                         "注意引号、逗号、括号要配对")
+            return
+        for key in ("status_code", "time"):
+            if key in parsed:
+                value = parsed[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    err("check", f"多重断言里 {key} 应填数字"
+                                 f"（{'HTTP 状态码如 200' if key == 'status_code' else '耗时上限毫秒如 1000'}），"
+                                 f"实际为 {value!r}，请改成数字")
+                elif key == "status_code" and not 100 <= value <= 599:
+                    err("check", f"多重断言里 status_code 应在 100~599 之间，"
+                                 f"实际为 {value}，请改成如 200")
+                elif key == "time" and value < 0:
+                    err("check", f"多重断言里 time 不能为负数，实际为 {value}")
+        for key in ("str", "contains"):
+            if key in parsed:
+                value = parsed[key]
+                items = value if isinstance(value, (list, tuple)) else [value]
+                if not all(isinstance(x, str) for x in items):
+                    err("check", f"多重断言里 {key} 应填要包含的文字，"
+                                 "如 \"str\":(\"success\",)，请改成文字")
+        if "type" in parsed:
+            value = parsed["type"]
+            items = value if isinstance(value, (list, tuple)) else [value]
+            for item in items:
+                if not isinstance(item, dict) or not item.get("check_name") \
+                        or str(item.get("check_type")) not in _CHECK_TYPES:
+                    err("check", "多重断言里 type 应填如 "
+                                 "{\"check_name\":\"code\",\"check_type\":int}，"
+                                 "check_type 只能是 int/str/float/bool/list/dict，"
+                                 f"实际为 {item!r}")
+                    break
+        return
+    if check_text:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]*", check_text) \
+                and check_text not in ("返回码是", "包含文字"):
+            err("check", f"校验字段（check）填法不对：单字段填响应字段名（如 code），"
+                         f"或填 status_code（状态码）/contains（包含文字）/time（耗时），"
+                         f"多重断言填字典如 {{\"status_code\":200,\"code\":200}}；"
+                         f"实际为 {check_text!r}，请按上面改")
+            return
+        if expected is None or (isinstance(expected, str)
+                                and not expected.strip()):
+            err("expected", f"预期结果（expected）不能为空：check 填了 "
+                            f"{check_text}，expected 要填期望值"
+                            + ("，如 200" if check_text in ("status_code", "code")
+                               else ""))
+            return
+        if check_text == "status_code":
+            nv = _norm_int(expected)
+            if nv is None or nv == "invalid" or not 100 <= nv <= 599:
+                err("expected", f"预期结果（expected）应填 HTTP 状态码数字"
+                                f"（100~599，如 200），实际为 {expected!r}")
+            return
+        if check_text == "time":
+            try:
+                if float(expected) < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                err("expected", f"预期结果（expected）应填耗时上限毫秒数字"
+                                f"（如 1000），实际为 {expected!r}")
+            return
+        # 单字段：expected 像数字/布尔/JSON 时须可解析，纯文本放行
+        if isinstance(expected, str):
+            text = expected.strip()
+            if text[:1] in "{[":
+                _, ok = _parse_literal_cell(text)
+                if not ok:
+                    err("expected", "预期结果（expected）以 { 或 [ 开头必须是"
+                                    "合法 JSON/字典写法，请检查引号、逗号、括号；"
+                                    "若只是普通文字预期，不要以 { 或 [ 开头")
+            elif _looks_like_bad_number(text):
+                err("expected", f"预期结果（expected）像数字但写错了：{text!r}，"
+                                "请改成如 200 或 200.5；若是文字预期请写完整文字")
+            elif text.lower() in ("tru", "fals", "ture", "flase"):
+                err("expected", f"预期结果（expected）布尔值写错了：{text!r}，"
+                                "请改成 true 或 false")
+
 
 def encode(v):
     if v is None: return {"t": "none", "v": None}
@@ -130,6 +305,9 @@ def parse_workbook(data: bytes, keywords=None):
                         err(nf, f"{nf} 必须是大于等于 0 的整数，实际为 {vals[nf]!r}")
                     elif nv is not None:
                         vals[nf] = nv
+                for df in (*_DICT_FIELDS, "json"):
+                    _validate_dict_field(df, vals.get(df), err)
+                _validate_check_expected(vals, err)
                 uid = str(vals["id"]).strip() if vals["id"] is not None else ""
                 if uid and uid in seen_api:
                     err("id", f"编号重复: {uid}")
@@ -145,7 +323,20 @@ def parse_workbook(data: bytes, keywords=None):
                 if not kw or not str(kw).strip():
                     err("keyword", "keyword 必填，不能为空")
                 elif kw not in kw_set:
-                    err("keyword", f"未知关键字: {kw}")
+                    err("keyword", f"未知关键字: {kw}，请改成关键字清单里的名称，"
+                                   "如 click/input/extract_text/get_attribute/login")
+                if kw in ("login", "get_attribute", "extract_text",
+                          "scroll_to", "drag_and_drop"):
+                    data_val = vals.get("data")
+                    if isinstance(data_val, str) and data_val.strip()[:1] in "{[":
+                        parsed, ok = _parse_literal_cell(data_val)
+                        if not ok or not isinstance(parsed, dict):
+                            err("data", f"关键字 {kw} 的数据（data）应填字典，"
+                                        + ("如 {'变量名':'text'}（把元素文本保存到变量）"
+                                           if kw == "extract_text" else
+                                           "如 {'变量名':'属性名'}"
+                                           if kw == "get_attribute" else
+                                           "请检查引号、逗号、括号是否配对"))
                 nv = _norm_int(vals.get("step_num"))
                 if str(vals.get("step_num")).strip() == "debug":
                     nv = None  # 旧框架调试等待步 step_num 写 debug，保留原值
@@ -259,7 +450,7 @@ def template_workbook(kind):
     examples = {"id": "可空，空按模块自动生成；填了不能重复，如 login_0001",
                 "method": "get/post/put/delete/patch", "path": "如 /auth/login",
                 "is_true": "是/否或 TRUE/FALSE", "is_mock": "是/否或 TRUE/FALSE",
-                "keyword": "33 个关键字之一，如 click/input/login",
+                "keyword": "34 个关键字之一，如 click/input/extract_text/login",
                 "order": "整数，如 1", "reruns": "整数，如 0"}
     for f, h in zip(fields, headers):
         guide.append([f, h, "必填" if f in required else "选填",

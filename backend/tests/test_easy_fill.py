@@ -86,9 +86,9 @@ def test_create_api_case_with_easy_assembles_fields(client):
 def test_keyword_crud_delete_impact_and_restore(client):
     _ui_case(client)
     data = client.get(f"/api/keywords?project_id={client.project.id}").json()
-    assert data["total"] == 33
+    assert data["total"] == 34
     groups = {g["group"]: len(g["keywords"]) for g in data["groups"]}
-    assert groups == {"操作": 26, "断言": 5, "业务": 2}
+    assert groups == {"操作": 27, "断言": 5, "业务": 2}
     login = next(k for k in data["keywords"] if k["name"] == "login")
     assert login["ref_case_count"] == 1
     # 未确认删除被拦截并给出影响清单（编号+名称+步号）

@@ -3,6 +3,8 @@ import { computed, defineComponent, h, nextTick, onMounted, onUnmounted, ref, wa
 
 type AnyObj = Record<string, any>
 const page = ref('dash')
+const showGuide = ref(localStorage.getItem('tp_guide_hidden') !== '1')
+function hideGuide() { showGuide.value = false; localStorage.setItem('tp_guide_hidden', '1') }
 const token = ref(localStorage.getItem('tp_token') || '')
 const currentUser = ref<AnyObj | null>(null)
 const hasUsers = ref(true)
@@ -48,6 +50,56 @@ function settleConfirm(ok: boolean) {
   confirmState.value?.resolve(ok); confirmState.value = null
 }
 const pendingWrites = ref(0)
+const navOpen = ref(localStorage.getItem('tp_nav_open') !== '0')
+function toggleNav() { navOpen.value = !navOpen.value; localStorage.setItem('tp_nav_open', navOpen.value ? '1' : '0') }
+const writeSeconds = ref(0)
+let writeTimer: any = null
+watch(pendingWrites, v => {
+  if (v > 0 && !writeTimer) { writeSeconds.value = 0
+    writeTimer = setInterval(() => writeSeconds.value++, 1000) }
+  if (!v && writeTimer) { clearInterval(writeTimer); writeTimer = null; writeSeconds.value = 0 }
+})
+// 保存/提交防重复：同一动作进行中锁定，失败或成功都在 finally 复位（按钮文字仍只叫「保存」）
+const busyKeys = ref<Record<string, boolean>>({})
+const isBusy = (key: string) => !!busyKeys.value[key]
+async function runBusy(key: string, fn: () => Promise<void>) {
+  if (busyKeys.value[key]) return
+  busyKeys.value = { ...busyKeys.value, [key]: true }
+  try { await fn() } finally {
+    const next = { ...busyKeys.value }; delete next[key]; busyKeys.value = next
+  }
+}
+// 字段级错误：贴在对应输入框下面，不只弹一句总提示
+const formErrors = ref<Record<string, string>>({})
+function setFieldError(key: string, msg: string) {
+  formErrors.value = { ...formErrors.value, [key]: msg }
+}
+function clearFieldErrors(prefix = '') {
+  if (!prefix) { formErrors.value = {}; return }
+  const next = { ...formErrors.value }
+  for (const k of Object.keys(next)) if (k.startsWith(prefix)) delete next[k]
+  formErrors.value = next
+}
+function fieldError(key: string) { return formErrors.value[key] || '' }
+const isEmail = (v: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim())
+const isHttpUrl = (v: string) => {
+  try { return ['http:', 'https:'].includes(new URL(String(v || '').trim()).protocol) }
+  catch { return false }
+}
+const inRange = (v: any, lo: number, hi: number) =>
+  Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi
+function statusLabel(v: string) {
+  return ({ passed: '通过', failed: '失败', skipped: '跳过', finished: '已完成',
+    running: '执行中', error: '出错' } as AnyObj)[v] || v || '—'
+}
+function humanDetail(data: any, fallback: string) {
+  const d = data?.detail ?? data?.message ?? data?.error
+  if (typeof d === 'string' && d) return d.replace(/^[A-Za-z_]+Error:\s*/, '')
+  if (Array.isArray(d)) return d.map(x => x?.msg || JSON.stringify(x)).join('；')
+  if (d && typeof d === 'object') return Object.entries(d)
+    .map(([k, v]) => `${k}：${Array.isArray(v) ? v.join('、') : v}`).join('；')
+  return fallback
+}
 const pageSize = ref(20)
 const keywordGroups = ref<AnyObj[]>([])
 const keywordTotal = ref(0)
@@ -105,7 +157,8 @@ const redisKeys = ref<AnyObj[]>([])
 const redisPattern = ref('*')
 const backupMode = ref('create_new')
 const backupResult = ref<AnyObj | null>(null)
-const userForm = ref<AnyObj>({ username: '', password: '', role: 'editor', email: '' })
+const userForm = ref<AnyObj>({ username: '', password: '', role: 'editor', email: '', project_id: null, project_role: 'editor' })
+const userMsg = ref<AnyObj | null>(null)  // 成功/失败只显示一条，互斥
 const memberForm = ref<AnyObj>({ user_id: null, role: 'editor' })
 const projectForm = ref<AnyObj>({ name: '', description: '' })
 const pwdForm = ref({ old_password: '', new_password: '' })
@@ -198,6 +251,9 @@ const ComboBox = defineComponent({
         'aria-expanded': open.value, onInput, onKeydown: onKey,
         onFocus: () => { if (!props.disabled) open.value = true },
         onBlur: () => setTimeout(() => { open.value = false }, 150) }),
+      props.modelValue && !(props.options as string[]).includes(props.modelValue)
+        ? h('div', { class: 'help' }, `新${props.noun}「${props.modelValue}」：保存后按这个新名新建`)
+        : null,
       open.value && !props.disabled && matches.value.length
         ? h('div', { class: 'combolist', role: 'listbox' },
           matches.value.map((o, i) => h('button', { type: 'button', role: 'option',
@@ -228,9 +284,14 @@ const PickChips = defineComponent({
   },
 })
 // 定位模板：选模板 + 只填关键词，下面定位随之填好；选「自定义」则手写下面两框
+const BY_LABELS: AnyObj = { xpath: '按页面结构找（xpath，高级）',
+  'css selector': '按样式类名找（CSS 选择器，高级）', id: '按元素编号找（id）',
+  name: '按元素名字找（name）', 'class name': '按样式类名找（class）',
+  'tag name': '按标签找（如 button）', 'link text': '按链接文字找',
+  'partial link text': '按链接文字的一部分找' }
+const byLabel = (b: string) => BY_LABELS[b] || b || '还没选'
 const LOCATOR_TEMPLATES: { value: string, label: string, kwLabel: string, kwPh: string,
   gen: ((kw: string) => [string, string]) | null }[] = [
-  { value: '', label: '自定义（手写下面定位）', kwLabel: '', kwPh: '', gen: null },
   { value: 'btn', label: '按钮文字', kwLabel: '按钮上的文字', kwPh: '如 新增',
     gen: kw => ['xpath', `//button[text()='${kw}']`] },
   { value: 'span', label: '菜单/按钮文字（span）', kwLabel: '显示的文字', kwPh: '如 新增仓库',
@@ -249,12 +310,13 @@ const LOCATOR_TEMPLATES: { value: string, label: string, kwLabel: string, kwPh: 
     gen: kw => ['css selector', kw] },
   { value: 'id', label: '元素 id', kwLabel: '元素 id 值', kwPh: '如 loginBtn',
     gen: kw => ['id', kw] },
+  { value: '', label: '高级：手写 xpath / CSS（在下面高级区填）', kwLabel: '', kwPh: '', gen: null },
 ]
 const LocatorTpl = defineComponent({
   props: { target: { type: Object, required: true },
     byKey: { type: String, default: 'by' }, valueKey: { type: String, default: 'value' } },
   setup(props) {
-    const tpl = ref(''); const kw = ref('')
+    const tpl = ref('contains'); const kw = ref('')
     const apply = () => {
       const t = LOCATOR_TEMPLATES.find(x => x.value === tpl.value)
       if (!t?.gen) return
@@ -266,7 +328,7 @@ const LocatorTpl = defineComponent({
     return () => {
       const t = LOCATOR_TEMPLATES.find(x => x.value === tpl.value)
       return h('div', { class: 'field full' }, [
-        h('label', '定位模板（选模板只填关键词，下面定位随之填好）'),
+        h('label', '找哪个元素（选一种找法，只填你看到的文字；不用写 xpath）'),
         h('div', { class: 'loctpl' }, [
           h('select', { value: tpl.value, onChange: (e: Event) => {
             tpl.value = (e.target as HTMLSelectElement).value; apply() } },
@@ -274,8 +336,9 @@ const LocatorTpl = defineComponent({
           t?.kwLabel ? h('input', { value: kw.value, placeholder: t.kwPh,
             onInput: (e: Event) => { kw.value = (e.target as HTMLInputElement).value; apply() } }) : null,
         ]),
-        tpl.value ? h('div', { class: 'help' },
-          `已生成：${(props.target as AnyObj)[props.byKey] || ''} = ${(props.target as AnyObj)[props.valueKey] || ''}（可再手改）`) : null,
+        tpl.value && kw.value.trim() ? h('div', { class: 'help' },
+          `已按「${t?.label}」找好元素，技术写法在下面高级区，可展开核对`) :
+          h('div', { class: 'help' }, '例：选「包含某段文字」填 首页，就能找到写着首页的元素')
       ])
     }
   },
@@ -294,18 +357,44 @@ async function apiInner(path: string, opts?: RequestInit) {
   if (r.status === 401) { logout(false); throw new Error('登录已失效，请重新登录') }
   if (!r.ok) {
     const text = await r.text()
-    try { throw new Error(String(JSON.parse(text).detail || text).replace(/^[A-Za-z_]+Error:\s*/, '')) } catch (e) {
-      if (e instanceof SyntaxError) throw new Error(text); throw e }
+    let data: any = null
+    try { data = JSON.parse(text) } catch { /* 非 JSON 时用原文 */ }
+    throw new Error(humanDetail(data, text || `请求失败（${r.status}）`))
   }
   return r.json()
 }
-async function download(path: string, filename: string) {
-  const r = await fetch(path, { headers: token.value ? { Authorization: `Bearer ${token.value}` } : {} })
-  if (!r.ok) { message.value = '下载失败：' + (await r.text()); return }
-  const url = URL.createObjectURL(await r.blob())
-  const a = document.createElement('a'); a.href = url; a.download = filename; a.click()
-  URL.revokeObjectURL(url); toast(`已下载 ${filename}`)
+async function download(path: string, filename: string, successText = '') {
+  await runBusy('download:' + filename, async () => {
+    try {
+      const r = await fetch(path, { headers: token.value ? { Authorization: `Bearer ${token.value}` } : {} })
+      if (!r.ok) {
+        const text = await r.text()
+        let data: any = null
+        try { data = JSON.parse(text) } catch { /* 用原文 */ }
+        throw new Error(humanDetail(data, text || `下载失败（${r.status}）`))
+      }
+      const url = URL.createObjectURL(await r.blob())
+      const a = document.createElement('a'); a.href = url; a.download = filename; a.click()
+      URL.revokeObjectURL(url); toast(successText || `已下载 ${filename}`)
+    } catch (err) { message.value = '下载失败：' + String((err as Error).message || err) }
+  })
 }
+// 导出：本地后端导当前项目全部（不受页面筛选影响），事前确认范围与文件名
+async function exportCases(kind: 'api' | 'ui') {
+  const total = kind === 'api' ? apiCases.value.length : uiCases.value.length
+  const filtered = kind === 'api' ? filteredApi.value.length : filteredUi.value.length
+  const filename = kind === 'api' ? 'api_cases.xlsx' : 'ui_cases.xlsx'
+  const cols = kind === 'api' ? 22 : 12
+  if (!total) { message.value = `当前项目还没有${kind === 'api' ? '接口' : ' UI'}用例，无可导出`; return }
+  const ok = await askConfirm(
+    `导出当前项目「${currentProject.value?.name || ''}」全部 ${total} 条${kind === 'api' ? '接口' : ' UI'}用例？\n` +
+    `范围：全部 ${total} 条，不受当前筛选（筛选后 ${filtered} 条）影响。\n` +
+    `文件：${filename}（Excel ${cols} 列，与导入格式一致）`)
+  if (!ok) return
+  await download(`/api/export/${kind}?project_id=${currentProjectId.value}`, filename,
+    `已导出 ${filename}，共 ${total} 条`)
+}
+function openImport() { importResult.value = null; showImport.value = true }
 function shotUrl(url: string) { return url ? `${url}?token=${token.value}` : url }
 async function doLogin() {
   loginBusy.value = true; loginError.value = ''
@@ -319,7 +408,7 @@ async function doLogin() {
     localStorage.setItem('tp_token', data.token)
     await loadAll()
   } catch (err) { loginError.value = String((err as Error).message || err) }
-  loginBusy.value = false
+  finally { loginBusy.value = false }
 }
 async function logout(callApi = true) {
   if (callApi && token.value) {
@@ -372,6 +461,7 @@ async function loadAll() {
   }
 }
 async function switchProject(id: number) {
+  if (id !== currentProjectId.value && !await confirmLeaveSheet()) return
   currentProjectId.value = id
   localStorage.setItem('tp_project', String(id))
   editingApi.value = null; editingUi.value = null; currentRun.value = null
@@ -385,16 +475,18 @@ async function guard(fn: () => Promise<void>) {
 }
 // 批量/复制/删除
 async function copyCase(kind: string, id: number) {
-  await guard(async () => {
+  await runBusy('copy:' + kind + id, () => guard(async () => {
     const r = await api(`/api/cases/${kind}/${id}/copy`, { method: 'POST' })
-    await loadAll(); message.value = `用例已复制，新编号 ${r.case_uid}`; 
-  })
+    await loadAll()
+    // 后端复制只分配新编号、不改标题：明说，避免两条同名分不清
+    message.value = `已复制为 ${r.case_uid}「${r.fields?.title || ''}」：标题与原用例相同，请改名区分`
+  }))
 }
 async function deleteCase(kind: string, c: AnyObj) {
-  if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？删除后不可恢复。`)) return
+  if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？套件/模板里对它的引用会失效；删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/cases/${kind}/${c.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = '用例已删除'; 
+    await loadAll(); message.value = `已删除用例「${c.case_uid} ${c.fields.title || ''}」`
   })
 }
 async function batchCases(kind: string, action: string) {
@@ -417,6 +509,26 @@ async function batchCases(kind: string, action: string) {
   })
 }
 // 套件与定时
+const suitePick = ref<AnyObj>({ q: '', kind: 'all', module: '' })
+function suitePickCases(kind: 'api' | 'ui') {
+  if (suitePick.value.kind !== 'all' && suitePick.value.kind !== kind) return []
+  const pool = kind === 'api' ? apiCases.value : uiCases.value
+  const q = String(suitePick.value.q || '').trim()
+  return pool.filter(c =>
+    (!suitePick.value.module || c.fields.feature === suitePick.value.module) &&
+    (!q || `${c.case_uid}${c.fields.title}${c.fields.feature}${c.fields.story}`.includes(q)))
+}
+function suiteSelected(kind: 'api' | 'ui') {
+  const ids: number[] = suiteEdit.value?.[kind + '_case_ids'] || []
+  const pool = kind === 'api' ? apiCases.value : uiCases.value
+  return ids.map(id => pool.find(c => c.id === id)).filter((c): c is AnyObj => !!c)
+}
+function moveSuiteCase(kind: 'api' | 'ui', idx: number, dir: number) {
+  const ids: number[] = suiteEdit.value?.[kind + '_case_ids'] || []
+  const to = idx + dir
+  if (to < 0 || to >= ids.length) return
+  ;[ids[idx], ids[to]] = [ids[to], ids[idx]]
+}
 function newSuite() {
   suiteEdit.value = { id: null, name: '', description: '', kind: 'api',
     env_name: envName.value, concurrency: 1, features: [], stories: [],
@@ -429,24 +541,31 @@ function toggleList(list: any[], value: any, checked: boolean) {
   if (!checked && i >= 0) list.splice(i, 1)
 }
 async function saveSuite() {
-  await guard(async () => {
+  clearFieldErrors('suite.')
+  if (!String(suiteEdit.value?.name || '').trim()) {
+    setFieldError('suite.name', '套件名必填'); message.value = '套件名必填'; return }
+  if (!inRange(suiteEdit.value?.concurrency, 1, 16)) {
+    setFieldError('suite.concurrency', '并发数填 1~16 的整数（默认 1 串行）')
+    message.value = '并发数填 1~16 的整数'; return }
+  await runBusy('saveSuite', () => guard(async () => {
     const s = suiteEdit.value!
     const opts = { method: s.id ? 'PUT' : 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody(s)) }
     await api(s.id ? `/api/suites/${s.id}` : '/api/suites', opts)
-    await loadAll(); message.value = '套件已保存'; suiteEdit.value = null; 
-  })
+    await loadAll(); message.value = `套件「${s.name}」已保存`; suiteEdit.value = null
+  }))
 }
 async function deleteSuite(suite: AnyObj) {
-  if (!await askConfirm(`删除套件「${suite.name}」（其定时任务一并删除）？`)) return
+  if (!await askConfirm(`删除套件「${suite.name}」？它的定时任务一并删除，用例本身不删；删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/suites/${suite.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = '套件已删除'; 
+    await loadAll(); message.value = `套件「${suite.name}」已删除（其定时任务一并删除）`
   })
 }
 async function runSuite(suite: AnyObj) {
-  await guard(async () => {
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行套件（执行在本地平台服务上跑）'; return }
+  await runBusy('runSuite:' + suite.id, () => guard(async () => {
     const run = await api(`/api/suites/${suite.id}/run`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: '{}' })
     page.value = 'run'; currentRun.value = run
@@ -454,7 +573,7 @@ async function runSuite(suite: AnyObj) {
       currentRun.value = await api(`/api/runs/${run.id}`)
       if (currentRun.value?.status === 'finished') { clearInterval(timer); await loadAll() }
     }, 800)
-  })
+  }))
 }
 function buildCron(): string {
   const p = cronPick.value
@@ -563,7 +682,12 @@ function resetScheduleForm() {
     monthDay: 1, everyHours: 2, everyMinutes: 30, advanced: false, parseNote: '' }
 }
 async function saveSchedule() {
-  await guard(async () => {
+  clearFieldErrors('schedule.')
+  if (!scheduleForm.value.suite_id) {
+    setFieldError('schedule.suite', '先选套件'); message.value = '先选套件'; return }
+  if (!cronPick.value.advanced && cronPick.value.mode === 'weekly' && !cronPick.value.weekdays.length) {
+    setFieldError('schedule.weekdays', '至少选一天'); message.value = '至少选一天'; return }
+  await runBusy('saveSchedule', () => guard(async () => {
     const body = { suite_id: scheduleForm.value.suite_id,
       cron_expr: scheduleForm.value.cron_expr, enabled: scheduleForm.value.enabled }
     if (scheduleForm.value.id) {
@@ -576,7 +700,7 @@ async function saveSchedule() {
       message.value = '定时任务已创建'
     }
     resetScheduleForm(); await loadAll()
-  })
+  }))
 }
 async function toggleSchedule(sch: AnyObj) {
   await guard(async () => {
@@ -588,29 +712,59 @@ async function toggleSchedule(sch: AnyObj) {
   })
 }
 async function deleteSchedule(sch: AnyObj) {
-  if (!await askConfirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${sch.cron_expr}」？`)) return
+  if (!await askConfirm(`删除定时任务「${suites.value.find(x => x.id === sch.suite_id)?.name || sch.suite_id} · ${describeCron(sch.cron_expr)}」？只删这条定时，不删套件和用例；删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/schedules/${sch.id}`, { method: 'DELETE' }); await loadAll()
+    message.value = '定时任务已删除'
   })
 }
 // 变量
+function variableRefCount(vOrName: any) {
+  if (vOrName && typeof vOrName === 'object' && vOrName.reference_count !== undefined)
+    return vOrName.reference_count
+  const name = typeof vOrName === 'string' ? vOrName : vOrName?.name || ''
+  const plain = new RegExp('\\{\\{\\s*' + name + '\\s*\\}\\}')
+  let cases = 0
+  for (const c of [...apiCases.value, ...uiCases.value]) {
+    if (plain.test(JSON.stringify(c))) cases++
+  }
+  return cases
+}
 function newVariable() {
   variableEdit.value = { id: null, name: '', value: '', description: '', is_secret: false, scope: varTab.value === 'env' ? 'env' : 'global', env_name: envName.value }
 }
 async function saveVariable() {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variableEdit.value?.name || '')) { message.value = '变量名只能用字母、数字、下划线，且不能以数字开头'; return }
-  await guard(async () => {
+  clearFieldErrors('variable.')
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variableEdit.value?.name || '')) {
+    const sug = suggestVarName(variableEdit.value?.name || '')
+    setFieldError('variable.name',
+      `只能用字母、数字、下划线，且不能以数字开头，如 token、order_no；「${variableEdit.value?.name}」可改成「${sug}」（点下方按钮采用，不会偷偷改）`)
+    message.value = `变量名不对，可改成「${sug}」`; return }
+  await runBusy('saveVariable', async () => {
     const v = variableEdit.value!
-    await api(v.id ? `/api/variables/${v.id}` : '/api/variables',
-      { method: v.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(pidBody(v)) })
-    await loadAll(); message.value = '变量已保存'; variableEdit.value = null; 
+    try {
+      const saved = await api(v.id ? `/api/variables/${v.id}` : '/api/variables',
+        { method: v.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(pidBody(v)) })
+      await loadAll()
+      message.value = saved?.name && saved.name !== v.name
+        ? `变量已保存，但名称被改成了「${saved.name}」（原填「${v.name}」），请核对引用`
+        : `变量「${v.name}」已保存`
+      variableEdit.value = null
+    } catch (err) {
+      const text = String((err as Error).message || err)
+      if (/已存在|重复|unique|duplicate/i.test(text))
+        setFieldError('variable.name', `变量名「${v.name}」已存在，换个名字或去编辑已有那条`)
+      message.value = text
+    }
   })
 }
 async function deleteVariable(v: AnyObj) {
-  if (!await askConfirm(`删除变量「${v.name}」？引用它的用例执行时会无值。`)) return
+  const refs = variableRefCount(v)
+  if (!await askConfirm(`删除变量「${v.name}」？当前有 ${refs} 条用例引用它，删除后这些用例执行时会无值。`)) return
   await guard(async () => {
     await api(`/api/variables/${v.id}`, { method: 'DELETE' }); await loadAll()
+    message.value = `变量「${v.name}」已删除`
   })
 }
 // Mock
@@ -623,36 +777,78 @@ function editMockRule(r: AnyObj) {
     headers_text: JSON.stringify(r.headers || {}) }
 }
 async function saveMockRule() {
-  await guard(async () => {
+  clearFieldErrors('mock.')
+  const r0 = mockEdit.value!
+  if (!String(r0.path || '').trim()) { setFieldError('mock.path', '路径必填，如 /user/{id}')
+    message.value = '路径必填，如 /user/{id}'; return }
+  if (!inRange(r0.status_code, 100, 599)) { setFieldError('mock.status', '状态码填 100~599（默认 200）')
+    message.value = '状态码填 100~599'; return }
+  if (!inRange(r0.delay_ms, 0, 5000)) { setFieldError('mock.delay', '延迟填 0~5000 毫秒（默认 0）')
+    message.value = '延迟填 0~5000 毫秒'; return }
+  await runBusy('saveMock', () => guard(async () => {
     const r = mockEdit.value!
     let headers = {}
     try { headers = JSON.parse(r.headers_text || '{}') }
-    catch { throw new Error('响应头 headers 不是合法 JSON') }
-    await api(r.id ? `/api/mock-rules/${r.id}` : '/api/mock-rules',
+    catch { setFieldError('mock.headers', '响应头不是合法 JSON，如 {"Content-Type": "application/json"}')
+      throw new Error('响应头不是合法 JSON') }
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+      setFieldError('mock.headers', '响应头要填 JSON 对象'); throw new Error('响应头要填 JSON 对象') }
+    const bodyText = String(r.body || '').trim()
+    if (bodyText.startsWith('{') || bodyText.startsWith('[')) {
+      try { JSON.parse(bodyText) } catch {
+        setFieldError('mock.body', '响应体看起来是 JSON 但格式不对，检查逗号和引号')
+        throw new Error('响应体 JSON 格式不对') }
+    }
+    const saved = await api(r.id ? `/api/mock-rules/${r.id}` : '/api/mock-rules',
       { method: r.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody({ ...r, headers })) })
-    await loadAll(); message.value = 'Mock 规则已保存'; mockEdit.value = null; 
-  })
+    await loadAll()
+    message.value = saved?.name && r.name && saved.name !== r.name
+      ? `Mock 规则已保存，但名称被改成了「${saved.name}」（原填「${r.name}」）`
+      : 'Mock 规则已保存（名称按填写保存）'
+    mockEdit.value = null
+  }))
 }
 async function deleteMockRule(r: AnyObj) {
-  if (!await askConfirm(`删除 Mock 规则 ${r.method} ${r.path}？`)) return
+  if (!await askConfirm(`删除 Mock 规则「${r.name || '未命名'}」${r.method} ${r.path}？删除后请求该路径不再按此规则返回。`)) return
   await guard(async () => {
     await api(`/api/mock-rules/${r.id}`, { method: 'DELETE' }); await loadAll()
+    message.value = `Mock 规则 ${r.method} ${r.path} 已删除`
   })
 }
 // 日志
 async function loadLogs() {
-  const pid = currentProjectId.value ? `project_id=${currentProjectId.value}&` : ''
-  opLogs.value = await api(`/api/operation-logs?${pid}entity_type=${logFilter.value}`)
-}
-// Redis / 备份
-async function saveRedis() {
   await guard(async () => {
+    const pid = currentProjectId.value ? `project_id=${currentProjectId.value}&` : ''
+    opLogs.value = await api(`/api/operation-logs?${pid}entity_type=${logFilter.value}`)
+  })
+}
+const LOG_ENTITY: AnyObj = { api_case: '接口用例', ui_case: 'UI 用例', environment: '环境',
+  suite: '套件', schedule: '定时', variable: '变量', keyword: '关键字',
+  assertion_method: '断言方式', assertion_template: '检查点组合（断言组合）',
+  case_template: '用例模板', mock_rule: 'Mock 规则', project: '项目',
+  project_member: '成员', datasource: '数据源' }
+const LOG_ACTION: AnyObj = { create: '新建', update: '修改', delete: '删除', copy: '复制',
+  import: '导入', sheet_update: '表格修改', reorder: '排序', schedule: '定时触发' }
+// Redis / 备份
+function validateRedis(): boolean {
+  clearFieldErrors('redis.')
+  if (!String(redisCfg.value?.redis_host || '').trim()) {
+    setFieldError('redis.host', '主机必填，如 127.0.0.1'); message.value = 'Redis 主机必填'; return false }
+  if (!inRange(redisCfg.value?.redis_port, 1, 65535)) {
+    setFieldError('redis.port', '端口填 1~65535（默认 6379）'); message.value = 'Redis 端口填 1~65535'; return false }
+  if (!inRange(redisCfg.value?.redis_db, 0, 1024)) {
+    setFieldError('redis.db', '数据库编号填大于等于 0 的整数（默认 0）'); message.value = 'Redis 数据库编号不对'; return false }
+  return true
+}
+async function saveRedis() {
+  if (!validateRedis()) return
+  await runBusy('saveRedis', () => guard(async () => {
     redisCfg.value = await api('/api/tools/redis-config', { method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(redisCfg.value) })
     redisMsg.value = 'Redis 配置已保存（密码脱敏）'
-  })
+  }))
 }
 async function testRedis() {
   await guard(async () => {
@@ -662,96 +858,166 @@ async function testRedis() {
   })
 }
 async function searchRedisKeys() {
-  await guard(async () => {
+  await runBusy('redisKeys', () => guard(async () => {
     const r = await api('/api/tools/redis/keys', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pattern: redisPattern.value, limit: 50 }) })
     redisMsg.value = r.message; redisKeys.value = r.keys || []
-  })
+  }))
 }
 async function onBackupFile(e: Event) {
-  const file = (e.target as HTMLInputElement).files?.[0]
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
   if (!file) return
-  await guard(async () => {
-    const backup = JSON.parse(await file.text())
+  if (backupMode.value === 'overwrite' &&
+      !await askConfirm('恢复方式是「覆盖同名项目」：同名项目现有数据会被备份内容覆盖。确定继续？')) return
+  await runBusy('backupImport', () => guard(async () => {
+    let backup: any
+    try { backup = JSON.parse(await file.text()) }
+    catch { throw new Error('备份文件不是合法 JSON，请选择平台导出的备份文件') }
     backupResult.value = await api('/api/backup/import', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ backup, mode: backupMode.value }) })
-    await loadAll(); message.value = '备份恢复完成'; 
-  })
+    await loadAll(); message.value = '备份恢复完成'
+  }))
 }
 // 用户与成员/项目
+const ROLE_LABEL: AnyObj = { admin: '管理员', editor: '编辑者', readonly: '仅查看' }
 async function createUser() {
-  await guard(async () => {
-    await api('/api/users', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(userForm.value) })
-    message.value = '用户已创建'; userForm.value = { username: '', password: '', role: 'editor', email: '' }
-    await loadAll()
+  clearFieldErrors('user.'); userMsg.value = null
+  const f = userForm.value
+  if (!String(f.username || '').trim()) { setFieldError('user.username', '用户名必填')
+    userMsg.value = { kind: 'error', text: '用户名必填' }; return }
+  if (String(f.password || '').length < 6) { setFieldError('user.password', '初始密码至少 6 位')
+    userMsg.value = { kind: 'error', text: '初始密码至少 6 位' }; return }
+  if (f.email && !isEmail(f.email)) { setFieldError('user.email', '邮箱格式不对，如 name@example.com')
+    userMsg.value = { kind: 'error', text: '邮箱格式不对' }; return }
+  await runBusy('createUser', async () => {
+    try {
+      const created = await api('/api/users', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: f.username, password: f.password,
+          role: f.role, email: f.email }) })
+      let joined = ''
+      if (f.project_id) {
+        await api(`/api/projects/${f.project_id}/members`, { method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: created.id, role: f.project_role }) })
+        joined = `，已加入项目并设为${ROLE_LABEL[f.project_role]}`
+      }
+      userMsg.value = { kind: 'ok', text: `用户「${f.username}」已创建${joined}` }
+      toast(userMsg.value.text)
+      userForm.value = { username: '', password: '', role: 'editor', email: '',
+        project_id: null, project_role: 'editor' }
+      await loadAll()
+    } catch (err) {
+      userMsg.value = { kind: 'error', text: String((err as Error).message || err) }
+    }
   })
 }
 async function updateUser(u: AnyObj, patch: AnyObj) {
-  await guard(async () => {
-    await api(`/api/users/${u.id}`, { method: 'PUT',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) })
-    await loadAll()
+  if (patch.role && patch.role !== u.role) {
+    const ok = await askConfirm(
+      `把用户「${u.username}」的全局角色从「${ROLE_LABEL[u.role]}」改成「${ROLE_LABEL[patch.role]}」？` +
+      (patch.role === 'admin' ? '\n管理员能管理全部用户与项目，请确认。' : ''))
+    if (!ok) { await loadAll(); return }
+  }
+  if ('is_active' in patch) {
+    const ok = await askConfirm(`${patch.is_active ? '启用' : '停用'}用户「${u.username}」？` +
+      (patch.is_active ? '' : '停用后该用户不能登录。'))
+    if (!ok) return
+  }
+  userMsg.value = null
+  await runBusy('updateUser:' + u.id, async () => {
+    try {
+      await api(`/api/users/${u.id}`, { method: 'PUT',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) })
+      await loadAll()
+      userMsg.value = { kind: 'ok', text: `用户「${u.username}」已更新` }
+    } catch (err) {
+      userMsg.value = { kind: 'error', text: String((err as Error).message || err) }
+      await loadAll().catch(() => {})
+    }
   })
 }
 async function resetUserPassword(u: AnyObj) {
   const password = prompt(`为用户 ${u.username} 设置新密码（至少 6 位）`)
   if (!password) return
+  if (password.length < 6) { userMsg.value = { kind: 'error', text: '新密码至少 6 位' }; return }
   await updateUser(u, { password })
-  message.value = '密码已重置，该用户旧 token 已失效'
+  if (userMsg.value?.kind === 'ok')
+    userMsg.value = { kind: 'ok', text: `用户「${u.username}」密码已重置，旧登录已失效` }
 }
 async function deleteUser(u: AnyObj) {
-  if (!await askConfirm(`删除用户 ${u.username}？`)) return
-  await guard(async () => {
-    await api(`/api/users/${u.id}`, { method: 'DELETE' }); await loadAll()
+  if (!await askConfirm(`删除用户「${u.username}」（${ROLE_LABEL[u.role]}）？删除后不能登录，其项目成员关系一并移除。`)) return
+  userMsg.value = null
+  await runBusy('deleteUser:' + u.id, async () => {
+    try {
+      await api(`/api/users/${u.id}`, { method: 'DELETE' }); await loadAll()
+      userMsg.value = { kind: 'ok', text: `用户「${u.username}」已删除` }
+    } catch (err) { userMsg.value = { kind: 'error', text: String((err as Error).message || err) } }
   })
 }
 async function addMember() {
-  await guard(async () => {
+  const target = users.value.find(u => u.id === memberForm.value.user_id)
+  const existing = members.value.find(m => m.id === memberForm.value.user_id)
+  if (existing && existing.role !== memberForm.value.role) {
+    const ok = await askConfirm(
+      `把「${target?.username || ''}」在当前项目的角色从「${ROLE_LABEL[existing.role]}」` +
+      `改成「${ROLE_LABEL[memberForm.value.role]}」？`)
+    if (!ok) return
+  }
+  await runBusy('addMember', () => guard(async () => {
     await api(`/api/projects/${currentProjectId.value}/members`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(memberForm.value) })
-    await loadAll(); message.value = '成员已更新'; 
-  })
+    await loadAll(); message.value = `成员「${target?.username || ''}」已设为${ROLE_LABEL[memberForm.value.role]}`
+  }))
 }
 async function removeMember(m: AnyObj) {
-  if (!await askConfirm(`把 ${m.username} 移出当前项目？`)) return
+  if (!await askConfirm(`把「${m.username}」（项目角色：${ROLE_LABEL[m.role]}）移出当前项目？移出后不能再访问本项目。`)) return
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}/members/${m.id}`,
       { method: 'DELETE' })
-    await loadAll()
+    await loadAll(); message.value = `「${m.username}」已移出当前项目`
   })
 }
 async function createProject() {
-  await guard(async () => {
+  clearFieldErrors('project.')
+  if (!String(projectForm.value.name || '').trim()) {
+    setFieldError('project.name', '项目名必填'); message.value = '项目名必填'; return }
+  await runBusy('createProject', () => guard(async () => {
     const p = await api('/api/projects', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(projectForm.value) })
     projectForm.value = { name: '', description: '' }
     message.value = `项目「${p.name}」已创建，你是该项目管理员`
     await switchProject(p.id)
-  })
+  }))
 }
 async function deleteProject() {
   if (!currentProject.value) return
-  if (!await askConfirm(`删除项目「${currentProject.value.name}」？项目下有数据时会被拒绝。`)) return
+  if (!await askConfirm(`删除项目「${currentProject.value.name}」？项目下有用例/环境等数据时会被拦截，不会误删；空项目删除后不可恢复。`)) return
   await guard(async () => {
     await api(`/api/projects/${currentProjectId.value}`, { method: 'DELETE' })
     currentProjectId.value = null; await loadAll()
   })
 }
 async function changePassword() {
-  await guard(async () => {
+  clearFieldErrors('pwd.')
+  if (!pwdForm.value.old_password) { setFieldError('pwd.old', '原密码必填')
+    message.value = '原密码必填'; return }
+  if (String(pwdForm.value.new_password || '').length < 6) {
+    setFieldError('pwd.new', '新密码至少 6 位'); message.value = '新密码至少 6 位'; return }
+  await runBusy('changePassword', () => guard(async () => {
     const r = await api('/api/auth/change-password', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pwdForm.value) })
     token.value = r.token; localStorage.setItem('tp_token', r.token)
     pwdForm.value = { old_password: '', new_password: '' }
     message.value = '密码已修改，其他设备登录已失效'
-  })
+  }))
 }
 onMounted(initAuth)
 
@@ -866,13 +1132,30 @@ function sheetCornerToggle(kind: string, c: AnyObj, col: any[], step?: AnyObj, s
 }
 // 表格内新增草稿行：选模块即预览编号（不占号），保存走原创建接口同口径分配
 const sheetDraft = ref<AnyObj>({ api: null, ui: null })
+const sheetNewModule = ref<AnyObj | null>(null)  // 改模块为新名当场提示
+function moduleEnMap(): AnyObj {
+  try { return JSON.parse(localStorage.getItem('tp_module_en') || '{}') } catch { return {} }
+}
+function rememberModuleEn(feature: string, en: string) {
+  if (!feature || !en) return
+  localStorage.setItem('tp_module_en', JSON.stringify({ ...moduleEnMap(), [feature]: en }))
+}
+function knownModuleEn(feature: string) {
+  const hit = [...apiCases.value, ...uiCases.value].find(c => c.fields.feature === feature)
+  const m = String(hit?.case_uid || '').match(/^(.+)_\d+$/)
+  return m ? m[1] : (moduleEnMap()[feature] || '')
+}
+function isNewModule(feature: string) {
+  const f = String(feature || '').trim()
+  return !!f && !allFeatures.value.includes(f)
+}
 let draftPreviewTimer: any = null
 function sheetNewDraft(kind: string) {
   if (!canWrite.value) { message.value = '当前账号只能查看，不能新增'; return }
   sheetDraft.value[kind] = kind === 'api'
-    ? { preview: '', fields: { feature: featureFilter.value || '', story: '', order: '', title: '',
+    ? { preview: '', module_en: '', fields: { feature: featureFilter.value || '', story: '', order: '', title: '',
         method: 'get', path: '', reruns: 0, is_mock: false, is_true: true } }
-    : { preview: '', fields: { feature: uiFeatureFilter.value || '', story: uiStoryFilter.value || '',
+    : { preview: '', module_en: '', fields: { feature: uiFeatureFilter.value || '', story: uiStoryFilter.value || '',
         title: '', is_true: true },
         step: { step_name: '', keyword: 'open', by: '', value: '', data: '', index: '' } }
   refreshDraftPreview(kind)
@@ -882,37 +1165,62 @@ async function refreshDraftPreview(kind: string) {
   if (!d) return
   const feature = String(d.fields.feature || '').trim()
   if (!feature) { d.preview = ''; return }
-  const qs = new URLSearchParams({ feature, module_en: suggestModuleEn(feature) })
+  const qs = new URLSearchParams({ feature,
+    module_en: d.module_en || knownModuleEn(feature) || suggestModuleEn(feature) })
   if (currentProjectId.value) qs.set('project_id', String(currentProjectId.value))
   try { d.preview = (await api(`/api/cases/id-preview?${qs}`)).case_uid } catch { d.preview = '' }
 }
 function onDraftFeature(kind: string) {
+  const d = sheetDraft.value[kind]
+  if (d && !d.module_en) d.module_en = knownModuleEn(d.fields.feature) || suggestModuleEn(d.fields.feature)
   clearTimeout(draftPreviewTimer)
   draftPreviewTimer = setTimeout(() => refreshDraftPreview(kind), 250)
+}
+async function cancelSheetDraft(kind: string) {
+  const d = sheetDraft.value[kind]
+  const filled = d && (String(d.fields.title || '').trim() || String(d.fields.feature || '').trim())
+  if (filled && !await askConfirm('这条新用例还没保存，取消后填写内容会丢弃。确定取消？')) return
+  sheetDraft.value[kind] = null
 }
 async function saveSheetDraft(kind: string) {
   const d = sheetDraft.value[kind]
   if (!d) return
-  if (!String(d.fields.feature || '').trim()) { message.value = '先选模块，编号会自动生成'; return }
-  if (!String(d.fields.title || '').trim()) { message.value = '标题不能为空'; return }
-  await guard(async () => {
-    const module_en = suggestModuleEn(d.fields.feature)
+  if (!String(d.fields.feature || '').trim()) { message.value = '先选模块（或输入新模块名新建），编号会自动生成'; return }
+  if (!String(d.fields.title || '').trim()) { message.value = '标题必填'; return }
+  const module_en = String(d.module_en || knownModuleEn(d.fields.feature) ||
+    suggestModuleEn(d.fields.feature) || '').trim()
+  if (isNewModule(d.fields.feature) && !/^[a-z][a-z0-9_]*$/.test(module_en)) {
+    message.value = '新模块需要英文名作编号前缀，如 order（小写字母开头）'; return }
+  await runBusy('saveDraft:' + kind, () => guard(async () => {
     const fields = kind === 'api' ? { ...d.fields }
       : { ...d.fields, sheet: sheetFilter.value || 'Sheet1', steps: [{ fields: { step_num: 1, ...d.step } }] }
     const saved = await api(`/api/cases/${kind}`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ fields, module_en })) })
+    rememberModuleEn(d.fields.feature, module_en)
     message.value = `已新增 ${saved.case_uid}（与预览一致）`
     sheetDraft.value[kind] = null
     await loadAll()
-  })
+  }))
 }
 const sheetEditing = ref<string>('')
 const sheetEditValue = ref<any>('')
 const sheetUndo = ref<AnyObj | null>(null)
-function setCaseView(kind: string, v: string) {
+async function setCaseView(kind: string, v: string) {
+  if (caseView.value[kind] === v) return
+  const dirty = sheetDirtyCount(kind)
+  if ((dirty || sheetDraft.value[kind]) && !await askConfirm(
+    `表格里有 ${dirty} 处未保存修改${sheetDraft.value[kind] ? '和一条未保存的新用例' : ''}。\n` +
+    '切换视图后修改会保留（黄色），回来点「保存」提交；确定切换？')) return
   caseView.value[kind] = v
   localStorage.setItem(`tp_case_view_${kind}`, v)
+}
+async function confirmLeaveSheet(): Promise<boolean> {
+  const dirty = sheetDirtyCount('api') + sheetDirtyCount('ui')
+  const drafts = [sheetDraft.value.api, sheetDraft.value.ui].filter(Boolean).length
+  if (!dirty && !drafts) return true
+  return askConfirm(`表格里有 ${dirty} 处未保存修改${drafts ? `和 ${drafts} 条未保存的新用例` : ''}。\n` +
+    '离开后修改会保留，回来点「保存」提交；确定离开？')
 }
 function toggleSheetCol(kind: string, field: string, on: boolean) {
   const list = sheetCols.value[kind]
@@ -975,6 +1283,21 @@ function sheetCommit(kind: string, c: AnyObj, col: any[], step?: AnyObj) {
   sheetEdits.value = { ...sheetEdits.value, [key]: v }
   const errs = { ...sheetErrors.value }; delete errs[key]; sheetErrors.value = errs
   sheetEditing.value = ''
+  if (col[0] === 'feature' && isNewModule(String(v || ''))) {
+    sheetNewModule.value = { kind, caseUid: c.case_uid, feature: String(v).trim(),
+      module_en: knownModuleEn(String(v).trim()) || suggestModuleEn(String(v).trim()) }
+  }
+}
+function confirmSheetNewModule() {
+  const m = sheetNewModule.value
+  if (!m) return
+  if (m.module_en && !/^[a-z][a-z0-9_]*$/.test(m.module_en)) {
+    message.value = '模块英文名用小写字母开头，只含小写字母、数字、下划线'; return }
+  rememberModuleEn(m.feature, m.module_en)
+  message.value = m.module_en
+    ? `已记住新模块「${m.feature}」英文名 ${m.module_en}，以后在该模块新建用例编号以它为前缀`
+    : `新模块「${m.feature}」还没填英文名，以后新建用例时再填`
+  sheetNewModule.value = null
 }
 function sheetPaste(kind: string, ev: ClipboardEvent) {
   const cell = sheetCell.value
@@ -1050,7 +1373,7 @@ async function saveSheet(kind: string) {
   const rows = buildSheetRows(kind)
   if (!rows.length) { message.value = '表格没有待保存的修改'; return }
   const before = snapshotSheet(kind, rows)
-  await guard(async () => {
+  await runBusy('saveSheet:' + kind, () => guard(async () => {
     const r = await api(`/api/cases/${kind}/sheet-save`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ rows })) })
@@ -1074,15 +1397,16 @@ async function saveSheet(kind: string) {
     sheetUndo.value = { kind, before: before.filter((b: AnyObj) => savedIds.has(b.id)),
       versions: Object.fromEntries((r.saved || []).map((c: AnyObj) => [c.id, c.version])) }
     message.value = r.errors?.length
-      ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存`
+      ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存（点红格看原因，改好再保存）`
       : `表格已保存 ${r.saved.length} 条`
     await loadAll()
-  })
+  }))
 }
 async function undoSheet() {
   const undo = sheetUndo.value
   if (!undo) return
-  await guard(async () => {
+  if (!await askConfirm('撤销上次表格保存？会把上次保存改过的格子恢复成保存前的值，之后的新修改不受影响。')) return
+  await runBusy('undoSheet', () => guard(async () => {
     const rows = undo.before.map((b: AnyObj) => ({
       id: b.id, version: undo.versions[b.id], fields: b.fields,
       steps: [...b.steps, ...(b.deleted_steps || [])] }))
@@ -1092,9 +1416,10 @@ async function undoSheet() {
     message.value = r.errors?.length ? '撤销时有冲突，请刷新查看' : '已撤销上次表格保存'
     sheetUndo.value = null
     await loadAll()
-  })
+  }))
 }
-function sheetDeleteStep(c: AnyObj, step: AnyObj) {
+async function sheetDeleteStep(c: AnyObj, step: AnyObj) {
+  if (!await askConfirm(`删掉「${c.case_uid} ${c.fields.title || ''}」的这一步「${step.fields.step_name || step.fields.keyword}」？点保存后才真正删除，保存前可不保存放弃。`)) return
   const cur = sheetDeletedSteps.value[c.id] || []
   sheetDeletedSteps.value = { ...sheetDeletedSteps.value, [c.id]: [...cur, step.id] }
 }
@@ -1159,10 +1484,26 @@ async function debugApi() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ fields: editingApi.value!.fields,
       easy: advancedMode.value ? undefined : easy.value, env_name: envName.value })) })
-  } catch (err) { debugResult.value = { status: 'failed', failures: [String(err)], log: [] } }
-  debugBusy.value = false
+  } catch (err) { debugResult.value = { status: 'failed',
+      failures: [String((err as Error).message || err)], log: [] } }
+  finally { debugBusy.value = false }
 }
 async function saveApi() {
+  clearFieldErrors('api.')
+  const f = editingApi.value!.fields
+  const bad = (k: string, m: string) => { setFieldError(k, m); message.value = m }
+  if (!String(f.feature || '').trim()) return bad('api.feature', '模块必填（选已有，或输入新名新建）')
+  if (!String(f.title || '').trim()) return bad('api.title', '用例名称必填')
+  if (!String(f.path || '').trim()) return bad('api.path', '接口地址必填，如 /auth/login')
+  if (!editingApi.value!.id && isNewModule(f.feature) &&
+      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim()))
+    return bad('api.module_en', '新模块需要英文名作编号前缀，如 order（小写字母开头）')
+  if (f.reruns !== '' && f.reruns !== null && !inRange(f.reruns, 0, 10))
+    return bad('api.reruns', '失败重试次数填 0~10 的整数（默认 0）')
+  if (f.json && String(f.json).trim()) {
+    try { JSON.parse(String(f.json)) } catch { return bad('api.json', 'JSON 请求体格式不对，检查逗号和引号') }
+  }
+  await runBusy('saveApi', () => guard(async () => {
   const c = editingApi.value!
   const body = JSON.stringify(pidBody({ fields: c.fields,
     module_en: c.id ? undefined : moduleEn.value,
@@ -1170,7 +1511,10 @@ async function saveApi() {
   const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body }
   const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
   await recordTemplateApply('case', saved)
-  await loadAll(); message.value = '接口用例已保存'; editingApi.value = null; 
+  rememberModuleEn(c.fields.feature, moduleEn.value)
+  await loadAll(); message.value = `接口用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
+  editingApi.value = null
+  }))
 }
 function editUi(c: AnyObj) { editingUi.value = JSON.parse(JSON.stringify(c)); wizardStep.value = 1; appliedTemplateId.value = null }
 function newUi() { wizardStep.value = 1; appliedTemplateId.value = null; moduleEn.value = ''
@@ -1178,24 +1522,69 @@ function newUi() { wizardStep.value = 1; appliedTemplateId.value = null; moduleE
     steps: [{ fields: { step_num: 1, step_name: '', keyword: 'open', by: '', value: '', data: '', index: null } }] }
 }
 async function saveUi() {
+  clearFieldErrors('ui.')
+  const f = editingUi.value!.fields
+  const bad = (k: string, m: string) => { setFieldError(k, m); message.value = m }
+  if (!String(f.feature || '').trim()) return bad('ui.feature', '模块必填（选已有，或输入新名新建）')
+  if (!String(f.title || '').trim()) return bad('ui.title', '用例名称必填')
+  if (!editingUi.value!.id && isNewModule(f.feature) &&
+      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim()))
+    return bad('ui.module_en', '新模块需要英文名作编号前缀，如 warehouse（小写字母开头）')
+  await runBusy('saveUi', () => guard(async () => {
   const c = editingUi.value!
   const fields = { ...c.fields, sheet: c.sheet, steps: c.steps }
   const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
                  body: JSON.stringify(pidBody({ fields, module_en: c.id ? undefined : moduleEn.value })) }
   const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
   await recordTemplateApply('case', saved)
-  await loadAll(); message.value = 'UI 用例已保存'; editingUi.value = null; 
+  rememberModuleEn(c.fields.feature, moduleEn.value)
+  await loadAll(); message.value = `UI 用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存`
+  editingUi.value = null
+  }))
+}
+function importColLabel(col: string) {
+  for (const kind of ['api', 'ui'])
+    for (const c of SHEET_COLS[kind]) if (c[0] === col) return c[1]
+  return col || '整行'
 }
 async function onImportFile(e: Event) {
-  const file = (e.target as HTMLInputElement).files?.[0]
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''  // 同一文件改好后可再次选择
   if (!file) return
-  const form = new FormData(); form.append('file', file)
-  const qs = `?conflict=${importConflict.value}&project_id=${currentProjectId.value}`
-  const r = await fetch(`/api/import${qs}`, { method: 'POST', body: form,
-    headers: { Authorization: `Bearer ${token.value}` } })
-  importResult.value = await r.json()
-  if (r.status === 409) message.value = importResult.value!.detail
-  await loadAll()
+  if (!/\.xlsx$/i.test(file.name)) {
+    importResult.value = { kind: '', sheets: [], imported: { api: 0, ui: 0 },
+      errors: [], conflicts: [], skipped: 0, overwritten: 0,
+      detail: `「${file.name}」不是 .xlsx 文件，请选择 Excel 文件（接口 22 列或 UI 12 列）` }
+    message.value = importResult.value!.detail; return
+  }
+  await runBusy('import', async () => {
+    try {
+      const form = new FormData(); form.append('file', file)
+      const qs = `?conflict=${importConflict.value}&project_id=${currentProjectId.value}`
+      const r = await fetch(`/api/import${qs}`, { method: 'POST', body: form,
+        headers: { Authorization: `Bearer ${token.value}` } })
+      let data: any = null
+      try { data = await r.json() } catch { /* 非 JSON */ }
+      importResult.value = { kind: '', sheets: [], imported: { api: 0, ui: 0 },
+        errors: [], conflicts: [], skipped: 0, overwritten: 0, ...(data || {}) }
+      if (!r.ok && r.status !== 409)
+        importResult.value!.detail = humanDetail(data, `导入失败（${r.status}）`)
+      const res: AnyObj = importResult.value!
+      if (r.status === 409) message.value = res.detail
+      else if (!r.ok) message.value = res.detail
+      else message.value = `导入完成：接口 ${res.imported.api} 条 · UI ${res.imported.ui} 条` +
+        (res.skipped ? ` · 跳过 ${res.skipped} 条` : '') +
+        (res.overwritten ? ` · 覆盖 ${res.overwritten} 条` : '') +
+        (res.errors?.length ? ` · ${res.errors.length} 行有误未导入，见下方逐行说明` : '')
+      await loadAll()
+    } catch (err) {
+      importResult.value = { kind: '', sheets: [], imported: { api: 0, ui: 0 },
+        errors: [], conflicts: [], skipped: 0, overwritten: 0,
+        detail: '导入失败：' + String((err as Error).message || err) }
+      message.value = importResult.value.detail
+    }
+  })
 }
 async function startRun(body: AnyObj) {
   const run = await api('/api/runs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1208,40 +1597,82 @@ async function startRun(body: AnyObj) {
   }, 800)
 }
 async function runApi(ids: number[] = []) {
-  await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'api',
-                   concurrency: concurrency.value }))
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上发真实请求）'; return }
+  if (!inRange(concurrency.value, 1, 16)) { message.value = '并发数填 1~16 的整数（默认 1 串行）'; return }
+  await runBusy('runApi', () => guard(async () => {
+    await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'api',
+                     concurrency: concurrency.value }))
+  }))
 }
 async function runUi(ids: number[] = []) {
-  await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'ui' }))
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上用本机 Chrome 跑）'; return }
+  await runBusy('runUi', () => guard(async () => {
+    await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'ui' }))
+  }))
 }
 function toggleSelect(kind: 'api' | 'ui', id: number, checked: boolean) {
   const list = kind === 'api' ? selectedApi : selectedUi
   list.value = checked ? [...new Set([...list.value, id])] : list.value.filter(x => x !== id)
 }
-async function saveNotify() {
-  notify.value = await api('/api/tools/notify-config', { method: 'PUT',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(notify.value) })
-  notifyMsg.value = '通知配置已保存（密钥脱敏显示，****** 表示不修改）'
+function validateNotify(): boolean {
+  clearFieldErrors('notify.')
+  const n = notify.value || {}
+  const bad = (key: string, msg: string) => { setFieldError(key, msg); notifyMsg.value = msg; return false }
+  if ((n.dingtalk_enabled || n.dingtalk_webhook) && n.dingtalk_webhook &&
+      !String(n.dingtalk_webhook).includes('******') && !isHttpUrl(n.dingtalk_webhook))
+    return bad('notify.dingtalk', '钉钉机器人地址要填完整的 http/https 地址')
+  if (n.dingtalk_enabled && !n.dingtalk_webhook)
+    return bad('notify.dingtalk', '已启用钉钉，先填机器人地址')
+  if ((n.wechat_enabled || n.wechat_webhook) && n.wechat_webhook &&
+      !String(n.wechat_webhook).includes('******') && !isHttpUrl(n.wechat_webhook))
+    return bad('notify.wechat', '企业微信机器人地址要填完整的 http/https 地址')
+  if (n.wechat_enabled && !n.wechat_webhook)
+    return bad('notify.wechat', '已启用企业微信，先填机器人地址')
+  if (n.email_enabled) {
+    if (!String(n.smtp_host || '').trim()) return bad('notify.smtp_host', '已启用邮件，先填邮件服务器主机')
+    if (!inRange(n.smtp_port, 1, 65535)) return bad('notify.smtp_port', '邮件端口填 1~65535（常用 465/587）')
+    if (n.smtp_user && !isEmail(n.smtp_user)) return bad('notify.smtp_user', '邮件账号格式不对')
+    const rcpts = String(n.email_recipients || '').split(/[,，;；]/).map(x => x.trim()).filter(Boolean)
+    if (!rcpts.length) return bad('notify.recipients', '已启用邮件，先填收件人')
+    if (rcpts.some(x => !isEmail(x))) return bad('notify.recipients', '收件人里有邮箱格式不对，多个用逗号分隔')
+  } else if (n.smtp_port && !inRange(n.smtp_port, 1, 65535)) {
+    return bad('notify.smtp_port', '邮件端口填 1~65535（常用 465/587）')
+  }
+  if (n.email_from && !isEmail(n.email_from)) return bad('notify.from', '发件人邮箱格式不对')
+  if (n.report_link && !isHttpUrl(n.report_link)) return bad('notify.report_link', '报告链接要填完整的 http/https 地址')
+  return true
 }
+async function saveNotify() {
+  if (!validateNotify()) throw new Error(notifyMsg.value)
+  await runBusy('saveNotify', async () => {
+    notify.value = await api('/api/tools/notify-config', { method: 'PUT',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(notify.value) })
+    notifyMsg.value = '通知配置已保存（密钥脱敏显示，****** 表示不修改）'
+  })
+}
+async function saveNotifyClick() { await guard(saveNotify) }
 async function testNotify(channel = '') {
+  if (notifyBusy.value) return
   notifyBusy.value = true; notifyMsg.value = '发送中…'
   try {
     await saveNotify()
     const r = await api('/api/tools/notify-config/test', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel }) })
     notifyMsg.value = r.message
-  } catch (err) { notifyMsg.value = '发送失败：' + String(err) }
-  notifyBusy.value = false
+  } catch (err) { notifyMsg.value = '发送失败：' + String((err as Error).message || err) }
+  finally { notifyBusy.value = false }
 }
 const shareDays = ref<number | null>(7)
 const shareList = ref<AnyObj[]>([])
 const shareUrl = ref('')
 const allureBusy = ref(false)
 async function openRun(r: AnyObj) {
+  await guard(async () => {
   currentRun.value = await api(`/api/reports/${r.id}`); expandedResult.value = null
   shareUrl.value = ''; shareList.value = []
   try { shareList.value = await api(`/api/reports/${r.id}/shares`) } catch { /* 列表失败不挡报告 */ }
   page.value = 'run'
+  })
 }
 async function generateAllure() {
   if (!currentRun.value) return
@@ -1254,19 +1685,23 @@ async function generateAllure() {
 }
 async function createShare() {
   if (!currentRun.value) return
-  const r = await api(`/api/reports/${currentRun.value.id}/shares`, {
+  await runBusy('createShare', () => guard(async () => {
+  const r = await api(`/api/reports/${currentRun.value!.id}/shares`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ expires_days: shareDays.value }) })
   shareUrl.value = r.url
-  shareList.value = await api(`/api/reports/${currentRun.value.id}/shares`)
+  shareList.value = await api(`/api/reports/${currentRun.value!.id}/shares`)
   try { await navigator.clipboard.writeText(r.url); toast('分享链接已生成并复制') }
   catch { toast('分享链接已生成，请手动复制') }
+  }))
 }
 async function revokeShare(s: AnyObj) {
   if (!currentRun.value || !await askConfirm('撤销这条分享链接？撤销后打开链接会显示已失效。')) return
-  await api(`/api/reports/${currentRun.value.id}/shares/${s.id}`, { method: 'DELETE' })
-  shareList.value = await api(`/api/reports/${currentRun.value.id}/shares`)
-  toast('分享链接已撤销')
+  await runBusy('revokeShare:' + s.id, () => guard(async () => {
+    await api(`/api/reports/${currentRun.value!.id}/shares/${s.id}`, { method: 'DELETE' })
+    shareList.value = await api(`/api/reports/${currentRun.value!.id}/shares`)
+    toast('分享链接已撤销')
+  }))
 }
 function assertSummary(c: AnyObj) {
   const check = String(c.fields.check || '').trim()
@@ -1328,9 +1763,31 @@ function editEnv(e: AnyObj) {
     _origDsIds: (e.datasources || []).map((d: AnyObj) => d.id) }
   scrollToEnvForm()
 }
+function validateDsFields(d: AnyObj, prefix: string): boolean {
+  if (String(d.name || '').trim() || d.id) {
+    if (!String(d.name || '').trim()) { setFieldError(prefix + '.name', '数据源名称必填'); return false }
+    if (!inRange(d.port, 1, 65535)) { setFieldError(prefix + '.port', '端口填 1~65535'); return false }
+    if (d.shard_enabled && !inRange(d.shard_count, 1, 1024)) {
+      setFieldError(prefix + '.shard_count', '分片数填大于等于 1 的整数'); return false }
+    if (d.shard_enabled && d.shard_strategy === 'range' && !inRange(d.shard_range_size, 1, 100000000)) {
+      setFieldError(prefix + '.shard_range', '每段大小填大于等于 1 的整数'); return false }
+  }
+  return true
+}
 async function saveEnvEdit() {
+  clearFieldErrors('env.')
+  const e0 = envEdit.value!
+  if (!String(e0.name || '').trim()) { setFieldError('env.name', '环境名称必填')
+    message.value = '环境名称必填'; return }
+  if (e0.base_url && !isHttpUrl(e0.base_url)) { setFieldError('env.base_url', '接口服务地址要填完整的 http/https 地址')
+    message.value = '接口服务地址要填完整的 http/https 地址'; return }
+  if (e0.mock_url && e0.mock_url !== 'builtin' && !isHttpUrl(e0.mock_url)) {
+    setFieldError('env.mock_url', '模拟服务地址点「内建」或填完整的 http/https 地址')
+    message.value = '模拟服务地址不对'; return }
+  for (const d of e0.datasources || []) if (!validateDsFields(d, 'env.ds')) {
+    message.value = '数据源有字段不对，见红字提示'; return }
   const e = envEdit.value!
-  await guard(async () => {
+  await runBusy('saveEnv', async () => { try {
     const payload = { name: e.name, base_url: e.base_url, mock_url: e.mock_url }
     const saved = e.id
       ? await api(`/api/environments/${e.id}`, { method: 'PUT',
@@ -1350,14 +1807,19 @@ async function saveEnvEdit() {
       else await api(`/api/environments/${envId}/datasources`, { method: 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) })
     }
-    await loadAll(); message.value = `环境 ${e.name} 已保存`; envEdit.value = null; 
-  })
+    await loadAll(); message.value = `环境「${e.name}」已保存`; envEdit.value = null
+  } catch (err) {
+    const text = String((err as Error).message || err)
+    if (/已存在|重复|unique|duplicate/i.test(text))
+      setFieldError('env.name', `环境名「${e.name}」已存在，换个名字或去编辑已有环境`)
+    message.value = text
+  } })
 }
 async function deleteEnv(e: AnyObj) {
-  if (!await askConfirm(`删除环境「${e.name}」？删除后不可恢复。`)) return
+  if (!await askConfirm(`删除环境「${e.name}」（${(e.datasources || []).length} 个数据源）？删除后不可恢复；被套件/定时引用的会被拦截。`)) return
   await guard(async () => {
     await api(`/api/environments/${e.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `环境 ${e.name} 已删除`; 
+    await loadAll(); message.value = `环境「${e.name}」已删除`
   })
 }
 
@@ -1396,23 +1858,48 @@ function onDsRowClick(e: AnyObj, d: AnyObj, j: number) {
   editDs(e, d, j)
 }
 async function saveDs() {
+  clearFieldErrors('ds.')
+  if (!validateDsFields(dsEdit.value!, 'ds')) { message.value = '数据源有字段不对，见红字提示'; return }
+  if (!String(dsEdit.value!.name || '').trim()) { setFieldError('ds.name', '数据源名称必填')
+    message.value = '数据源名称必填'; return }
   const d = { ...dsEdit.value! }
   delete d._origName; delete d._index; delete d._previewKey
-  await guard(async () => {
+  await runBusy('saveDs', () => guard(async () => {
     if (d.id) await api(`/api/datasources/${d.id}`, { method: 'PUT',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) })
     else await api(`/api/environments/${d.environment_id}/datasources`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(d) })
-    await loadAll(); message.value = `数据源 ${d.name} 已保存`; dsEdit.value = null; 
-  })
+    await loadAll(); message.value = `数据源「${d.name}」已保存`; dsEdit.value = null
+  }))
 }
-async function deleteDs(d: AnyObj) {
-  if (!await askConfirm(`删除数据源「${d.name}」？被用例引用的会被后端拦截并提示。`)) return
+function dsRefCount(name: string) {
+  let n = 0
+  for (const c of [...apiCases.value, ...uiCases.value]) {
+    const text = JSON.stringify(c)
+    if (text.includes(`ds:${name}`) || text.includes(`"datasource":"${name}"`) ||
+        text.includes(`"datasource": "${name}"`)) n++
+  }
+  return n
+}
+async function deleteDs(d: AnyObj, e?: AnyObj) {
+  const refs = dsRefCount(d.name)
+  const ok = await askConfirm(
+    `删除数据源「${d.name}」${e ? `（${e.name} 环境）` : ''}？\n` +
+    `前端扫描到 ${refs} 条用例提到它；被用例引用的会被后端拦截并列出影响，不会直接删掉。` +
+    (d.is_default ? '\n它是默认库，删除后该环境下一个数据源会自动成为默认库。' : '') +
+    '\n删除后不可恢复。')
+  if (!ok) return
   await guard(async () => {
     await api(`/api/datasources/${d.id}`, { method: 'DELETE' })
-    await loadAll(); message.value = `数据源 ${d.name} 已删除`; 
+    await loadAll(); message.value = `数据源「${d.name}」已删除`
   })
+}
+async function removeEnvDsRow(di: number) {
+  const d = envEdit.value!.datasources[di]
+  if (d.id && !await askConfirm(
+    `删除数据源「${d.name}」？保存环境后生效；被用例引用的会被后端拦截。`)) return
+  envEdit.value!.datasources.splice(di, 1)
 }
 async function testDs(d: AnyObj) {
   dsTestResult.value[d.id] = { ok: null, message: '连接中…' }
@@ -1476,7 +1963,7 @@ const varTab = ref('global')
 const keywordCategory = ref('')
 const keywordQuery = ref('')
 const keywordEdit = ref<AnyObj | null>(null)
-const uiAssertDraft = ref<AnyObj>({ type: 'assert_text', by: 'xpath', element: '', value: '' })
+const uiAssertDraft = ref<AnyObj>({ type: 'assert_text', by: '', element: '', value: '' })
 const comboSaveName = ref('')  // 用例第③步「存为组合」名称（可选）
 const caseTemplateEdit = ref<AnyObj | null>(null)
 const toolTab = ref('notify')
@@ -1490,12 +1977,27 @@ const MODULE_EN_MAP: AnyObj = { '登录': 'login', '商品中心': 'product', '�
   '基础信息管理': 'basedata', '系统管理': 'system', '仓库': 'warehouse',
   '库区': 'warehouse_area', '物料分类管理': 'item_type', '物料管理': 'item' }
 function suggestModuleEn(feature: string) {
+  if (knownModuleEn(feature)) return knownModuleEn(feature)
   if (MODULE_EN_MAP[feature]) return MODULE_EN_MAP[feature]
   const slug = String(feature || '').toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
   return slug
 }
 function onFeatureInput(feature: string) {
   moduleEn.value = suggestModuleEn(feature)
+}
+function assertTypeNote(type: string) {
+  if (type === 'status_code') return '这是 HTTP 状态码（接口返回的第一行，如 200 成功、404 没找到），不是响应体里的业务码。'
+  if (type === 'code') return '这是响应体里的业务码字段 code（如 {"code": 200}），不是 HTTP 状态码；两者常要分开检查。'
+  if (type === 'contains') return '在整个响应文字里找这段话，找到就算对。'
+  if (type === 'field_equals') return '取响应里某个字段，和期望值比对；字段可填 data.name 这样的路径。'
+  if (type === 'time') return '接口耗时上限，超过就算不对。'
+  return ''
+}
+function extractPathNote(row: AnyObj) {
+  if (row.type === 'jsonpath')
+    return `保存「${row.name || '变量名'}」← 从返回里取字段路径 ${row.expression || '（还没填，如 data.token）'}`
+  if (row.type === 'regex') return `保存「${row.name || '变量名'}」← 从返回文字里按样子找`
+  return `保存「${row.name || '变量名'}」← 查数据库取第一行`
 }
 // 选模块即显示编号：新建按模块预览下一个编号，编辑显示现有编号
 const apiIdPreview = ref(''); const uiIdPreview = ref('')
@@ -1579,7 +2081,7 @@ function blankEasy(): AnyObj {
 }
 const easy = ref<AnyObj>(blankEasy())
 // 断言方式下拉数据来自后端，下拉只出启用方式；断言在单个用例第③步配
-const HUMAN_ASSERT: AnyObj = { status_code: '返回状态是', code: '返回码是',
+const HUMAN_ASSERT: AnyObj = { status_code: '返回状态码是（HTTP）', code: '业务返回码是（响应体 code）',
   contains: '返回包含文字', time: '返回要快于（毫秒）', field_equals: '字段是',
   field_type: '字段类型是', sql_contains: '数据库里有',
   assert_text: '页面有这段文字', assert_element_exist: '页面有这个元素',
@@ -1627,7 +2129,10 @@ function distPct(dist: AnyObj[] | undefined, count: number) {
   return Math.max(4, Math.round(count / max * 100))
 }
 // 首页快速跳转：卡片/分布/断言分区点击进对应页并带筛选
-function goPage(key: string) { page.value = key }
+async function goPage(key: string) {
+  if (key !== page.value && !await confirmLeaveSheet()) return
+  page.value = key
+}
 function goApiModule(feature: string) {
   featureFilter.value = feature === '未分模块' ? '' : feature; page.value = 'api'
 }
@@ -1643,7 +2148,7 @@ function addUiAssertStep() {
     step_num: editingUi.value.steps.length + 1,
     step_name: uiAssertMeta(d.type).label, keyword: d.type,
     by: d.by || '', value: d.element || '', data: d.value || '', index: null } })
-  message.value = `已加断言步「${uiAssertMeta(d.type).label}」，回第②步可调顺序与内容`
+  message.value = `已加检查点「${uiAssertMeta(d.type).label}」，回步骤区可调顺序与内容`
 }
 function cardKey(ev: KeyboardEvent, fn: () => void) {
   if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fn() }
@@ -1655,20 +2160,20 @@ function applyUiAssertionTemplate(t: AnyObj) {
     editingUi.value.steps.push({ fields: {
       step_num: editingUi.value.steps.length + 1,
       step_name: uiAssertMeta(a.type).label, keyword: a.type,
-      by: a.by || (uiAssertMeta(a.type).needsElement ? 'xpath' : ''),
+      by: a.by || '',
       value: a.element || '', data: a.value || '', index: null } })
   }
-  message.value = `已套用 UI 多重断言组合「${t.name}」，断言步已加到步骤末尾`
+  message.value = `已套用 UI 检查点组合（断言组合）「${t.name}」，断言步已加到步骤末尾`
 }
 function extractMeta(t: string) { return EXTRACT_TYPES.find(x => x.value === t) || EXTRACT_TYPES[0] }
 
-// 变量池：全局 -> 当前环境覆盖 -> 最近提取覆盖；secret 脱敏
+// 变量池：全局 -> 当前环境覆盖 -> 最近提取覆盖；保密变量脱敏
 const varPool = computed(() => {
   const pool: Record<string, AnyObj> = {}
   for (const v of variables.value.filter((x: AnyObj) => (x.scope || 'global') === 'global'))
-    pool[v.name] = { value: v.value, source: v.is_secret ? '全局变量 · secret' : '全局变量' }
+    pool[v.name] = { value: v.value, source: v.is_secret ? '全局变量 · 保密' : '全局变量' }
   for (const v of variables.value.filter((x: AnyObj) => x.scope === 'env' && x.env_name === envName.value))
-    pool[v.name] = { value: v.value, source: `环境变量 · ${envName.value}${v.is_secret ? ' · secret' : ''}` }
+    pool[v.name] = { value: v.value, source: `环境变量 · ${envName.value}${v.is_secret ? ' · 保密' : ''}` }
   for (const [name, value] of Object.entries(latestExtracted.value.variables || {}))
     pool[name] = { value: typeof value === 'object' ? JSON.stringify(value) : String(value),
                    source: `最近提取 · 执行 #${latestExtracted.value.run_id}` }
@@ -1695,6 +2200,13 @@ function pickVariable(name: string) {
 }
 
 async function applyCaseTemplate(t: AnyObj) {
+  const cur = t.kind === 'api' ? editingApi.value : editingUi.value
+  const filled = cur && (String(cur.fields.title || '').trim() ||
+    String(cur.fields.path || '').trim() ||
+    (t.kind === 'ui' && (cur.steps || []).some((x: AnyObj) =>
+      String(x.fields.step_name || '').trim() || String(x.fields.data || '').trim())))
+  if (filled && !await askConfirm(
+    `套用模板「${t.name}」会覆盖当前已填的标题/地址/步骤等内容，覆盖后不能撤销。确定套用？`)) return
   appliedTemplateId.value = t.id
   if (t.kind === 'api' && editingApi.value) {
     Object.assign(editingApi.value.fields, JSON.parse(JSON.stringify(t.fields || {})))
@@ -1706,7 +2218,7 @@ async function applyCaseTemplate(t: AnyObj) {
     if (t.steps?.length) editingUi.value.steps = JSON.parse(JSON.stringify(t.steps))
   }
   onFeatureInput((t.kind === 'api' ? editingApi.value : editingUi.value)?.fields.feature || '')
-  message.value = `已套用模板「${t.name}」，改模板不会回写本用例`
+  message.value = `已套用模板「${t.name}」（已覆盖表单内容），改模板不会回写本用例`
 }
 async function applyAssertionTemplate(t: AnyObj) {
   appliedAssertionId.value = t.id
@@ -1823,8 +2335,11 @@ function newKeyword() {
 }
 function editKeyword(k: AnyObj) { keywordEdit.value = JSON.parse(JSON.stringify(k)) }
 async function saveKeyword() {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keywordEdit.value?.name || '')) { message.value = '关键字名只能用字母、数字、下划线，且不能以数字开头'; return }
-  await guard(async () => {
+  clearFieldErrors('keyword.')
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keywordEdit.value?.name || '')) {
+    setFieldError('keyword.name', '只能用字母、数字、下划线，且不能以数字开头')
+    message.value = '关键字名只能用字母、数字、下划线，且不能以数字开头'; return }
+  await runBusy('saveKeyword', () => guard(async () => {
     const k = keywordEdit.value!
     const body = pidBody({ name: k.name, category: k.category,
       description: k.description, steps: k.steps, sync_refs: true })
@@ -1848,8 +2363,8 @@ async function saveKeyword() {
       }
       throw err
     }
-    await loadAll(); message.value = '关键字已保存'; keywordEdit.value = null; 
-  })
+    await loadAll(); message.value = '关键字已保存'; keywordEdit.value = null
+  }))
 }
 async function deleteKeyword(k: AnyObj) {
   await guard(async () => {
@@ -1881,18 +2396,35 @@ async function restoreKeyword() {
   })
 }
 
+function uiTemplateSkeleton() {
+  return [
+    { fields: { step_num: 1, step_name: '打开页面', keyword: 'open', by: '', value: '', data: '/login', index: null } },
+    { fields: { step_num: 2, step_name: '断言成功提示', keyword: 'assert_text', by: 'xpath',
+        value: "//div[@role='alert']", data: '新增成功', index: null } },
+  ]
+}
 function newCaseTemplate(kind = 'api') {
   caseTemplateEdit.value = { id: null, name: '', kind, description: '',
-    fields: kind === 'api' ? { method: 'get', path: '' } : {}, steps: [] }
+    fields: kind === 'api' ? { method: 'get', path: '' } : {},
+    steps: kind === 'ui' ? uiTemplateSkeleton() : [] }
+}
+function setTemplateKind(kind: string) {
+  if (!caseTemplateEdit.value) return
+  caseTemplateEdit.value.kind = kind
+  if (kind === 'ui' && !caseTemplateEdit.value.steps?.length)
+    caseTemplateEdit.value.steps = uiTemplateSkeleton()
 }
 async function saveCaseTemplate() {
-  await guard(async () => {
+  clearFieldErrors('template.')
+  if (!String(caseTemplateEdit.value?.name || '').trim()) {
+    setFieldError('template.name', '模板名称必填'); message.value = '模板名称必填'; return }
+  await runBusy('saveTemplate', () => guard(async () => {
     const t = caseTemplateEdit.value!
     await api(t.id ? `/api/case-templates/${t.id}` : '/api/case-templates',
       { method: t.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(pidBody(t)) })
-    await loadAll(); message.value = '用例模板已保存'; caseTemplateEdit.value = null; 
-  })
+    await loadAll(); message.value = '用例模板已保存'; caseTemplateEdit.value = null
+  }))
 }
 async function saveAsTemplate(kind: string, c: AnyObj) {
   const name = prompt('模板名称', `${c.fields.title || c.case_uid}模板`)
@@ -1901,7 +2433,7 @@ async function saveAsTemplate(kind: string, c: AnyObj) {
     await api('/api/case-templates/from-case', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ kind, case_id: c.id, name })) })
-    await loadAll(); message.value = '已存为用例模板'; 
+    await loadAll(); message.value = `已存为用例模板「${name}」`
   })
 }
 async function deleteTemplate(entity: string, t: AnyObj) {
@@ -1915,7 +2447,7 @@ async function deleteTemplate(entity: string, t: AnyObj) {
       await loadAll(); message.value = `模板「${t.name}」已删除（已建用例不受影响）`; 
     }
     if (!detail.impact?.total_cases) {
-      if (await askConfirm(`删除模板「${t.name}」？`)) await doDelete(false)
+      if (await askConfirm(`删除模板「${t.name}」？没有用例引用它，已建用例不受影响；删除后不可恢复。`)) await doDelete(false)
       return
     }
     await showImpact(`删除模板「${t.name}」？`, detail.impact,
@@ -2046,6 +2578,92 @@ function stepUnusedNote(name: string) {
   return ''
 }
 
+// 一句话预览：把步骤/检查翻成人话，维护者看报告、不会写代码的人核对流程都用它
+function humanValue(v: any) {
+  const t = String(v ?? '').trim()
+  if (!t) return '（还没填）'
+  const m = t.match(/text\(\)='([^']+)'/) || t.match(/\[\.='([^']+)'\]/) ||
+    t.match(/contains\(text\(\),'([^']+)'\)/) || t.match(/placeholder='([^']+)'/)
+  return m ? m[1] : (t.length > 28 ? t.slice(0, 28) + '…' : t)
+}
+function uiStepSentence(f: AnyObj): string {
+  const kw = f.keyword || '', data = humanValue(f.data), el = humanValue(f.value)
+  const name = String(f.step_name || '').trim()
+  const map: AnyObj = {
+    open: `打开「${data !== '（还没填）' ? data : el}」`,
+    login: '登录（用填好的账号）', click: `点击「${name || el}」`,
+    double_click: `双击「${name || el}」`, right_click: `右键点击「${name || el}」`,
+    input: `输入「${data}」`, clear: `清空「${name || el}」`,
+    wait: `等 ${data} 秒`, shot: '截图留证', refresh: '刷新页面',
+    assert_text: `看到「${data}」`, assert_alert_text: `弹窗写着「${data}」`,
+    assert_element_exist: `页面上有「${name || el}」`,
+    assert_url: `网址里有「${data}」`, assert_title: `标题里有「${data}」`,
+    extract_text: `把页面文字存成变量（${data}）`,
+    get_attribute: `把元素属性存成变量（${data}）`,
+    select_by_text: `选择「${data}」`, enter: '按回车',
+  }
+  if (map[kw]) return map[kw]
+  const desc = keywords.value.find((k: AnyObj) => k.name === kw)?.description
+  return name || desc || kw || '（还没选动作）'
+}
+function uiStepsPreview(steps: AnyObj[]) {
+  return (steps || []).map(x => uiStepSentence(x.fields || x)).join(' → ') || '还没加步骤'
+}
+function assertSentence(kind: string, row: AnyObj): string {
+  const type = row.type || row.keyword || ''
+  const v = humanValue(row.value ?? row.data ?? row.expected)
+  const map: AnyObj = {
+    status_code: `返回状态码是 ${v}`, code: `业务返回码是 ${v}`,
+    contains: `返回里有「${v}」`, time: `返回要快于 ${v} 毫秒`,
+    field_equals: `字段 ${humanValue(row.field)} 是「${v}」`,
+    field_type: `字段 ${humanValue(row.field)} 是 ${v} 类型`,
+    sql_contains: `数据库里能查到「${v}」`,
+    assert_text: `页面上能看到「${v}」`, assert_alert_text: `弹窗写着「${v}」`,
+    assert_element_exist: '页面上有这个元素',
+    assert_url: `网址里有「${v}」`, assert_title: `页面标题里有「${v}」`,
+  }
+  return '检查点：' + (map[type] || `${methodOptions(kind, type)[0]?.label || type} ${v}`)
+}
+function suggestVarName(name: string): string {
+  let v = String(name || '').trim().replace(/[-\s.]+/g, '_')
+    .replace(/[^A-Za-z0-9_]/g, '').replace(/_+/g, '_').replace(/^_+|_+$/g, '')
+  if (!v) v = 'my_var'
+  if (/^[0-9]/.test(v)) v = 'var_' + v
+  return v
+}
+const ROLE_HELP: AnyObj = {
+  admin: '管理员：能看、能改、能执行，还能管成员和用户',
+  editor: '编辑者：能看、能改用例和环境、能执行，不能管成员',
+  readonly: '仅查看：只能看和导出，不能改、不能执行',
+}
+const VAR_TAB_HELP: AnyObj = {
+  global: '全局变量：所有环境都能用，如固定账号名。',
+  env: '环境变量：只在所选环境生效，同名时盖过全局变量（环境覆盖），如测试环境的地址和账号。',
+  extracted: '提取变量：执行时从接口返回或页面文字里取出来存下的值，如登录后的 token、页面上的单号；后面用 {{变量名}} 引用。',
+  used: '最近使用：按被多少条用例引用排序（不是按时间），方便看哪些变量最常用、删之前影响多大。',
+}
+function addUiExtractStep(kind: 'text' | 'attr') {
+  if (!editingUi.value) return
+  const kw = kind === 'text' ? 'extract_text' : 'get_attribute'
+  if (!keywords.value.some((k: AnyObj) => k.name === kw)) {
+    message.value = `当前项目没有「${kw}」关键字，去「数据-关键字」新增后再用`; return }
+  editingUi.value.steps.push({ fields: {
+    step_num: editingUi.value.steps.length + 1,
+    step_name: kind === 'text' ? '把页面文字存成变量' : '把元素属性存成变量',
+    keyword: kw, by: '', value: '',
+    data: kind === 'text' ? "{'order_no': 'text'}" : "{'row_id': 'data-id'}", index: null } })
+  message.value = kind === 'text'
+    ? '已加一步：选好要取文字的元素，把 order_no 改成你要的变量名，后面步骤用 {{order_no}}'
+    : '已加一步：选好元素，把 row_id 改成变量名、data-id 改成属性名，后面步骤用 {{row_id}}'
+}
+const usedVars = computed(() => {
+  const counts: AnyObj = {}
+  for (const c of [...apiCases.value, ...uiCases.value])
+    for (const n of new Set(varRefsIn(JSON.stringify(c)))) counts[n] = (counts[n] || 0) + 1
+  return Object.entries(counts).map(([name, count]) => ({ name, count: count as number,
+    source: varPool.value[name]?.source || '还没值（先建变量或先执行提取它的用例）' }))
+    .sort((a, b) => b.count - a.count)
+})
 // 导航：大分类单色 Iconsax Linear 线条 icon+小字标题（无彩色瓷砖），小分类纯文字缩进无 icon，默认全展开
 const navGroups = [
   { group: '工作台', icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z', items: [
@@ -2226,6 +2844,15 @@ onUnmounted(() => {
   window.removeEventListener('focusin', onLockedFocusin, true)
 })
 onMounted(() => window.addEventListener('keydown', onGlobalKeydown))
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  const dirty = sheetDirtyCount('api') + sheetDirtyCount('ui') +
+    [sheetDraft.value.api, sheetDraft.value.ui].filter(Boolean).length
+  if (dirty || editingApi.value || editingUi.value || suiteEdit.value ||
+      variableEdit.value || mockEdit.value || envEdit.value || dsEdit.value) {
+    e.preventDefault(); e.returnValue = '' }
+}
+onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
+onUnmounted(() => window.removeEventListener('beforeunload', onBeforeUnload))
 onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
 </script>
@@ -2237,15 +2864,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <h1 style="font-size:20px;margin:8px 0">{{ hasUsers ? '登录' : '创建管理员账号' }}</h1>
     <p class="mut" v-if="!hasUsers">系统还没有用户，创建的第一个账号为管理员（全部权限+用户管理）。</p>
     <div class="form" style="grid-template-columns:1fr;margin-top:14px">
-      <div class="field"><label>用户名</label><input v-model="loginForm.username" autofocus @keyup.enter="doLogin"></div>
-      <div class="field"><label>密码</label><input type="password" v-model="loginForm.password" @keyup.enter="doLogin"></div>
+      <div class="field"><label>用户名 *</label><input v-model="loginForm.username" autofocus @keyup.enter="doLogin"></div>
+      <div class="field"><label>密码 *</label><input type="password" v-model="loginForm.password" @keyup.enter="doLogin"></div>
     </div>
     <p class="mut" v-if="loginError" style="color:var(--bad);margin-top:10px">{{ loginError }}</p>
     <button class="btn" style="width:100%;margin-top:16px" :disabled="loginBusy" @click="doLogin">
       {{ loginBusy ? '提交中…' : hasUsers ? '登录' : '创建并登录' }}</button>
   </div>
 </div>
-<div v-else class="app" :class="{ dark, writebusy: pendingWrites > 0, readonlymode: !canWrite }">
+<div v-else class="app" :class="{ dark, writebusy: pendingWrites > 0, readonlymode: !canWrite, navclosed: !navOpen }">
   <!-- 选填建议列表：输入框点选已有/常用值，手写保留 -->
   <datalist id="api-path-suggest">
     <option v-for="p in [...new Set(apiCases.map((c: AnyObj) => c.fields.path).filter(Boolean))]" :key="p" :value="p" />
@@ -2270,7 +2897,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </span>
         <span>{{ g.group }}</span>
       </div>
-      <button v-for="n in g.items" :key="n.key" class="navitem" :class="{ on: page === n.key }" @click="page = n.key">
+      <button v-for="n in g.items" :key="n.key" class="navitem" :class="{ on: page === n.key }" @click="goPage(n.key)">
         <span>{{ n.label }}</span>
       </button>
     </template>
@@ -2281,6 +2908,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
   </nav>
 
   <div class="main">
+    <button class="chip navtoggle" @click="toggleNav" :aria-expanded="navOpen"
+      :title="navOpen ? '收起左侧导航' : '展开左侧导航'">{{ navOpen ? '收起导航' : '展开导航' }}</button>
     <div class="toasts"><div v-for="t in toasts" :key="t.id" class="toast" :class="t.kind"
       @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.text }}</div></div>
     <div v-if="confirmState" class="mask" style="z-index:80" @click.self="settleConfirm(false)">
@@ -2293,23 +2922,45 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
     </div>
     <div v-if="pendingWrites" class="busybar"></div>
+    <div v-if="pendingWrites" class="saveprogress" role="status">
+      保存中…已等 {{ writeSeconds }} 秒，请不要重复点；慢的时候要等十几秒，按钮会在完成后自动恢复</div>
     <p v-if="myRole === 'readonly'" class="mut" style="margin-bottom:10px;color:var(--warn)">
       当前项目你只能查看与导出，新建、修改、执行需要编辑权限。</p>
 
     <section v-if="page === 'dash'">
       <div class="top"><h1>工作台</h1><span class="sp"></span>
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <button class="btn ghost" @click="showImport = true">导入用例</button>
-        <button class="btn" @click="runApi()">▶ 接口全部执行</button>
-        <div class="sub">接口 {{ dash.api_cases ?? 0 }} 条 · UI {{ dash.ui_cases ?? 0 }} 条（{{ dash.ui_steps ?? 0 }} 步）</div>
+        <button class="btn ghost" @click="openImport">导入用例</button>
+        <button class="btn" :disabled="!canWrite || isBusy('runApi')"
+          :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
+          @click="runApi()">▶ 接口全部执行</button>
+        <button class="chip" v-if="!showGuide" @click="showGuide = true">新手引导</button>
+        <div class="sub">接口 {{ apiCases.length }} 条 · UI {{ uiCases.length }} 条（{{ uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 数字与用例列表同源</div>
+      </div>
+      <div class="card guidecard" v-if="showGuide">
+        <div class="sect">新手三步 <button class="chip" style="float:right" @click="hideGuide">知道了，收起</button></div>
+        <div class="guidesteps">
+          <div><b>1. 选环境</b><p class="mut">环境就是被测系统地址（如测试环境）；先在右上角选好，没有就去建。</p>
+            <button class="chip" @click="goPage('env')">去环境与数据库</button></div>
+          <div><b>2. 备好用例</b><p class="mut">导入 Excel（接口 22 列 / UI 12 列），或新建一条填完保存。</p>
+            <button class="chip" @click="openImport">导入用例</button>
+            <button class="chip" @click="goPage('api')">新建接口用例</button></div>
+          <div><b>3. 执行看报告</b><p class="mut">点执行后在本地平台服务上真实跑，报告只显示真实结果，没有示例数据。</p>
+            <button class="chip" :disabled="!canWrite" :title="canWrite ? '' : '仅查看账号不能执行'"
+              @click="runApi()">接口全部执行</button>
+            <button class="chip" @click="goPage('run')">看测试报告</button></div>
+        </div>
+        <p class="mut" style="margin-top:10px">术语一句话：<b>用例</b>一条要测的事 · <b>断言</b>检查结果对不对 ·
+          <b>提取</b>把返回值存成变量给后面用 · <b>变量</b>可复用的值（如 token） ·
+          <b>套件</b>一组用例打包一起跑 · <b>Mock</b>模拟接口返回 · <b>环境</b>被测系统地址与数据库配置。</p>
       </div>
       <div class="grid">
         <div class="card stat blue clickcard" role="button" tabindex="0" title="进入接口用例"
           @click="goPage('api')" @keydown="cardKey($event, () => goPage('api'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="m9 9-5 3 5 3M15 9l5 3-5 3"/></svg></div>
-          <div><div class="n">{{ dash.api_cases ?? 0 }}</div><div class="t">接口用例</div></div></div>
+          <div><div class="n">{{ apiCases.length }}</div><div class="t">接口用例</div></div></div>
         <div class="card stat purple clickcard" role="button" tabindex="0" title="进入 UI 用例"
           @click="goPage('ui')" @keydown="cardKey($event, () => goPage('ui'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M3 9h18M8 21h8"/></svg></div>
-          <div><div class="n">{{ dash.ui_cases ?? 0 }}</div><div class="t">UI 用例 · {{ dash.ui_steps ?? 0 }} 步</div></div></div>
+          <div><div class="n">{{ uiCases.length }}</div><div class="t">UI 用例 · {{ uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步</div></div></div>
         <div class="card stat green clickcard" role="button" tabindex="0" title="进入测试报告"
           @click="goPage('run')" @keydown="cardKey($event, () => goPage('run'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></svg></div>
           <div><div class="n">{{ passRate }}</div><div class="t">最近一次通过率</div>
@@ -2320,10 +2971,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div><div class="n">{{ runs.length }}</div><div class="t">测试报告</div></div></div>
         <div class="card stat teal clickcard" role="button" tabindex="0" title="进入环境与数据库"
           @click="goPage('env')" @keydown="cardKey($event, () => goPage('env'))"><div class="c2tile"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/></svg></div>
-          <div><div class="n">{{ dash.environments ?? envs.length }}</div><div class="t">环境</div></div></div>
+          <div><div class="n">{{ envs.length }}</div><div class="t">环境</div></div></div>
         <div class="card stat pink clickcard" role="button" tabindex="0" title="进入变量管理"
           @click="goPage('vars')" @keydown="cardKey($event, () => goPage('vars'))"><div class="c2tile"><svg viewBox="0 0 24 24"><path d="M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9"/></svg></div>
-          <div><div class="n">{{ dash.variables ?? variables.length }}</div><div class="t">变量</div></div></div>
+          <div><div class="n">{{ variables.length }}</div><div class="t">变量</div></div></div>
       </div>
       <div class="distcols">
         <div class="card api"><h3>接口用例模块分布</h3>
@@ -2350,11 +3001,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="clickcard" role="button" tabindex="0" title="查看接口用例，在用例里配断言"
             @click="goAssertionTemplates('api')" @keydown="cardKey($event, () => goAssertionTemplates('api'))"><span class="tag api">接口断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.api.cases_with_assert ?? 0 }} 条用例带断言</div>
-            <p class="mut">SQL 断言 {{ dash.assertion_stats?.api.sql_cases ?? 0 }} 条 · 接口多重组合 {{ dash.assertion_stats?.api.templates ?? 0 }} 个</p></div>
+            <p class="mut">SQL 断言 {{ dash.assertion_stats?.api.sql_cases ?? 0 }} 条 · 接口检查点组合 {{ dash.assertion_stats?.api.templates ?? 0 }} 个</p></div>
           <div class="clickcard" role="button" tabindex="0" title="查看 UI 用例，在用例里配断言"
             @click="goAssertionTemplates('ui')" @keydown="cardKey($event, () => goAssertionTemplates('ui'))"><span class="tag ui">UI 断言</span>
             <div class="num" style="margin-top:8px">{{ dash.assertion_stats?.ui.cases_with_assert ?? 0 }} 条用例带断言</div>
-            <p class="mut">断言步 {{ dash.assertion_stats?.ui.assert_steps ?? 0 }} 步 · UI 多重组合 {{ dash.assertion_stats?.ui.templates ?? 0 }} 个</p></div>
+            <p class="mut">断言步 {{ dash.assertion_stats?.ui.assert_steps ?? 0 }} 步 · UI 检查点组合 {{ dash.assertion_stats?.ui.templates ?? 0 }} 个</p></div>
         </div>
       </div>
       <div class="card"><h3>执行趋势（最近 {{ trendPoints.trend.length }} 次）</h3>
@@ -2384,7 +3035,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <tr v-for="(x, i) in dash.slow_cases" :key="i">
             <td>{{ x.title }}<span class="mut mono"> · {{ x.case_uid }}</span></td>
             <td class="mono">{{ x.duration_ms }} ms</td>
-            <td><span class="tag" :class="x.status === 'passed' ? 'ok' : x.status === 'skipped' ? 'warn' : 'bad'">{{ x.status }}</span></td>
+            <td><span class="tag" :class="x.status === 'passed' ? 'ok' : x.status === 'skipped' ? 'warn' : 'bad'">{{ statusLabel(x.status) }}</span></td>
             <td class="mut">#{{ x.run_id }}</td></tr></table>
       </div>
       <div class="card"><h3>最近执行</h3>
@@ -2399,22 +3050,27 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'api'">
       <div class="top"><h1>接口用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="showImport = true">导入用例</button>
-        <button class="btn ghost" @click="filteredApi.length ? download(`/api/export/api?project_id=${currentProjectId}`, 'api_cases.xlsx') : (message = '当前筛选 0 条，先清空搜索再导出')">导出用例</button>
+        <button class="btn ghost" @click="openImport">导入用例</button>
+        <button class="btn ghost" title="导出当前项目全部接口用例（不受筛选影响），文件 api_cases.xlsx"
+          @click="exportCases('api')">导出全部用例</button>
         <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newApi">＋ 新建用例</button>
-        <div class="sub">字段与 kdt-excel-pytest 的 Excel 22 列一一对应，导入导出无损往返</div></div>
+        <div class="sub">Excel 22 列，导入导出无损往返；导出为当前项目全部（不受筛选影响）。执行在本地平台服务上发真实请求。</div></div>
       <div class="toolbar">
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <label class="mut">并发数
+        <label class="mut">并发数（默认 1）
           <input type="number" min="1" max="16" v-model.number="concurrency" style="width:58px;padding:6px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel)"></label>
-        <button class="btn" :disabled="!selectedApi.length" @click="runApi(selectedApi)">▶ 执行选中（{{ selectedApi.length }}）</button>
-        <button class="btn ghost" @click="runApi()">▶ 全部执行</button>
+        <button class="btn" :disabled="!selectedApi.length || !canWrite || isBusy('runApi')"
+          :title="canWrite ? '在本地平台服务上执行选中用例' : '仅查看账号不能执行'"
+          @click="runApi(selectedApi)">▶ 执行选中（{{ selectedApi.length }}）</button>
+        <button class="btn ghost" :disabled="!canWrite || isBusy('runApi')"
+          :title="canWrite ? '在本地平台服务上执行全部接口用例' : '仅查看账号不能执行'"
+          @click="runApi()">▶ 全部执行</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','delete')">批量删除</button>
-        <span class="mut">并发 1 为串行（默认）；并发 &gt;1 时变量不跨用例传递，含变量提取/引用的用例有顺序依赖，执行时会给出提示。</span></div>
-      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空" @click="searchClear('api')">×</button></span>
+        <span class="mut">并发 1 为串行（默认）；并发 &gt;1 时变量不跨用例传递，含变量提取/引用的用例有顺序依赖，执行时会给出提示。列表里拖拽行可重排顺序并自动保存（编号不变）。</span></div>
+      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('api')">×</button></span>
         <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
         <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
       <div class="toolbar">
@@ -2422,27 +3078,43 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
         <template v-if="caseView.api === 'sheet'">
           <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button>
-          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api')" @click="saveSheet('api')">保存（{{ sheetDirtyCount('api') }} 处修改）</button>
+          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api') || isBusy('saveSheet:api')"
+            :title="isBusy('saveSheet:api') ? '保存中…' : '保存表格修改'" :aria-busy="isBusy('saveSheet:api')"
+            @click="saveSheet('api')">保存</button>
+          <span class="mut" v-if="sheetDirtyCount('api')">{{ sheetDirtyCount('api') }} 处未保存修改（黄色）</span>
           <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
           <details class="colpick"><summary class="chip">显示列</summary>
             <div class="colpickbox">
               <label v-for="col in SHEET_COLS.api" :key="col[0]">
                 <input type="checkbox" :checked="sheetCols.api.includes(col[0])"
                   @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
-                {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
+                {{ col[1] }}</label>
             </div></details>
           <span class="mut">悬浮单元格看提示，点右上角红角标固定；点格直接改，复杂字段在提示里填。</span>
         </template>
       </div>
+      <div class="card guidecard" v-if="sheetNewModule?.kind === 'api'">
+        <b>新模块「{{ sheetNewModule.feature }}」</b>
+        <p class="mut" style="margin:6px 0">这条用例编号 {{ sheetNewModule.caseUid }} 不变；新模块需要英文名，
+          以后在该模块新建用例时作编号前缀（如 order 生成 order_0001）。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input class="mono" v-model="sheetNewModule.module_en" placeholder="模块英文名，如 order"
+            style="max-width:220px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel)">
+          <button class="btn" @click="confirmSheetNewModule">记住英文名</button>
+          <button class="chip" @click="sheetNewModule = null">稍后再填</button>
+          <button class="chip" @click="setCaseView('api', 'list')">去列表新增用例</button>
+        </div>
+      </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('api', $event)">
         <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
-          <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]">{{ col[1] }}</th></tr>
-          <tr><td class="rn"></td><td v-for="col in visibleCols('api')" :key="col[0]" class="mono mut">{{ col[0] }}</td></tr>
+          <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]"
+            :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th></tr>
           <tr v-for="(c, ri) in filteredApi" :key="c.id">
             <td class="rn">{{ ri + 3 }}</td>
             <td v-for="col in visibleCols('api')" :key="col[0]"
-              :class="{ dirty: sheetKey('api', c.id, col[0]) in sheetEdits,
+              :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title',
+                        dirty: sheetKey('api', c.id, col[0]) in sheetEdits,
                         bad: sheetErrors[sheetKey('api', c.id, col[0])],
                         sel: sheetCell?.kind === 'api' && sheetCell.caseId === c.id && sheetCell.field === col[0],
                         complex: !col[2] }"
@@ -2475,24 +3147,32 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
               <input v-else-if="col[2]" v-model="sheetDraft.api.fields[col[0]]"
                 :list="col[0] === 'feature' ? 'api-feature-list' : undefined"
-                :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
+                :placeholder="col[0] === 'feature' ? '选已有模块，或输入新名新建' : col[1]"
                 @input="col[0] === 'feature' && onDraftFeature('api')" @change="col[0] === 'feature' && refreshDraftPreview('api')">
               <span v-else class="mut">保存后补</span>
             </td>
           </tr>
           <tr v-if="sheetDraft.api"><td class="rn"></td>
             <td :colspan="visibleCols('api').length">
-              <button class="btn" @click="saveSheetDraft('api')">保存</button>
-              <button class="chip" @click="sheetDraft.api = null">取消</button>
-              <span class="mut">编号 {{ sheetDraft.api.preview || '选模块后生成' }}，保存后一致</span></td></tr>
+              <button class="btn" :disabled="isBusy('saveDraft:api')" @click="saveSheetDraft('api')">保存</button>
+              <button class="chip" @click="cancelSheetDraft('api')">取消</button>
+              <span class="mut">编号 {{ sheetDraft.api.preview || '选模块后生成' }}，保存后一致</span>
+              <template v-if="isNewModule(sheetDraft.api.fields.feature)">
+                <span class="mut">新模块需英文名（编号前缀）：</span>
+                <input class="mono" v-model="sheetDraft.api.module_en" placeholder="如 order"
+                  style="max-width:180px" @input="onDraftFeature('api')">
+              </template></td></tr>
         </table>
         <datalist id="api-feature-list"><option v-for="f in features" :key="f" :value="f"></option></datalist>
-        <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">没有符合条件的接口用例</div></div>
+        <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">
+          没有符合条件的接口用例，可能是搜索/模块筛选太严
+          <button class="chip" @click="clearFilters('api')">一键清除全部筛选</button>
+          <button class="chip" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button></div></div>
         <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'api'" class="hintcard"
           :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
           @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
-          <button class="xbtn" style="float:right" @click="sheetHintClose">×</button>
-          <b>{{ sheetHintCell.header }}</b> <span class="mono mut">{{ sheetHintCell.field }}</span>
+          <button class="xbtn" style="float:right" title="关闭提示" aria-label="关闭提示" @click="sheetHintClose">×</button>
+          <b>{{ sheetHintCell.header }}</b>
           <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
           <p>{{ guideEntry('api', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetHintCell.field)?.example || '—' }}</span></p>
@@ -2508,8 +3188,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
         </aside>
       </div>
-      <div v-if="caseView.api === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
+      <div v-if="caseView.api === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table class="listtable">
+        <tr><th></th><th>编号</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
         <tr v-for="c in pagedApi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
           :class="{ dragging: dragState?.kind === 'api' && dragState.id === c.id,
@@ -2525,13 +3205,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td><span class="tag" :class="assertSummary(c).kind === '无断言' ? 'warn' : 'ok'">{{ assertSummary(c).kind }}</span>
               <span v-if="assertSummary(c).sql" class="tag warn" title="含 SQL 断言，执行时连接环境数据库校验">SQL 断言</span></td>
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
-          <td style="white-space:nowrap"><button class="chip" @click.stop="runApi([c.id])">执行</button>
+          <td style="white-space:nowrap"><button class="chip" :disabled="!canWrite"
+              :title="canWrite ? '在本地平台服务上执行这一条' : '仅查看账号不能执行'"
+              @click.stop="runApi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('api', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('api', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('api', c)">删除</button></td></tr>
       </table>
-      <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例
-        <button class="chip" @click="clearFilters('api')">清除筛选</button>
+      <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例，可能是搜索/模块筛选太严
+        <button class="chip" @click="clearFilters('api')">一键清除全部筛选</button>
         <button class="chip" :disabled="!canWrite" @click="newApi">＋ 新建用例</button></div>
       <div class="pager" v-if="pagedApi.total">
         <span class="mut">共 {{ pagedApi.total }} 条 · 第 {{ pagedApi.cur }} / {{ pagedApi.totalPages }} 页</span>
@@ -2552,45 +3234,51 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <div>
           <div class="form">
-            <div class="field"><label>模块</label>
+            <div class="field"><label>模块 *</label>
               <ComboBox v-model="editingApi.fields.feature" :options="allFeatures" noun="模块"
-                :disabled="!canWrite" placeholder="搜索模块"
-                @input="onFeatureInput" /></div>
+                :disabled="!canWrite" placeholder="选已有模块，或输入新名新建模块"
+                @input="onFeatureInput" />
+              <div class="fielderror" v-if="fieldError('api.feature')">{{ fieldError('api.feature') }}</div></div>
             <div class="field"><label>场景</label>
               <ComboBox v-model="editingApi.fields.story" :options="allStories" noun="场景"
-                :disabled="!canWrite" placeholder="搜索场景" /></div>
-            <div class="field"><label>用例名称</label><input v-model="editingApi.fields.title">
-              <div class="help">一句话说清测什么</div></div>
+                :disabled="!canWrite" placeholder="选已有场景，或输入新名新建场景" /></div>
+            <div class="field"><label>用例名称 *</label><input v-model="editingApi.fields.title">
+              <div class="help">一句话说清测什么</div>
+              <div class="fielderror" v-if="fieldError('api.title')">{{ fieldError('api.title') }}</div></div>
             <div class="field"><label>用例编号</label>
               <input class="mono" :value="editingApi.id ? editingApi.fields.id : (apiIdPreview || '选模块后显示')"
                 readonly tabindex="-1" aria-readonly="true">
               <div class="help">选模块后显示编号，如 login_0009；删掉的编号不会再用</div></div>
-            <div class="field" v-if="!editingApi.id"><label>模块英文名（编号前缀，可改）</label>
+            <div class="field" v-if="!editingApi.id"><label>模块英文名（编号前缀，可改）{{ isNewModule(editingApi.fields.feature) ? ' *' : '' }}</label>
               <input class="mono" v-model="moduleEn" placeholder="如 login / order">
-              <div class="help">编号前缀，如填 order 生成 order_0001</div></div>
-            <div class="field"><label>执行顺序</label>
+              <div class="help">{{ isNewModule(editingApi.fields.feature)
+                ? '新模块必填：编号前缀，如填 order 生成 order_0001' : '编号前缀，如填 order 生成 order_0001' }}</div>
+              <div class="fielderror" v-if="fieldError('api.module_en')">{{ fieldError('api.module_en') }}</div></div>
+            <div class="field"><label>执行顺序（默认 1，数字小先跑）</label>
               <input type="number" v-model.number="editingApi.fields.order"></div>
-            <div class="field"><label>是否启用</label>
+            <div class="field"><label>是否启用（默认启用）</label>
               <select v-model="editingApi.fields.is_true"><option :value="true">启用</option>
                 <option :value="false">停用</option></select></div>
           </div>
         </div>
         <div>
           <div class="form">
-            <div class="field"><label>请求方式</label>
+            <div class="field"><label>请求方式（默认 get）</label>
               <select v-model="editingApi.fields.method"><option>get</option><option>post</option>
                 <option>put</option><option>delete</option><option>patch</option></select></div>
-            <div class="field"><label>接口地址
+            <div class="field"><label>接口地址 *
               <button class="varbtn" type="button"
                 @click="openVarPicker(n => editingApi!.fields.path += '{{' + n + '}}')">插入变量</button></label>
               <input class="mono" v-model="editingApi.fields.path" list="api-path-suggest" placeholder="点选已有地址或手写，如 /auth/login">
-              <div class="help">相对地址即可，前面自动拼环境地址</div></div>
-            <div class="field"><label>失败重试次数</label>
+              <div class="help">相对地址即可，前面自动拼环境地址</div>
+              <div class="fielderror" v-if="fieldError('api.path')">{{ fieldError('api.path') }}</div></div>
+            <div class="field"><label>失败重试次数（默认 0）</label>
               <input type="number" v-model.number="editingApi.fields.reruns">
               <PickChips :options="[{label:'不重试',value:0},{label:'重试 1 次',value:1},{label:'重试 3 次',value:3}]"
                 @pick="(v: any) => editingApi!.fields.reruns = v" />
-              <div class="help">失败后重试次数，0 不重试</div></div>
-            <div class="field"><label>走模拟服务（Mock）</label>
+              <div class="help">失败后重试次数，0 不重试</div>
+              <div class="fielderror" v-if="fieldError('api.reruns')">{{ fieldError('api.reruns') }}</div></div>
+            <div class="field"><label>走模拟服务（Mock，默认否）</label>
               <select v-model="editingApi.fields.is_mock"><option :value="true">是（走环境里配的模拟地址）</option>
                 <option :value="false">否</option></select></div>
           </div>
@@ -2605,7 +3293,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                     @click="openVarPicker(n => row.value = (row.value || '') + '{{' + n + '}}')">插入变量</button></label>
                   <input class="mono" v-model="row.value">
                   <PickChips :options="KV_VALUE_PICKS[grp[0]]" @pick="(v: any) => row.value = v" /></div>
-                <button class="xbtn" @click="easy[grp[0]].splice(i, 1)">×</button>
+                <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy[grp[0]].splice(i, 1)">×</button>
               </div>
               <button class="addrow" @click="easy[grp[0]].push({ key: '', value: '' })">＋ 加一行</button>
             </div>
@@ -2614,7 +3302,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 placeholder='{"name": "测试仓库"}'></textarea>
               <PickChips :options="JSON_BODY_PICKS"
                 @pick="(v: any) => editingApi!.fields.json = v" />
-              <div class="help">填 JSON 对象；与表单参数二选一常用</div></div>
+              <div class="help">填 JSON 对象；与表单参数二选一常用</div>
+              <div class="fielderror" v-if="fieldError('api.json')">{{ fieldError('api.json') }}</div></div>
             <div class="sect" style="margin-top:16px">文件上传（可选多行）</div>
             <div class="kvrow files" v-for="(row, i) in easy.files" :key="i">
               <div><label>字段名</label><input class="mono" v-model="row.field" placeholder="file">
@@ -2622,7 +3311,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div><label>文件名（可空）</label><input class="mono" v-model="row.filename"></div>
               <div><label>服务器本地路径</label><input class="mono" v-model="row.path">
                 <PickChips :options="['/data/upload/demo.xlsx']" @pick="(v: any) => row.path = v" /></div>
-              <button class="xbtn" @click="easy.files.splice(i, 1)">×</button>
+              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.files.splice(i, 1)">×</button>
             </div>
             <button class="addrow" @click="easy.files.push({ field: '', filename: '', path: '' })">＋ 加一个文件</button>
           </template>
@@ -2637,11 +3326,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div>
           <template v-if="!advancedMode">
             <div class="sect" style="margin-top:8px">检查结果对不对（选一种检查，填上应该是什么；可加多条）
-              <span class="mut" style="font-weight:400">套用组合：</span>
+              <span class="mut" style="font-weight:400">套用检查点组合：</span>
               <button class="chip" v-for="t in assertionTemplates.filter(x => (x.kind || 'api') === 'api')" :key="t.id"
                 :class="{ on: appliedAssertionId === t.id }"
                 @click="applyAssertionTemplate(t)">{{ t.name }}</button>
-              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">组合库暂无接口组合</span></div>
+              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">组合库暂无接口检查点组合</span></div>
             <p class="mut">套用现成的检查会加到下面，不覆盖已有的；加完改成这条用例的值就行。</p>
             <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
               <div><label>检查什么</label>
@@ -2655,7 +3344,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   @pick="(v: any) => row[param.key] = v" /></div>
               <button class="chip" title="复制这一行再改参数"
                 @click="easy.assertions.splice(i + 1, 0, JSON.parse(JSON.stringify(row)))">复制</button>
-              <button class="xbtn" @click="easy.assertions.splice(i, 1)">×</button>
+              <button class="xbtn" title="删掉这一条检查" aria-label="删掉这一条检查"
+                @click="easy.assertions.splice(i, 1)">×</button>
+              <p class="mut" style="grid-column:1/-1;margin:0">{{ assertSentence('api', row) }}</p>
+              <p class="mut" v-if="assertTypeNote(row.type)" style="grid-column:1/-1">{{ assertTypeNote(row.type) }}</p>
             </div>
             <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 再加一条检查</button>
             <div class="sect" style="margin-top:16px">查数据库检查（可选，不选库就用默认库）</div>
@@ -2674,13 +3366,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div><label>期望包含</label><input class="mono" v-model="row.expected">
                 <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'expected' })"
                   @pick="(v: any) => row.expected = v" /></div>
-              <button class="xbtn" @click="easy.sql_assertions.splice(i, 1)">×</button>
+              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.sql_assertions.splice(i, 1)">×</button>
             </div>
             <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 再加一条查库检查</button>
             <div class="toolbar" style="margin-top:12px">
-              <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
-              <input v-model="comboSaveName" placeholder="组合名称，如 登录成功断言" style="max-width:220px">
-              <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('api')">存为组合</button>
+              <span class="mut">这组检查点以后还要用？存进组合库（可选）：</span>
+              <input v-model="comboSaveName" placeholder="组合名称，如 登录成功检查" style="max-width:220px">
+              <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('api')">存为检查点组合</button>
             </div>
             <div class="sect" style="margin-top:16px">保存变量给后面用（可选，可加多条）</div>
             <p class="mut">比如登录后保存 token，后面的用例就能用它。</p>
@@ -2692,11 +3384,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <div><label>保存成什么名字</label><input class="mono" v-model="row.name" placeholder="如 token">
                   <PickChips :options="['token', 'id', 'sn', 'ck_id', 'code']"
                     @pick="(v: any) => row.name = v" /></div>
-                <button class="xbtn" @click="easy.extracts.splice(i, 1)">×</button>
+                <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.extracts.splice(i, 1)">×</button>
               </div>
               <div class="field"><label>{{ extractMeta(row.type).title }}</label>
                 <input class="mono" v-model="row.expression" :placeholder="extractMeta(row.type).ph">
-                <PickChips :options="extractPicks(row.type)" @pick="(v: any) => row.expression = v" /></div>
+                <PickChips :options="extractPicks(row.type)" @pick="(v: any) => row.expression = v" />
+                <div class="help">{{ extractPathNote(row) }}</div></div>
               <div class="kvrow" v-if="row.type === 'sql'" style="margin-top:8px">
                 <div><label>数据源</label>
                 <select v-model="row.datasource">
@@ -2726,7 +3419,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn" :disabled="!canWrite" @click="saveApi">保存</button>
+          <button class="btn" :disabled="!canWrite || isBusy('saveApi')"
+            :title="isBusy('saveApi') ? '保存中…' : '保存接口用例'" :aria-busy="isBusy('saveApi')"
+            @click="saveApi">保存</button>
           <button class="btn ghost" @click="editingApi = null">取消</button>
           <span class="sp" style="flex:1"></span>
           <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
@@ -2734,7 +3429,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <p class="mut" style="margin-top:6px">保存时后台把多行填写组装回 Excel 原 22 列格式；试运行执行当前表单（不保存、只跑一次）。函数调用/OCR 说明见填写说明页。</p>
         <div v-if="debugResult" style="margin-top:12px">
           <div class="sect">试运行结果
-            <span class="tag" :class="debugResult.status === 'passed' ? 'ok' : 'bad'">{{ debugResult.status }}</span>
+            <span class="tag" :class="debugResult.status === 'passed' ? 'ok' : 'bad'">{{ statusLabel(debugResult.status) }}</span>
             <span class="mut" v-if="debugResult.status_code">HTTP {{ debugResult.status_code }} · {{ debugResult.duration_ms }} ms</span></div>
           <p class="mut" v-for="(f, i) in debugResult.failures" :key="i" style="color:var(--bad)">断言失败：{{ f }}</p>
           <div v-if="debugResult.extracted && Object.keys(debugResult.extracted).length">
@@ -2750,20 +3445,25 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'ui'">
       <div class="top"><h1>UI 用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="showImport = true">导入用例</button>
-        <button class="btn ghost" @click="filteredUi.length ? download(`/api/export/ui?project_id=${currentProjectId}`, 'ui_cases.xlsx') : (message = '当前筛选 0 条，先清空搜索再导出')">导出用例</button>
+        <button class="btn ghost" @click="openImport">导入用例</button>
+        <button class="btn ghost" title="导出当前项目全部 UI 用例（不受筛选影响），文件 ui_cases.xlsx"
+          @click="exportCases('ui')">导出全部用例</button>
         <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">下载用例模板</button>
         <button class="btn" @click="newUi">＋ 新建用例</button>
-        <div class="sub">步骤字段与 kdt-ui-auto-framework 的 Excel 12 列对应。勾选后选环境执行：Selenium headless Chrome 跑 33 个关键字，步骤级结果与失败截图在执行详情查看；服务端无 Chrome 时如实报错。</div></div>
+        <div class="sub">Excel 12 列，导出为当前项目全部（不受筛选影响）。执行在本地平台服务上用本机 Chrome 跑，步骤结果与失败截图在报告里看；本地无 Chrome 时如实报错。</div></div>
       <div class="toolbar">
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <button class="btn" :disabled="!selectedUi.length" @click="runUi(selectedUi)">▶ 执行选中（{{ selectedUi.length }}）</button>
-        <button class="btn ghost" @click="runUi()">▶ 全部执行</button>
+        <button class="btn" :disabled="!selectedUi.length || !canWrite || isBusy('runUi')"
+          :title="canWrite ? '在本地平台服务上用本机 Chrome 执行' : '仅查看账号不能执行'"
+          @click="runUi(selectedUi)">▶ 执行选中（{{ selectedUi.length }}）</button>
+        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
+          :title="canWrite ? '在本地平台服务上用本机 Chrome 执行全部' : '仅查看账号不能执行'"
+          @click="runUi()">▶ 全部执行</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','delete')">批量删除</button>
-        <span class="mut">login 关键字打开所选环境的 base_url；open 相对路径也拼 base_url。</span></div>
-      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空" @click="searchClear('ui')">×</button></span>
+        <span class="mut">登录关键字打开所选环境地址；打开页面填相对路径也会自动拼环境地址。列表拖拽行可重排并自动保存。</span></div>
+      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('ui')">×</button></span>
         <button class="chip" :class="{ on: !uiFeatureFilter }" @click="uiFeatureFilter = ''; uiStoryFilter = ''">全部模块</button>
         <button v-for="f in uiFeatures" :key="f" class="chip" :class="{ on: uiFeatureFilter === f }"
           @click="uiFeatureFilter = f; uiStoryFilter = ''">{{ f }}</button></div>
@@ -2771,36 +3471,51 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: !uiStoryFilter }" @click="uiStoryFilter = ''">全部场景</button>
         <button v-for="st in uiStories" :key="st" class="chip" :class="{ on: uiStoryFilter === st }"
           @click="uiStoryFilter = st">{{ st }}</button>
-        <span class="mut">Sheet：</span>
-        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
+        <span class="mut">页签：</span>
+        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部页签</button>
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格视图</button>
         <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
         <template v-if="caseView.ui === 'sheet'">
           <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button>
-          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui')" @click="saveSheet('ui')">保存（{{ sheetDirtyCount('ui') }} 处修改）</button>
+          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui') || isBusy('saveSheet:ui')"
+            :title="isBusy('saveSheet:ui') ? '保存中…' : '保存表格修改'" :aria-busy="isBusy('saveSheet:ui')"
+            @click="saveSheet('ui')">保存</button>
+          <span class="mut" v-if="sheetDirtyCount('ui')">{{ sheetDirtyCount('ui') }} 处未保存修改（黄色）</span>
           <button class="chip" v-if="sheetUndo?.kind === 'ui'" @click="undoSheet">撤销上次保存</button>
           <details class="colpick"><summary class="chip">显示列</summary>
             <div class="colpickbox">
               <label v-for="col in SHEET_COLS.ui" :key="col[0]">
                 <input type="checkbox" :checked="sheetCols.ui.includes(col[0])"
                   @change="toggleSheetCol('ui', col[0], ($event.target as HTMLInputElement).checked)">
-                {{ col[1] }} <span class="mono mut">{{ col[0] }}</span></label>
+                {{ col[1] }}</label>
             </div></details>
-          <span class="mut">按 Sheet 分组、一条用例多步；删步后步号自动重排，关键字只能下拉选。</span>
+          <span class="mut">按页签分组、一条用例多步；删步后步号自动重排，关键字只能下拉选。</span>
         </template>
       </div>
+      <div class="card guidecard" v-if="sheetNewModule?.kind === 'ui'">
+        <b>新模块「{{ sheetNewModule.feature }}」</b>
+        <p class="mut" style="margin:6px 0">这条用例编号 {{ sheetNewModule.caseUid }} 不变；新模块需要英文名，
+          以后在该模块新建用例时作编号前缀（如 warehouse 生成 warehouse_0001）。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input class="mono" v-model="sheetNewModule.module_en" placeholder="模块英文名，如 warehouse"
+            style="max-width:220px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel)">
+          <button class="btn" @click="confirmSheetNewModule">记住英文名</button>
+          <button class="chip" @click="sheetNewModule = null">稍后再填</button>
+          <button class="chip" @click="setCaseView('ui', 'list')">去列表新增用例</button>
+        </div>
+      </div>
       <div v-if="caseView.ui === 'sheet'" class="toolbar">
-        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部 Sheet</button>
+        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部页签</button>
         <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }"
           @click="sheetFilter = s">{{ s }}</button>
       </div>
       <div v-if="caseView.ui === 'sheet'" class="sheetwrap"
         @paste="sheetPaste('ui', $event)">
         <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
-          <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]">{{ col[1] }}</th><th></th></tr>
-          <tr><td class="rn"></td><td v-for="col in visibleCols('ui')" :key="col[0]" class="mono mut">{{ col[0] }}</td><td></td></tr>
+          <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]"
+            :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th><th></th></tr>
           <template v-for="c in filteredUi" :key="c.id">
             <tr class="casehead">
               <td class="rn"><button class="chip" @click="sheetCollapsed[c.id] = !sheetCollapsed[c.id]">
@@ -2812,7 +3527,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <tr v-if="!sheetCollapsed[c.id]" v-for="(step, si) in uiSheetSteps(c)" :key="step.id">
               <td class="rn">{{ si + 3 }}</td>
               <td v-for="col in visibleCols('ui')" :key="col[0]"
-                :class="{ dirty: sheetKey('ui', c.id, col[0], step.id) in sheetEdits || sheetKey('ui', c.id, col[0]) in sheetEdits,
+                :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title',
+                          dirty: sheetKey('ui', c.id, col[0], step.id) in sheetEdits || sheetKey('ui', c.id, col[0]) in sheetEdits,
                           bad: sheetErrors[sheetKey('ui', c.id, col[0])],
                           sel: sheetCell?.kind === 'ui' && sheetCell.caseId === c.id && sheetCell.field === col[0] && sheetCell.stepId === step.id,
                           complex: !col[2] }"
@@ -2831,7 +3547,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   <select v-else-if="['by','is_true'].includes(col[0])" v-model="sheetEditValue"
                     @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)">
                     <option v-for="o in (col[0] === 'by' ? ['xpath','css selector','id','name','class name','tag name','link text','partial link text'] : [true, false])"
-                      :key="String(o)" :value="o">{{ col[0] === 'by' ? o : (o ? '是' : '否') }}</option></select>
+                      :key="String(o)" :value="o">{{ col[0] === 'by' ? byLabel(String(o)) : (o ? '是' : '否') }}</option></select>
                   <input v-else v-model="sheetEditValue" autofocus
                     @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetCommit('ui', c, col, step)"
                     @keyup.esc="sheetEditing = ''">
@@ -2854,28 +3570,36 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }}</option></select>
                 <select v-else-if="col[0] === 'by'" v-model="sheetDraft.ui.step.by">
                   <option value="">不填</option>
-                  <option v-for="o in ['xpath','css selector','id','name']" :key="o" :value="o">{{ o }}</option></select>
+                  <option v-for="o in ['xpath','css selector','id','name']" :key="o" :value="o">{{ byLabel(o) }}</option></select>
                 <select v-else-if="col[0] === 'is_true'" v-model="sheetDraft.ui.fields.is_true">
                   <option :value="true">是</option><option :value="false">否</option></select>
                 <input v-else-if="['feature','story','title'].includes(col[0])" v-model="sheetDraft.ui.fields[col[0]]"
                   :list="col[0] === 'feature' ? 'ui-feature-list' : undefined"
-                  :placeholder="col[0] === 'feature' ? '选/填模块' : col[1]"
+                  :placeholder="col[0] === 'feature' ? '选已有模块，或输入新名新建' : col[1]"
                   @input="col[0] === 'feature' && onDraftFeature('ui')" @change="col[0] === 'feature' && refreshDraftPreview('ui')">
                 <input v-else v-model="sheetDraft.ui.step[col[0]]" :placeholder="col[1]">
               </td>
-              <td><button class="chip" @click="sheetDraft.ui = null">取消</button></td></tr>
+              <td><button class="chip" @click="cancelSheetDraft('ui')">取消</button></td></tr>
             <tr><td class="rn"></td><td :colspan="visibleCols('ui').length + 1">
-              <button class="btn" @click="saveSheetDraft('ui')">保存</button>
-              <span class="mut">编号 {{ sheetDraft.ui.preview || '选模块后生成' }}</span></td></tr>
+              <button class="btn" :disabled="isBusy('saveDraft:ui')" @click="saveSheetDraft('ui')">保存</button>
+              <span class="mut">编号 {{ sheetDraft.ui.preview || '选模块后生成' }}</span>
+              <template v-if="isNewModule(sheetDraft.ui.fields.feature)">
+                <span class="mut">新模块需英文名（编号前缀）：</span>
+                <input class="mono" v-model="sheetDraft.ui.module_en" placeholder="如 warehouse"
+                  style="max-width:180px" @input="onDraftFeature('ui')">
+              </template></td></tr>
           </template>
         </table>
         <datalist id="ui-feature-list"><option v-for="f in uiFeatures" :key="f" :value="f"></option></datalist>
-        <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">没有符合条件的 UI 用例</div></div>
+        <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">
+          没有符合条件的 UI 用例，可能是搜索/模块/场景/页签筛选太严
+          <button class="chip" @click="clearFilters('ui')">一键清除全部筛选</button>
+          <button class="chip" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button></div></div>
         <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'ui'" class="hintcard"
           :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
           @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
-          <button class="xbtn" style="float:right" @click="sheetHintClose">×</button>
-          <b>{{ sheetHintCell.header }}</b> <span class="mono mut">{{ sheetHintCell.field }}</span>
+          <button class="xbtn" style="float:right" title="关闭提示" aria-label="关闭提示" @click="sheetHintClose">×</button>
+          <b>{{ sheetHintCell.header }}</b>
           <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 编号不可改' }}</p>
           <p>{{ guideEntry('ui', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
           <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetHintCell.field)?.example || '—' }}</span></p>
@@ -2891,8 +3615,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </div>
         </aside>
       </div>
-      <div v-if="caseView.ui === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th></th><th>ID</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
+      <div v-if="caseView.ui === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table class="listtable">
+        <tr><th></th><th>编号</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
         <tr v-for="c in pagedUi.rows" :key="c.id" class="clickable dragrow"
           :data-drag-id="c.id"
           :class="{ dragging: dragState?.kind === 'ui' && dragState.id === c.id,
@@ -2905,13 +3629,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mut">{{ c.fields.feature }}</td><td class="mut">{{ c.fields.story }}</td>
           <td class="mut">{{ c.steps.length }} 步</td>
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
-          <td style="white-space:nowrap"><button class="chip" @click.stop="runUi([c.id])">执行</button>
+          <td style="white-space:nowrap"><button class="chip" :disabled="!canWrite"
+              :title="canWrite ? '在本地平台服务上用本机 Chrome 执行这一条' : '仅查看账号不能执行'"
+              @click.stop="runUi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('ui', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('ui', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('ui', c)">删除</button></td></tr>
       </table>
-      <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例
-        <button class="chip" @click="clearFilters('ui')">清除筛选</button>
+      <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例，可能是搜索/模块/场景/页签筛选太严
+        <button class="chip" @click="clearFilters('ui')">一键清除全部筛选</button>
         <button class="chip" :disabled="!canWrite" @click="newUi">＋ 新建用例</button></div>
       <div class="pager" v-if="pagedUi.total">
         <span class="mut">共 {{ pagedUi.total }} 条 · 第 {{ pagedUi.cur }} / {{ pagedUi.totalPages }} 页</span>
@@ -2929,29 +3655,41 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'ui').length">暂无 UI 模板，可在列表「存模板」或去「数据-用例模板」建</span>
         </div>
         <div class="form">
-          <div class="field"><label>模块</label>
+          <div class="field"><label>模块 *</label>
             <ComboBox v-model="editingUi.fields.feature" :options="allFeatures" noun="模块"
-              :disabled="!canWrite" placeholder="搜索模块"
-              @input="onFeatureInput" /></div>
+              :disabled="!canWrite" placeholder="选已有模块，或输入新名新建模块"
+              @input="onFeatureInput" />
+            <div class="fielderror" v-if="fieldError('ui.feature')">{{ fieldError('ui.feature') }}</div></div>
           <div class="field"><label>场景</label>
             <ComboBox v-model="editingUi.fields.story" :options="allStories" noun="场景"
-              :disabled="!canWrite" placeholder="搜索场景" /></div>
-          <div class="field"><label>用例名称</label><input v-model="editingUi.fields.title"></div>
+              :disabled="!canWrite" placeholder="选已有场景，或输入新名新建场景" /></div>
+          <div class="field"><label>用例名称 *</label><input v-model="editingUi.fields.title">
+            <div class="fielderror" v-if="fieldError('ui.title')">{{ fieldError('ui.title') }}</div></div>
           <div class="field"><label>用例编号</label>
             <input class="mono" :value="editingUi.id ? editingUi.fields.id : (uiIdPreview || '选模块后显示')" readonly tabindex="-1" aria-readonly="true">
             <div class="help">选模块后显示编号，如 warehouse_0009；删掉的编号不会再用</div></div>
-          <div class="field" v-if="!editingUi.id"><label>模块英文名（编号前缀，可改）</label>
+          <div class="field" v-if="!editingUi.id"><label>模块英文名（编号前缀，可改）{{ isNewModule(editingUi.fields.feature) ? ' *' : '' }}</label>
             <input class="mono" v-model="moduleEn" placeholder="如 warehouse">
-            <div class="help">编号前缀，如填 warehouse 生成 warehouse_0001</div></div>
-          <div class="field"><label>Sheet</label>
-            <ComboBox v-model="editingUi.sheet" :options="sheets" noun="Sheet"
-              :disabled="!canWrite" placeholder="搜索 Sheet" /></div>
-          <div class="field"><label>是否启用</label>
+            <div class="help">{{ isNewModule(editingUi.fields.feature)
+              ? '新模块必填：编号前缀，如填 warehouse 生成 warehouse_0001' : '编号前缀，如填 warehouse 生成 warehouse_0001' }}</div>
+            <div class="fielderror" v-if="fieldError('ui.module_en')">{{ fieldError('ui.module_en') }}</div></div>
+          <div class="field"><label>页签（默认 Sheet1）</label>
+            <ComboBox v-model="editingUi.sheet" :options="sheets" noun="页签"
+              :disabled="!canWrite" placeholder="选已有页签，或输入新名新建" /></div>
+          <div class="field"><label>是否启用（默认启用）</label>
             <select v-model="editingUi.fields.is_true"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
         </div>
         <div>
-          <p class="mut" style="margin-bottom:10px">关键字下拉带中文说明；选完只露这步要填的项。业务关键字执行/导出时展开为原始步骤。</p>
+          <p class="mut" style="margin-bottom:10px">每一步就是一个动作（关键字）：打开、输入、点击、看到。下拉带中文说明，选完只露这步要填的项；找元素先填看到的文字，xpath 在高级区。业务关键字执行/导出时展开为原始步骤。</p>
+          <div class="card guidecard" style="margin-bottom:10px">
+            <b>这条用例一句话预览</b>
+            <p style="margin:6px 0;line-height:1.7">{{ uiStepsPreview(editingUi.steps) }}</p>
+            <p class="mut" style="margin:0">想把页面上的单号/编号存下来下一步用：
+              <button class="chip" :disabled="!canWrite" @click="addUiExtractStep('text')">＋ 把页面文字存成变量（extract_text）</button>
+              <button class="chip" :disabled="!canWrite" @click="addUiExtractStep('attr')">＋ 把元素属性存成变量（get_attribute）</button>
+              存好后后面步骤填 {{ varLabel('变量名') }} 就能用。</p>
+          </div>
           <div v-for="(s, i) in editingUi.steps" :key="i" class="extractrow">
             <div class="kvrow assert">
               <div><label>第 {{ i + 1 }} 步 · 步骤名称</label><input v-model="s.fields.step_name" list="step-name-suggest"></div>
@@ -2959,19 +3697,24 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <select v-model="s.fields.keyword">
                   <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option>
                 </select></div>
-              <button class="xbtn" @click="editingUi.steps.splice(i, 1)">×</button>
+              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="editingUi.steps.splice(i, 1)">×</button>
             </div>
+            <p class="mut" style="margin:6px 0 0">这一步：{{ uiStepSentence(s.fields) }}</p>
             <div class="form" style="margin-top:8px">
               <LocatorTpl v-if="stepNeeds(s.fields.keyword).by" :target="s.fields" />
-              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>定位方式</label>
-                <select v-model="s.fields.by"><option value="">— 请选择 —</option>
-                  <option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
-                <div class="help">{{ locatorGuide(s.fields.by).help }}</div></div>
-              <div class="field" v-if="stepNeeds(s.fields.keyword).value">
-                <label>{{ stepLocatorTitle(s.fields.keyword) }}</label>
-                <input class="mono" v-model="s.fields.value"
-                  :placeholder="'例：' + locatorGuide(s.fields.by).example">
-                <div class="help">与定位方式配对，支持双花括号变量名引用提取变量</div></div>
+              <details class="advanced full" v-if="stepNeeds(s.fields.keyword).by">
+                <summary>高级：技术定位写法（xpath / CSS，一般不用改）{{ s.fields.by ? ' · 当前 ' + byLabel(s.fields.by) : '' }}</summary>
+                <div class="form" style="margin-top:8px">
+                <div class="field"><label>定位方式</label>
+                  <select v-model="s.fields.by"><option value="">— 请选择 —</option>
+                    <option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
+                  <div class="help">{{ locatorGuide(s.fields.by).help }}</div></div>
+                <div class="field" v-if="stepNeeds(s.fields.keyword).value">
+                  <label>{{ stepLocatorTitle(s.fields.keyword) }}</label>
+                  <input class="mono" v-model="s.fields.value"
+                    :placeholder="'例：' + locatorGuide(s.fields.by).example">
+                  <div class="help">与定位方式配对，支持双花括号变量名引用提取变量</div></div>
+                </div></details>
               <div class="field" v-if="stepNeeds(s.fields.keyword).data">
                 <label>{{ stepDataGuide(s.fields.keyword).title }}
                 <button class="varbtn" type="button"
@@ -2987,7 +3730,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <p class="mut" v-if="stepUnusedNote(s.fields.keyword)">{{ stepUnusedNote(s.fields.keyword) }}</p>
             </div>
           </div>
-          <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
+          <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: '', value: '', data: '', index: null } })">＋ 加一步</button>
         </div>
         <div>
           <div class="sect">检查页面对不对（选一种检查，填上应该是什么）</div>
@@ -3001,13 +3744,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <input class="mono" v-model="uiAssertDraft[param.key]" :placeholder="param.placeholder || ''">
               <PickChips :options="assertParamPicks('ui', uiAssertDraft.type, param)"
                 @pick="(v: any) => uiAssertDraft[param.key] = v" /></div>
-            <button class="btn" :disabled="!canWrite" @click="addUiAssertStep">加断言步</button>
+            <button class="btn" :disabled="!canWrite" @click="addUiAssertStep">加检查点</button>
           </div>
-          <div class="toolbar" style="margin-top:14px"><span class="mut">或套用 UI 多重断言组合（断言步加到末尾，再微调）：</span>
+          <p class="mut" style="margin:6px 0 0">{{ assertSentence('ui', uiAssertDraft) }}。断言就是检查点：页面上能看到什么、网址里有什么，写成一句话核对。</p>
+          <div class="toolbar" style="margin-top:14px"><span class="mut">或套用现成的检查点组合（加到步骤末尾，再微调）：</span>
             <button class="chip" v-for="t in assertionTemplates.filter(x => x.kind === 'ui')" :key="t.id"
               :class="{ on: appliedAssertionId === t.id }"
               @click="applyUiAssertionTemplate(t)">{{ t.name }}</button>
-            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 多重断言组合，在下面配好后存为组合</span></div>
+            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 检查点组合，在下面配好后存为组合</span></div>
           <div class="sect" style="margin-top:16px">已加的检查（逐条改删）</div>
           <div class="kvrow assert" v-for="(s, i) in uiAssertSteps()" :key="i">
             <div><label>检查什么（第 {{ s.fields.step_num }} 步）</label>
@@ -3021,14 +3765,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 @input="setUiStepParam(s, param.key, ($event.target as HTMLInputElement).value)">
               <PickChips :options="assertParamPicks('ui', s.fields.keyword, param)"
                 @pick="(v: any) => setUiStepParam(s, param.key, v)" /></div>
-            <button class="xbtn" title="删掉这条断言步" @click="removeUiStep(s)">×</button>
+            <button class="xbtn" title="删掉这条检查点" @click="removeUiStep(s)">×</button>
+            <p class="mut" style="grid-column:1/-1;margin:0">{{ assertSentence('ui', { type: s.fields.keyword, value: s.fields.data }) }}</p>
           </div>
           <p class="mut" v-if="!uiAssertSteps().length">
             还没有检查，上面选一种加一条就行。</p>
           <div class="toolbar" style="margin-top:12px">
-            <span class="mut">这组断言以后还要用？存进组合库（可选）：</span>
-            <input v-model="comboSaveName" placeholder="组合名称，如 保存成功断言" style="max-width:220px">
-            <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('ui')">存为组合</button>
+            <span class="mut">这组检查点以后还要用？存进组合库（可选）：</span>
+            <input v-model="comboSaveName" placeholder="组合名称，如 保存成功检查" style="max-width:220px">
+            <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('ui')">存为检查点组合</button>
           </div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
@@ -3037,15 +3782,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             :class="varPool[name] ? 'has' : 'missing'" :title="varChipTitle(name)">{{ varLabel(name) }}</span>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn" :disabled="!canWrite" @click="saveUi">保存</button>
+          <button class="btn" :disabled="!canWrite || isBusy('saveUi')"
+            :title="isBusy('saveUi') ? '保存中…' : '保存 UI 用例'" :aria-busy="isBusy('saveUi')"
+            @click="saveUi">保存</button>
           <button class="btn ghost" @click="editingUi = null">取消</button></div>
       </div>
     </section>
 
     <section v-if="page === 'run'">
       <div class="top"><h1>测试报告</h1><span class="sp"></span>
-        <button class="btn" @click="runApi()">▶ 接口全部执行</button>
-        <div class="sub">接口报告与 UI 报告分开看；点开一条看完整报告：通过率、用例明细、断言结果、失败原因、UI 截图、耗时与慢接口，可导出 HTML 报告。</div></div>
+        <button class="btn" :disabled="!canWrite || isBusy('runApi')"
+          :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
+          @click="runApi()">▶ 接口全部执行</button>
+        <div class="sub">这里只显示本地真实执行生成的报告，没有示例报告；还没跑过时列表为空。接口/UI 分开看，点开看通过率、明细、断言、失败原因、截图与耗时。</div></div>
       <div style="display:flex;gap:8px;margin-bottom:12px">
         <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1">全部报告</button>
         <button class="chip" :class="{ on: reportKind === 'api' }" @click="reportKind = 'api'; runPage = 1">接口报告</button>
@@ -3062,10 +3811,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mono">{{ r.duration_ms === null || r.duration_ms === undefined ? '—' : r.duration_ms + ' ms' }}</td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td>
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
-          <td><button class="iconbtn" title="看报告" aria-label="看报告" @click.stop="openRun(r)">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg></button></td></tr>
-      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告。去接口/UI用例页点「运行」或套件页点「运行套件」，跑完报告会出现在这里
-        <button class="chip" @click="page = 'api'">去执行接口用例</button></div>
+          <td><button class="iconbtn wide" title="看报告" aria-label="看报告" @click.stop="openRun(r)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg><span>看报告</span></button></td></tr>
+      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告（真实执行后才有，不放示例）。Allure 是另一种报告样式（图表更全），要先跑出报告、点开报告后才能生成/导出，现在还没有可生成的。去用例页点「执行」或套件页点「执行」，跑完报告会出现在这里
+        <button class="chip" v-if="reportKind !== 'all'" @click="reportKind = 'all'; runPage = 1">一键清除类型筛选</button>
+        <button class="chip" @click="goPage('api')">去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
         <span class="mut">共 {{ pagedRuns.total }} 条 · 第 {{ pagedRuns.cur }} / {{ pagedRuns.totalPages }} 页</span>
         <button class="chip" :disabled="pagedRuns.cur <= 1" @click="runPage = pagedRuns.cur - 1">上一页</button>
@@ -3077,19 +3827,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <h3>{{ currentRun.kind === 'ui' ? 'UI' : '接口' }}执行 #{{ currentRun.id }} 报告
           <span class="mut">· {{ currentRun.env_name }} 环境</span>
           <span style="float:right;display:inline-flex;gap:8px;align-items:center">
-            <button class="iconbtn" title="导出离线 Allure 单文件 HTML，双击即可打开"
+            <button class="iconbtn wide" title="导出离线 Allure 单文件 HTML，双击即可打开"
               aria-label="导出离线 Allure 单文件 HTML"
               @click="download(`/api/reports/${currentRun.id}/allure-offline.html`, `run_${currentRun.id}_allure_offline.html`)">
-              <svg viewBox="0 0 24 24"><path :d="ICONS.download" /></svg></button>
+              <svg viewBox="0 0 24 24"><path :d="ICONS.download" /></svg><span>导出离线报告</span></button>
             <button class="btn ghost" @click="download(`/api/runs/${currentRun.id}/report.html?masked=1`, `run_${currentRun.id}_report.html`)">导出 HTML 报告</button>
           </span></h3>
         <div class="sharebox">
           <div class="sect" style="margin:0">Allure 与分享</div>
+          <p class="mut" style="margin:6px 0 0">Allure 是另一种报告样式，内容和上面同一份执行结果；生成后可下载离线文件发给别人看。分享链接免登录只看这一份脱敏报告。</p>
           <p class="mut" style="margin:6px 0 10px">{{ currentRun.allure?.message || 'Allure 状态未知' }}</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="chip" :disabled="!canWrite || allureBusy" @click="generateAllure">生成 Allure 报告</button>
             <button class="chip" @click="download(`/api/reports/${currentRun.id}/allure-results.zip`, `run_${currentRun.id}_allure-results.zip`)">下载 allure-results</button>
-            <span class="mut">分享链接有效期</span>
+            <span class="mut">分享链接有效期（默认 7 天）</span>
             <select class="envsel" v-model="shareDays">
               <option :value="1">1 天</option><option :value="7">7 天</option>
               <option :value="30">30 天</option><option :value="null">永不过期</option></select>
@@ -3121,7 +3872,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <template v-for="(x, i) in currentRun.results" :key="i">
           <tr class="clickable" @click="expandedResult = expandedResult === i ? null : i">
             <td>{{ x.title }}<span class="mut mono"> · {{ x.case_uid }}</span></td>
-            <td><span class="tag" :class="x.status === 'passed' ? 'ok' : x.status === 'skipped' ? 'warn' : 'bad'">{{ x.status }}</span></td>
+            <td><span class="tag" :class="x.status === 'passed' ? 'ok' : x.status === 'skipped' ? 'warn' : 'bad'">{{ statusLabel(x.status) }}</span></td>
             <td class="mono">{{ x.duration_ms }} ms</td>
             <td class="mut">{{ expandedResult === i ? '收起' : '详情' }}</td></tr>
           <tr v-if="expandedResult === i"><td colspan="4">
@@ -3130,7 +3881,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <template v-for="(st, j) in x.steps" :key="j">
               <tr><td>{{ st.step_num }}</td><td>{{ st.step_name }}</td>
                 <td class="mono">{{ st.keyword }}</td>
-                <td><span class="tag" :class="st.status === 'passed' ? 'ok' : st.status === 'skipped' ? 'warn' : 'bad'">{{ st.status }}</span></td>
+                <td><span class="tag" :class="st.status === 'passed' ? 'ok' : st.status === 'skipped' ? 'warn' : 'bad'">{{ statusLabel(st.status) }}</span></td>
                 <td class="mono">{{ st.duration_ms }} ms</td><td>{{ st.detail }}</td></tr>
               <tr v-if="st.screenshot_url"><td colspan="6">
                 <img class="shotimg" :src="shotUrl(st.screenshot_url)" alt="步骤截图">
@@ -3141,7 +3892,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <b>失败原因</b><div>{{ x.failure_reason }}</div></div>
             <div v-if="x.assertions?.length" style="margin-bottom:10px"><b>断言结果</b>
               <div v-for="(a, k) in x.assertions" :key="k">
-                <span class="tag" :class="a.status === 'passed' ? 'ok' : a.status === 'skipped' ? 'warn' : 'bad'">{{ a.status }}</span>
+                <span class="tag" :class="a.status === 'passed' ? 'ok' : a.status === 'skipped' ? 'warn' : 'bad'">{{ statusLabel(a.status) }}</span>
                 {{ a.name }}：{{ a.detail }}</div></div>
             <img v-if="x.screenshot_url" class="shotimg" :src="shotUrl(x.screenshot_url)" alt="失败截图">
             <div class="mut" v-if="x.screenshot_url">失败截图 · {{ x.screenshot }}</div>
@@ -3200,24 +3951,24 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="rowactions" @click.stop>
                 <button class="chip" title="测试连接" @click="testDs(d)">测试</button>
                 <button class="chip" :disabled="!canWrite" @click="editDs(e, d, j)">编辑</button>
-                <button class="chip dangerchip" :disabled="!canWrite" @click="deleteDs(d)">删除</button>
+                <button class="chip dangerchip" :disabled="!canWrite" @click="deleteDs(d, e)">删除</button>
               </div>
             </div>
             <div class="c2form envform-active" v-if="dsEdit && dsFormFor(e, d)">
             <div class="sect formtitle">{{ dsEdit.id ? '正在编辑：' + e.name + ' 环境 · 第 ' + (dsEdit._index + 1) + ' 个数据源「' + (dsEdit._origName || dsEdit.name) + '」' : '正在新增：' + e.name + ' 环境的第 ' + ((e.datasources || []).length + 1) + ' 个数据源' }}</div>
             <div class="form">
-              <div class="field"><label>数据源名称（用例里按此名选）</label><input v-model="dsEdit.name" placeholder="订单库">
+              <div class="field"><label>数据源名称 *（用例里按此名选）</label><input v-model="dsEdit.name" placeholder="订单库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => { dsEdit!.name = v; dsEdit!.purpose = v }" /></div>
               <div class="field"><label>用途（点选或自定义）</label><input v-model="dsEdit.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => dsEdit!.purpose = v" /></div>
-              <div class="field"><label>类型</label>
+              <div class="field"><label>类型（默认接口）</label>
                 <select v-model="dsEdit.db_type" @change="onDsTypeChange">
                   <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
-              <div class="field"><label>主机</label><input class="mono" v-model="dsEdit.host">
+              <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="dsEdit.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => dsEdit!.host = v" /></div>
-              <div class="field"><label>端口</label><input type="number" v-model.number="dsEdit.port"></div>
-              <div class="field"><label>{{ dsEdit.db_type === 'redis' ? 'DB 编号' : '库名' }}</label><input v-model="dsEdit.db_name"></div>
-              <div class="field"><label>用户名</label><input v-model="dsEdit.username"></div>
+              <div class="field"><label>端口 *（按类型默认）</label><input type="number" v-model.number="dsEdit.port"><div class="fielderror" v-if="fieldError('ds.port')">{{ fieldError('ds.port') }}</div></div>
+              <div class="field"><label>{{ dsEdit.db_type === 'redis' ? 'DB 编号（默认 0）' : '库名' }}</label><input v-model="dsEdit.db_name" :placeholder="dsEdit.db_type === 'redis' ? '如 0' : '如 warehouse_test'"></div>
+              <div class="field"><label>用户名</label><input v-model="dsEdit.username" placeholder="如 root"></div>
               <div class="field"><label>密码（****** 表示不修改）</label>
                 <input type="password" v-model="dsEdit.password"></div>
               <div class="field"><label>是否默认库（用例不选数据源时用它）</label>
@@ -3228,8 +3979,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   <option :value="false">不分片，单库单表</option>
                   <option :value="true">分片（数据源组）</option></select></div>
             </div>
-            <template v-if="dsEdit.shard_enabled">
-              <div class="sect" style="margin-top:14px">分片规则（数据源组）</div>
+            <details class="advanced" v-if="dsEdit.shard_enabled" open style="margin-top:14px">
+              <summary>高级：分片规则（数据源组，一般不用改）</summary>
               <div class="form">
                 <div class="field"><label>逻辑表名（SQL 里写这个名）</label><input class="mono" v-model="dsEdit.logical_name" placeholder="orders"></div>
                 <div class="field"><label>分片方式</label>
@@ -3248,9 +3999,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <div class="field"><label>预览：分片键值</label><input class="mono" v-model="dsEdit._previewKey" placeholder="如 1001">
                   <div class="help">{{ shardPreview(dsEdit, dsEdit._previewKey || '') }}</div></div>
               </div>
-            </template>
+            </details>
             <div style="margin-top:14px;display:flex;gap:8px">
-              <button class="btn" @click="saveDs">保存</button>
+              <button class="btn" :disabled="isBusy('saveDs')" :title="isBusy('saveDs') ? '保存中…' : '保存数据源'" @click="saveDs">保存</button>
               <button class="btn ghost" @click="dsEdit = null">取消</button></div>
             <p class="mut" style="margin-top:8px">删除被用例引用的数据源会被拦截并提示影响用例；改名后用例 SQL 前缀需同步。</p>
           </div>
@@ -3262,18 +4013,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="c2form envform-active" v-if="dsEdit && dsFormFor(e, d)">
             <div class="sect formtitle">{{ dsEdit.id ? '正在编辑：' + e.name + ' 环境 · 第 ' + (dsEdit._index + 1) + ' 个数据源「' + (dsEdit._origName || dsEdit.name) + '」' : '正在新增：' + e.name + ' 环境的第 ' + ((e.datasources || []).length + 1) + ' 个数据源' }}</div>
             <div class="form">
-              <div class="field"><label>数据源名称（用例里按此名选）</label><input v-model="dsEdit.name" placeholder="订单库">
+              <div class="field"><label>数据源名称 *（用例里按此名选）</label><input v-model="dsEdit.name" placeholder="订单库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => { dsEdit!.name = v; dsEdit!.purpose = v }" /></div>
               <div class="field"><label>用途（点选或自定义）</label><input v-model="dsEdit.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => dsEdit!.purpose = v" /></div>
               <div class="field"><label>类型</label>
                 <select v-model="dsEdit.db_type" @change="onDsTypeChange">
                   <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
-              <div class="field"><label>主机</label><input class="mono" v-model="dsEdit.host">
+              <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="dsEdit.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => dsEdit!.host = v" /></div>
-              <div class="field"><label>端口</label><input type="number" v-model.number="dsEdit.port"></div>
-              <div class="field"><label>{{ dsEdit.db_type === 'redis' ? 'DB 编号' : '库名' }}</label><input v-model="dsEdit.db_name"></div>
-              <div class="field"><label>用户名</label><input v-model="dsEdit.username"></div>
+              <div class="field"><label>端口 *（按类型默认）</label><input type="number" v-model.number="dsEdit.port"><div class="fielderror" v-if="fieldError('ds.port')">{{ fieldError('ds.port') }}</div></div>
+              <div class="field"><label>{{ dsEdit.db_type === 'redis' ? 'DB 编号（默认 0）' : '库名' }}</label><input v-model="dsEdit.db_name" :placeholder="dsEdit.db_type === 'redis' ? '如 0' : '如 warehouse_test'"></div>
+              <div class="field"><label>用户名</label><input v-model="dsEdit.username" placeholder="如 root"></div>
               <div class="field"><label>密码（****** 表示不修改）</label>
                 <input type="password" v-model="dsEdit.password"></div>
               <div class="field"><label>是否默认库（用例不选数据源时用它）</label>
@@ -3284,8 +4035,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   <option :value="false">不分片，单库单表</option>
                   <option :value="true">分片（数据源组）</option></select></div>
             </div>
-            <template v-if="dsEdit.shard_enabled">
-              <div class="sect" style="margin-top:14px">分片规则（数据源组）</div>
+            <details class="advanced" v-if="dsEdit.shard_enabled" open style="margin-top:14px">
+              <summary>高级：分片规则（数据源组，一般不用改）</summary>
               <div class="form">
                 <div class="field"><label>逻辑表名（SQL 里写这个名）</label><input class="mono" v-model="dsEdit.logical_name" placeholder="orders"></div>
                 <div class="field"><label>分片方式</label>
@@ -3304,9 +4055,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <div class="field"><label>预览：分片键值</label><input class="mono" v-model="dsEdit._previewKey" placeholder="如 1001">
                   <div class="help">{{ shardPreview(dsEdit, dsEdit._previewKey || '') }}</div></div>
               </div>
-            </template>
+            </details>
             <div style="margin-top:14px;display:flex;gap:8px">
-              <button class="btn" @click="saveDs">保存</button>
+              <button class="btn" :disabled="isBusy('saveDs')" :title="isBusy('saveDs') ? '保存中…' : '保存数据源'" @click="saveDs">保存</button>
               <button class="btn ghost" @click="dsEdit = null">取消</button></div>
             <p class="mut" style="margin-top:8px">删除被用例引用的数据源会被拦截并提示影响用例；改名后用例 SQL 前缀需同步。</p>
           </div>
@@ -3316,14 +4067,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="c2form envform-active" v-if="envEdit && envFormFor(e)">
           <div class="sect formtitle">{{ envEdit.id ? '正在编辑环境「' + (envEdit._origName || envEdit.name) + '」' : '正在新增环境' }} · 下方数据源逐行设置，点哪行改哪行</div>
           <div class="form">
-            <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test">
+            <div class="field"><label>环境名称 *</label><input v-model="envEdit.name" placeholder="如 test、staging">
+              <div class="fielderror" v-if="fieldError('env.name')">{{ fieldError('env.name') }}</div>
               <PickChips :options="['test', 'staging', 'prod', 'dev']" @pick="(v: any) => envEdit!.name = v" /></div>
-            <div class="field"><label>接口服务地址</label><input class="mono" v-model="envEdit.base_url">
+            <div class="field"><label>接口服务地址（base_url，被测系统地址）</label><input class="mono" v-model="envEdit.base_url" placeholder="如 https://staging.example.com">
+              <div class="help">用例只写 /login 这样的相对路径时，会自动拼到这个地址后面。</div>
               <PickChips :options="['http://127.0.0.1:5173', 'https://staging.example.com', 'https://example.com']"
-                @pick="(v: any) => envEdit!.base_url = v" /></div>
-            <div class="field"><label>模拟服务地址（点「内建」用平台自带）</label>
+                @pick="(v: any) => envEdit!.base_url = v" />
+              <div class="fielderror" v-if="fieldError('env.base_url')">{{ fieldError('env.base_url') }}</div></div>
+            <div class="field"><label>模拟服务地址（Mock 地址，点「内建」用平台自带）</label>
+              <div class="help">模拟服务就是假装成真实接口按规则返回，用来在真接口没好时先测。</div>
               <input class="mono" v-model="envEdit.mock_url" placeholder="点下方「内建」，或填模拟服务地址">
-              <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" /></div>
+              <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" />
+              <div class="fielderror" v-if="fieldError('env.mock_url')">{{ fieldError('env.mock_url') }}</div></div>
           </div>
           <div class="sect" style="margin-top:16px">数据源（可多个：主库/订单库/日志库…）</div>
           <div class="extractrow" :class="{ active: envEditActiveDs === di }"
@@ -3343,11 +4099,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>类型</label>
                 <select v-model="d.db_type" @change="d.port = DS_TYPES.find(t => t.value === d.db_type)?.port || d.port">
                   <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
-              <div class="field"><label>主机</label><input class="mono" v-model="d.host">
+              <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="d.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => d.host = v" /></div>
               <div class="field"><label>端口</label><input type="number" v-model.number="d.port"></div>
-              <div class="field"><label>{{ d.db_type === 'redis' ? '数据库编号' : '库名' }}</label><input v-model="d.db_name"></div>
-              <div class="field"><label>用户名</label><input v-model="d.username"></div>
+              <div class="field"><label>{{ d.db_type === 'redis' ? '数据库编号（默认 0）' : '库名' }}</label><input v-model="d.db_name" :placeholder="d.db_type === 'redis' ? '如 0' : '如 warehouse_test'"></div>
+              <div class="field"><label>用户名</label><input v-model="d.username" placeholder="如 root"></div>
               <div class="field"><label>密码（****** 表示不修改）</label><input type="password" v-model="d.password"></div>
               <div class="field"><label>默认库</label>
                 <div class="toolbar" style="margin:0">
@@ -3373,12 +4129,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>表名模板</label><input class="mono" v-model="d.table_template" placeholder="orders_{shard}"></div>
               <div class="field"><label>库名模板</label><input class="mono" v-model="d.db_template" placeholder="order_db_{shard}"></div>
             </div>
-            <button class="addrow" style="color:var(--bad)" @click="envEdit!.datasources.splice(di, 1)">删除这个数据源</button>
+            <button class="addrow" style="color:var(--bad)" @click="removeEnvDsRow(di)">删除这个数据源</button>
           </div>
           <button class="addrow" @click="envEdit!.datasources.push(blankDs(!envEdit!.datasources.length)); envEditActiveDs = envEdit!.datasources.length - 1">＋ 加数据源</button>
           <div style="margin-top:14px;display:flex;gap:8px">
-            <button class="btn" @click="saveEnvEdit">保存</button>
+            <button class="btn" :disabled="isBusy('saveEnv')" :title="isBusy('saveEnv') ? '保存中…' : '保存环境'" @click="saveEnvEdit">保存</button>
             <button class="btn ghost" @click="envEdit = null">取消</button></div>
+          <details class="advanced" style="margin-top:10px">
+            <summary>高级说明：请求头 / 字符集 / 连接池</summary>
+            <p class="mut" style="margin:6px 0">请求头（headers）在每条接口用例里填，如 Authorization；环境页不用填。字符集（charset）和连接池平台没开放设置，不用填、也改不了，连接不上先核对主机、端口、库名、账号。</p>
+          </details>
           <p class="mut" style="margin-top:8px">删除被套件/定时引用的环境会被拦截；删除被用例引用的数据源会被拦截。</p>
         </div>
       </div>
@@ -3388,14 +4148,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="c2form envform-active" v-if="envEdit && envFormFor(e)">
           <div class="sect formtitle">{{ envEdit.id ? '正在编辑环境「' + (envEdit._origName || envEdit.name) + '」' : '正在新增环境' }} · 下方数据源逐行设置，点哪行改哪行</div>
           <div class="form">
-            <div class="field"><label>环境名称</label><input v-model="envEdit.name" placeholder="test">
+            <div class="field"><label>环境名称 *</label><input v-model="envEdit.name" placeholder="如 test、staging">
+              <div class="fielderror" v-if="fieldError('env.name')">{{ fieldError('env.name') }}</div>
               <PickChips :options="['test', 'staging', 'prod', 'dev']" @pick="(v: any) => envEdit!.name = v" /></div>
-            <div class="field"><label>接口服务地址</label><input class="mono" v-model="envEdit.base_url">
+            <div class="field"><label>接口服务地址（base_url，被测系统地址）</label><input class="mono" v-model="envEdit.base_url" placeholder="如 https://staging.example.com">
+              <div class="help">用例只写 /login 这样的相对路径时，会自动拼到这个地址后面。</div>
               <PickChips :options="['http://127.0.0.1:5173', 'https://staging.example.com', 'https://example.com']"
-                @pick="(v: any) => envEdit!.base_url = v" /></div>
-            <div class="field"><label>模拟服务地址（点「内建」用平台自带）</label>
+                @pick="(v: any) => envEdit!.base_url = v" />
+              <div class="fielderror" v-if="fieldError('env.base_url')">{{ fieldError('env.base_url') }}</div></div>
+            <div class="field"><label>模拟服务地址（Mock 地址，点「内建」用平台自带）</label>
+              <div class="help">模拟服务就是假装成真实接口按规则返回，用来在真接口没好时先测。</div>
               <input class="mono" v-model="envEdit.mock_url" placeholder="点下方「内建」，或填模拟服务地址">
-              <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" /></div>
+              <PickChips :options="[{label:'内建 Mock',value:'builtin'}]" @pick="(v: any) => envEdit!.mock_url = v" />
+              <div class="fielderror" v-if="fieldError('env.mock_url')">{{ fieldError('env.mock_url') }}</div></div>
           </div>
           <div class="sect" style="margin-top:16px">数据源（可多个：主库/订单库/日志库…）</div>
           <div class="extractrow" :class="{ active: envEditActiveDs === di }"
@@ -3415,11 +4180,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>类型</label>
                 <select v-model="d.db_type" @change="d.port = DS_TYPES.find(t => t.value === d.db_type)?.port || d.port">
                   <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
-              <div class="field"><label>主机</label><input class="mono" v-model="d.host">
+              <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="d.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => d.host = v" /></div>
               <div class="field"><label>端口</label><input type="number" v-model.number="d.port"></div>
-              <div class="field"><label>{{ d.db_type === 'redis' ? '数据库编号' : '库名' }}</label><input v-model="d.db_name"></div>
-              <div class="field"><label>用户名</label><input v-model="d.username"></div>
+              <div class="field"><label>{{ d.db_type === 'redis' ? '数据库编号（默认 0）' : '库名' }}</label><input v-model="d.db_name" :placeholder="d.db_type === 'redis' ? '如 0' : '如 warehouse_test'"></div>
+              <div class="field"><label>用户名</label><input v-model="d.username" placeholder="如 root"></div>
               <div class="field"><label>密码（****** 表示不修改）</label><input type="password" v-model="d.password"></div>
               <div class="field"><label>默认库</label>
                 <div class="toolbar" style="margin:0">
@@ -3445,12 +4210,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>表名模板</label><input class="mono" v-model="d.table_template" placeholder="orders_{shard}"></div>
               <div class="field"><label>库名模板</label><input class="mono" v-model="d.db_template" placeholder="order_db_{shard}"></div>
             </div>
-            <button class="addrow" style="color:var(--bad)" @click="envEdit!.datasources.splice(di, 1)">删除这个数据源</button>
+            <button class="addrow" style="color:var(--bad)" @click="removeEnvDsRow(di)">删除这个数据源</button>
           </div>
           <button class="addrow" @click="envEdit!.datasources.push(blankDs(!envEdit!.datasources.length)); envEditActiveDs = envEdit!.datasources.length - 1">＋ 加数据源</button>
           <div style="margin-top:14px;display:flex;gap:8px">
-            <button class="btn" @click="saveEnvEdit">保存</button>
+            <button class="btn" :disabled="isBusy('saveEnv')" :title="isBusy('saveEnv') ? '保存中…' : '保存环境'" @click="saveEnvEdit">保存</button>
             <button class="btn ghost" @click="envEdit = null">取消</button></div>
+          <details class="advanced" style="margin-top:10px">
+            <summary>高级说明：请求头 / 字符集 / 连接池</summary>
+            <p class="mut" style="margin:6px 0">请求头（headers）在每条接口用例里填，如 Authorization；环境页不用填。字符集（charset）和连接池平台没开放设置，不用填、也改不了，连接不上先核对主机、端口、库名、账号。</p>
+          </details>
           <p class="mut" style="margin-top:8px">删除被套件/定时引用的环境会被拦截；删除被用例引用的数据源会被拦截。</p>
         </div>
       </div>
@@ -3459,7 +4228,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'guide'">
       <div class="top"><h1>填写说明</h1>
-        <div class="sub">每个字段怎么填、真实示例长什么样。内容来自后端单一数据源，编辑表单里的 ? 帮助与这里一致；示例可一键复制。</div></div>
+        <div class="sub">每个字段怎么填、真实示例长什么样；Excel 列名只在这页作对照，日常填写看中文名即可。示例可一键复制。</div></div>
       <div class="card"><div class="sect">先看这几条</div>
         <p class="mut" v-for="(n, i) in fieldGuide.notes" :key="i" style="margin:4px 0">· {{ n }}</p></div>
       <div class="toolbar">
@@ -3479,16 +4248,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </table>
       </div>
       <div class="card" v-if="guideTab === 'ui' && fieldGuide.keyword_steps?.length">
-        <div class="sect">33 个关键字每步填什么（编辑表单按此动态显示标题与示例）</div>
+        <div class="sect">{{ fieldGuide.keyword_steps.length }} 个关键字每步填什么（编辑表单按此动态显示标题与示例）</div>
         <table>
-          <tr><th style="width:190px">关键字</th><th>定位方式 / 元素信息</th><th>这一步要填的数据</th></tr>
+          <tr><th style="width:190px">关键字</th><th>这一步要找页面元素吗？找哪个</th><th>这一步要填数据吗？填什么</th></tr>
           <tr v-for="g in fieldGuide.keyword_steps" :key="g.keyword">
             <td class="mono"><b>{{ g.keyword }}</b></td>
-            <td class="mut" style="color:inherit">{{ g.needs_locator ? g.locator_title : '不用填' }}</td>
+            <td class="mut" style="color:inherit">{{ g.needs_locator ? '要找：' + g.locator_title : '不用找元素' }}</td>
             <td class="mut" style="color:inherit">
               <template v-if="g.data"><b>{{ g.data.title }}</b>：{{ g.data.help }}
                 <div><code class="mono" style="word-break:break-all">例：{{ g.data.example }}</code></div></template>
-              <template v-else>不用填</template></td></tr>
+              <template v-else>不用填数据</template></td></tr>
         </table>
       </div>
       <template v-if="guideTab === 'examples'">
@@ -3502,7 +4271,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <td style="width:90px"><button class="chip" @click="copyText(String(v))">复制</button></td></tr>
         </table>
         <table v-if="e.steps">
-          <tr><th>步</th><th>步骤名称</th><th>keyword</th><th>by</th><th>value</th><th>data</th><th>index</th></tr>
+          <tr><th>步</th><th>步骤名称</th><th>关键动作</th><th>定位方式</th><th>元素信息</th><th>数据</th><th>组元素索引</th></tr>
           <tr v-for="(st, j) in e.steps" :key="j">
             <td>{{ st.step_num }}</td><td>{{ st.step_name }}</td><td class="mono">{{ st.keyword }}</td>
             <td class="mono">{{ st.by }}</td><td class="mono">{{ st.value }}</td>
@@ -3515,7 +4284,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'suites'">
       <div class="top"><h1>套件</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button>
-        <div class="sub">套件按模块 / 场景 / 勾选用例组合（取并集），一键执行；定时任务点选频率自动触发套件。</div></div>
+        <div class="sub">套件按模块 / 场景 / 勾选用例组合（取并集），一键执行；列表是当前项目真实套件。执行顺序：接口按用例「执行顺序」、UI 按页签与行序，勾选先后不决定执行顺序。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>套件</th><th>类型</th><th>选例</th><th>环境</th><th>并发</th><th></th></tr>
         <tr v-for="suite in suites" :key="suite.id">
@@ -3526,14 +4295,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <span v-if="suite.stories.length">· 场景 {{ suite.stories.join('、') }}</span></td>
           <td class="mut">{{ suite.env_name }}</td><td class="mut">{{ suite.concurrency }}</td>
           <td style="white-space:nowrap">
-            <button class="chip" :disabled="!canWrite" @click="runSuite(suite)">▶ 执行</button>
+            <button class="chip" :disabled="!canWrite || isBusy('runSuite:' + suite.id)"
+              :title="canWrite ? '在本地平台服务上执行套件' : '仅查看账号不能执行'"
+              @click="runSuite(suite)">▶ 执行</button>
             <button class="chip" :disabled="!canWrite" @click="editSuite(suite)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteSuite(suite)">删除</button></td></tr>
-      </table><p class="mut" v-if="!suites.length" style="padding:12px">暂无套件，点「新建套件」按模块/场景/勾选建一个。</p></div>
+      </table><div class="empty" v-if="!suites.length">当前项目暂无套件（没有预置示例套件），点「新建套件」按模块/场景/勾选建一个
+        <button class="chip" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button></div></div>
       <div class="card" v-if="suiteEdit">
         <div class="sect">{{ suiteEdit.id ? '编辑套件' : '新建套件' }}</div>
         <div class="form">
-          <div class="field"><label>套件名</label><input v-model="suiteEdit.name"></div>
+          <div class="field"><label>套件名 *</label><input v-model="suiteEdit.name">
+            <div class="fielderror" v-if="fieldError('suite.name')">{{ fieldError('suite.name') }}</div></div>
           <div class="field"><label>说明</label><input v-model="suiteEdit.description"></div>
           <div class="field"><label>类型</label>
             <select v-model="suiteEdit.kind"><option value="api">接口</option>
@@ -3541,10 +4314,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>环境</label>
             <select v-model="suiteEdit.env_name">
               <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
-          <div class="field"><label>并发数（接口，1 串行）</label>
+          <div class="field"><label>并发数（接口，默认 1 串行）</label>
             <input type="number" min="1" max="16" v-model.number="suiteEdit.concurrency">
             <PickChips :options="[{label:'串行 1',value:1},{label:'并发 2',value:2},{label:'并发 4',value:4},{label:'并发 8',value:8}]"
-              @pick="(v: any) => suiteEdit!.concurrency = v" /></div>
+              @pick="(v: any) => suiteEdit!.concurrency = v" />
+            <div class="fielderror" v-if="fieldError('suite.concurrency')">{{ fieldError('suite.concurrency') }}</div></div>
         </div>
         <div class="sect" style="margin-top:16px">按模块选（命中全部纳入）</div>
         <div class="toolbar">
@@ -3558,34 +4332,73 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <input type="checkbox" :checked="suiteEdit.stories.includes(st)"
               @change="toggleList(suiteEdit.stories, st, ($event.target as HTMLInputElement).checked)"> {{ st }}</label>
           <span class="mut" v-if="!allStories.length">暂无场景</span></div>
+        <div class="sect">勾选用例（可搜索、按类型/模块筛选）</div>
+        <div class="toolbar">
+          <span class="searchwrap"><input class="search" v-model="suitePick.q"
+            placeholder="搜索编号 / 标题 / 模块 / 场景">
+            <button v-if="suitePick.q" class="searchclear" title="清空搜索" aria-label="清空搜索"
+              @click="suitePick.q = ''">×</button></span>
+          <select class="envsel" v-model="suitePick.kind" title="按类型筛选">
+            <option value="all">全部类型</option><option value="api">接口</option>
+            <option value="ui">UI</option></select>
+          <select class="envsel" v-model="suitePick.module" title="按模块筛选">
+            <option value="">全部模块</option>
+            <option v-for="f in allFeatures" :key="f" :value="f">{{ f }}</option></select>
+          <button class="chip" v-if="suitePick.q || suitePick.kind !== 'all' || suitePick.module"
+            @click="suitePick = { q: '', kind: 'all', module: '' }">一键清除全部筛选</button>
+        </div>
+        <template v-for="kind in (['api', 'ui'] as const)" :key="kind">
+          <div class="sect" style="font-size:13.5px">已选{{ kind === 'api' ? '接口' : ' UI' }}用例
+            （{{ suiteSelected(kind).length }} 条，可上移/下移整理清单，不用取消重勾）</div>
+          <p class="mut" v-if="!suiteSelected(kind).length">还没勾选{{ kind === 'api' ? '接口' : ' UI' }}用例，在下面列表勾选。</p>
+          <table v-else><tr v-for="(c, i) in suiteSelected(kind)" :key="c.id">
+            <td style="width:44px" class="mut">{{ i + 1 }}</td>
+            <td>{{ c.fields.title }}<span class="mut mono"> · {{ c.case_uid }}</span></td>
+            <td class="mut">{{ c.fields.feature }} / {{ c.fields.story }}</td>
+            <td style="white-space:nowrap">
+              <button class="chip" :disabled="i === 0" title="上移" @click="moveSuiteCase(kind, i, -1)">上移</button>
+              <button class="chip" :disabled="i === suiteSelected(kind).length - 1" title="下移"
+                @click="moveSuiteCase(kind, i, 1)">下移</button>
+              <button class="chip" title="移出已选"
+                @click="toggleList(suiteEdit[kind + '_case_ids'], c.id, false)">移除</button></td></tr>
+          </table>
+        </template>
+        <p class="mut" style="margin:8px 0">说明：上移/下移整理的是已选清单顺序并随套件保存；真正执行顺序由后端按接口「执行顺序」、UI 页签与行序决定，勾选顺序不改变执行顺序。按模块/场景命中的用例也会一并执行（取并集）。</p>
         <div class="sect">勾选接口用例</div>
         <div style="max-height:220px;overflow:auto"><table>
-          <tr v-for="c in apiCases" :key="c.id">
+          <tr v-for="c in suitePickCases('api')" :key="c.id">
             <td style="width:36px"><input type="checkbox" :checked="suiteEdit.api_case_ids.includes(c.id)"
               @change="toggleList(suiteEdit.api_case_ids, c.id, ($event.target as HTMLInputElement).checked)"></td>
             <td>{{ c.fields.title }}<span class="mut mono"> · {{ c.case_uid }}</span></td>
             <td class="mut">{{ c.fields.feature }} / {{ c.fields.story }}</td></tr>
-        </table></div>
+        </table>
+          <div class="empty" v-if="!suitePickCases('api').length">没有符合筛选的接口用例
+            <button class="chip" @click="suitePick = { q: '', kind: 'all', module: '' }">一键清除全部筛选</button></div>
+        </div>
         <div class="sect" style="margin-top:12px">勾选 UI 用例</div>
         <div style="max-height:180px;overflow:auto"><table>
-          <tr v-for="c in uiCases" :key="c.id">
+          <tr v-for="c in suitePickCases('ui')" :key="c.id">
             <td style="width:36px"><input type="checkbox" :checked="suiteEdit.ui_case_ids.includes(c.id)"
               @change="toggleList(suiteEdit.ui_case_ids, c.id, ($event.target as HTMLInputElement).checked)"></td>
             <td>{{ c.fields.title }}<span class="mut mono"> · {{ c.case_uid }}</span></td>
             <td class="mut">{{ c.fields.feature }} / {{ c.fields.story }}</td></tr>
-        </table></div>
+        </table>
+          <div class="empty" v-if="!suitePickCases('ui').length">没有符合筛选的 UI 用例
+            <button class="chip" @click="suitePick = { q: '', kind: 'all', module: '' }">一键清除全部筛选</button></div>
+        </div>
         <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveSuite">保存</button>
+          <button class="btn" :disabled="isBusy('saveSuite')" :title="isBusy('saveSuite') ? '保存中…' : '保存套件'"
+            @click="saveSuite">保存</button>
           <button class="btn ghost" @click="suiteEdit = null">取消</button></div>
       </div>
     </section>
 
     <section v-if="page === 'schedules'">
       <div class="top"><h1>定时任务</h1>
-        <div class="sub">点选频率和时间，自动触发套件（服务器本地时区）。</div></div>
+        <div class="sub">点选频率和时间，自动触发套件。时区：按服务器本地时区（平台配置 Asia/Shanghai），下次执行以列表为准。重叠策略：到点即触发，不等上一轮结束，同一套件可能并行跑两轮；服务停机错过的时间只补触发一次，不逐次补跑。失败不自动重试（没有重试设置），看报告后下一轮到点再跑。</div></div>
       <div class="card"><div class="sect">定时任务</div>
         <table v-if="schedules.length">
-          <tr><th>套件</th><th>cron</th><th>状态</th><th>下次执行</th><th>上次执行</th><th></th></tr>
+          <tr><th>套件</th><th>定时计划</th><th>状态</th><th>下次执行</th><th>上次执行</th><th></th></tr>
           <tr v-for="sch in schedules" :key="sch.id">
             <td>{{ sch.suite_name }}</td><td><div>{{ describeCron(sch.cron_expr) }}</div><div class="mut mono">{{ sch.cron_expr }}</div></td>
             <td><span class="tag" :class="sch.enabled ? 'ok' : 'warn'">{{ sch.enabled ? '启用' : '停用' }}</span></td>
@@ -3597,15 +4410,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="chip" :disabled="!canWrite" @click="toggleSchedule(sch)">{{ sch.enabled ? '停用' : '启用' }}</button>
               <button class="chip" :disabled="!canWrite" @click="deleteSchedule(sch)">删除</button></td></tr>
         </table>
-        <p class="mut" v-else>暂无定时任务。</p>
+        <p class="mut" v-else>暂无定时任务，在下面选套件和频率新建。</p>
         <div class="sect" style="margin-top:16px">{{ scheduleForm.id ? '编辑定时任务' : '新建定时任务' }}（点选频率和时间，不用写表达式）</div>
         <div class="form">
-          <div class="field"><label>套件</label>
+          <div class="field"><label>套件 *</label>
             <select v-model.number="scheduleForm.suite_id">
               <option :value="null">请选择套件</option>
               <option v-for="suite in suites" :key="suite.id" :value="suite.id">{{ suite.name }}</option>
-            </select></div>
-          <div class="field"><label>启用</label>
+            </select>
+            <div class="fielderror" v-if="fieldError('schedule.suite')">{{ fieldError('schedule.suite') }}</div></div>
+          <div class="field"><label>启用（默认启用）</label>
             <select v-model="scheduleForm.enabled"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
           <div class="field full"><label>执行频率（点选）</label>
@@ -3623,7 +4437,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                     ? cronPick.weekdays.filter((x: number) => x !== d) : [...cronPick.weekdays, d]">
                   {{ WEEKDAY_LABELS[d] }}</button>
               </div>
-              <div class="help" v-if="!cronPick.weekdays.length" style="color:var(--bad)">至少选一天</div></div>
+              <div class="help" v-if="!cronPick.weekdays.length" style="color:var(--bad)">至少选一天</div>
+              <div class="fielderror" v-if="fieldError('schedule.weekdays')">{{ fieldError('schedule.weekdays') }}</div></div>
             <div class="field" v-if="cronPick.mode === 'monthly'"><label>每月几号</label>
               <select v-model.number="cronPick.monthDay">
                 <option v-for="d in 31" :key="d" :value="d">{{ d }} 号</option></select></div>
@@ -3644,7 +4459,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </template>
           <div class="field full"><label>执行计划</label>
             <div style="font-size:15px;font-weight:600">{{ describeCron(scheduleForm.cron_expr) }}</div>
-            <div class="help">下次执行预览：{{ cronNextPreview(scheduleForm.cron_expr) }}（按本机时间，保存后以列表为准）</div>
+            <div class="help">下次执行预览：{{ cronNextPreview(scheduleForm.cron_expr) }}（按服务器本地时区 Asia/Shanghai 预览，保存后以列表为准；到点不等上一轮结束，可能并行）</div>
             <input class="mono" :value="scheduleForm.cron_expr" readonly tabindex="-1" aria-readonly="true"
               style="margin-top:6px" v-if="!cronPick.advanced">
             <div class="help" v-if="cronPick.parseNote" style="color:var(--warn)">{{ cronPick.parseNote }}</div>
@@ -3653,12 +4468,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <template v-if="cronPick.advanced">
               <input class="mono" v-model="scheduleForm.cron_expr"
                 placeholder="分 时 日 月 周，如 0 9 * * 1-5">
-              <div class="help">5 段：分 时 日 月 周。手写后点选状态不再同步；点上方频率可切回点选生成。</div>
+              <div class="help">5 段：分 时 日 月 周，如 0 9 * * 1-5 是工作日 9 点。手写后点选状态不再同步；点上方频率可切回点选生成。</div>
+              <div class="help">当前翻译：<b>{{ describeCron(scheduleForm.cron_expr) }}</b> · 下次执行 {{ cronNextPreview(scheduleForm.cron_expr) }}（Asia/Shanghai）</div>
             </template></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px">
-          <button class="btn" :disabled="!canWrite || !scheduleForm.suite_id ||
-            (!cronPick.advanced && cronPick.mode === 'weekly' && !cronPick.weekdays.length)"
+          <button class="btn" :disabled="!canWrite || isBusy('saveSchedule')"
+            :title="isBusy('saveSchedule') ? '保存中…' : '保存定时任务'"
             @click="saveSchedule">保存</button>
           <button class="btn ghost" v-if="scheduleForm.id" @click="resetScheduleForm">取消编辑</button></div>
       </div>
@@ -3667,43 +4483,53 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'vars'">
       <div class="top"><h1>变量管理</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newVariable">＋ 新建变量</button>
-        <div class="sub">注入顺序：提取变量 &gt; 环境变量（当前 {{ envName }}）&gt; 全局变量；保密变量脱敏显示，执行时用真实值。填写用例时可点「插入变量」选择。</div></div>
+        <div class="sub">变量就是可复用的值（如 token、单号），用例里写 {{ varLabel('变量名') }}。同名时谁说了算：提取变量 &gt; 环境变量（当前 {{ envName }}）&gt; 全局变量；保密变量脱敏显示，执行时用真实值。填写用例时可点「插入变量」选择。</div></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: varTab === 'global' }" @click="varTab = 'global'">全局变量</button>
-        <button class="chip" :class="{ on: varTab === 'env' }" @click="varTab = 'env'">环境变量</button>
-        <button class="chip" :class="{ on: varTab === 'extracted' }" @click="varTab = 'extracted'">最近提取</button>
+        <button class="chip" :class="{ on: varTab === 'global' }" @click="varTab = 'global'">全局变量（{{ variables.filter(x => (x.scope || 'global') === 'global').length }}）</button>
+        <button class="chip" :class="{ on: varTab === 'env' }" @click="varTab = 'env'">环境覆盖（{{ variables.filter(x => x.scope === 'env').length }}）</button>
+        <button class="chip" :class="{ on: varTab === 'extracted' }" @click="varTab = 'extracted'">提取变量（{{ Object.keys(latestExtracted.variables || {}).length }}）</button>
+        <button class="chip" :class="{ on: varTab === 'used' }" @click="varTab = 'used'">最近使用（{{ usedVars.length }}）</button>
       </div>
-      <div class="card" style="padding:4px 6px" v-if="varTab !== 'extracted'"><table>
-        <tr><th>变量名</th><th>值</th><th>说明</th><th>来源</th><th></th></tr>
+      <p class="mut" style="margin:0 0 10px">{{ VAR_TAB_HELP[varTab] }} 计数与下面列表同源。</p>
+      <div class="card" style="padding:4px 6px" v-if="varTab === 'global' || varTab === 'env'"><table>
+        <tr><th>变量名</th><th>值</th><th>说明</th><th>来源</th><th>引用</th><th></th></tr>
         <tr v-for="v in variables.filter(x => (x.scope || 'global') === varTab)" :key="v.id">
           <td class="mono">{{ v.name }}</td><td class="mono mut">{{ v.value }}</td>
           <td class="mut">{{ v.description }}</td>
-          <td><span class="tag" :class="v.is_secret ? 'warn' : 'ok'">{{ v.scope === 'env' ? '环境 · ' + v.env_name : '全局' }}{{ v.is_secret ? ' · secret' : '' }}</span></td>
+          <td><span class="tag" :class="v.is_secret ? 'warn' : 'ok'">{{ v.scope === 'env' ? '环境 · ' + v.env_name : '全局' }}{{ v.is_secret ? ' · 保密' : '' }}</span></td>
+          <td class="mut">被 {{ variableRefCount(v) }} 处引用</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="variableEdit = { ...v }">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteVariable(v)">删除</button></td></tr>
-      </table><p class="mut" v-if="!variables.filter(x => (x.scope || 'global') === varTab).length" style="padding:12px">暂无变量，点「新建变量」。</p></div>
+      </table><div class="empty" v-if="!variables.filter(x => (x.scope || 'global') === varTab).length">
+        暂无{{ varTab === 'env' ? '环境' : '全局' }}变量，点「新建变量」建一个
+        <button class="chip" :disabled="!canWrite" @click="newVariable">＋ 新建变量</button></div></div>
       <div class="card" v-if="variableEdit">
         <div class="sect">{{ variableEdit.id ? '编辑变量' : '新建变量' }}</div>
         <div class="form">
-          <div class="field"><label>变量名（字母/下划线开头）</label><input class="mono" v-model="variableEdit.name">
-            <PickChips :options="['token', 'login_pwd', 'base_url', 'username']"
-              @pick="(v: any) => variableEdit!.name = v" /></div>
+          <div class="field"><label>变量名 *（字母/下划线开头）</label><input class="mono" v-model="variableEdit.name" placeholder="如 token、order_no">
+            <PickChips :options="['token', 'login_pwd', 'base_url', 'username', 'order_no']"
+              @pick="(v: any) => variableEdit!.name = v" />
+            <div class="help">只能字母、数字、下划线，不能数字开头，不能用中文和横杠。如填 D-var 不行，可改 D_var。</div>
+            <button class="chip" v-if="variableEdit.name && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(variableEdit.name)"
+              @click="variableEdit.name = suggestVarName(variableEdit.name)">改成「{{ suggestVarName(variableEdit.name) }}」</button>
+            <div class="fielderror" v-if="fieldError('variable.name')">{{ fieldError('variable.name') }}</div></div>
           <div class="field"><label>值{{ variableEdit.is_secret ? '（****** 表示不修改）' : '' }}</label>
             <input class="mono" v-model="variableEdit.value"></div>
           <div class="field"><label>说明</label><input v-model="variableEdit.description"></div>
-          <div class="field"><label>作用域</label>
-            <select v-model="variableEdit.scope"><option value="global">全局变量</option>
-              <option value="env">环境变量</option></select></div>
+          <div class="field"><label>作用域（默认全局）</label>
+            <select v-model="variableEdit.scope"><option value="global">全局变量（所有环境能用）</option>
+              <option value="env">环境变量（只在所选环境，盖过同名全局）</option></select></div>
           <div class="field" v-if="variableEdit.scope === 'env'"><label>所属环境</label>
             <select v-model="variableEdit.env_name">
               <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
-          <div class="field"><label>保密（脱敏显示）</label>
+          <div class="field"><label>保密（默认否，脱敏显示）</label>
             <select v-model="variableEdit.is_secret"><option :value="false">否</option>
               <option :value="true">是</option></select></div>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveVariable">保存</button>
+          <button class="btn" :disabled="isBusy('saveVariable')" :title="isBusy('saveVariable') ? '保存中…' : '保存变量'"
+            @click="saveVariable">保存</button>
           <button class="btn ghost" @click="variableEdit = null">取消</button></div>
       </div>
       <div class="card" v-if="varTab === 'extracted'"><div class="sect">最近一次执行提取变量
@@ -3711,58 +4537,77 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           · {{ latestExtracted.env_name }} 环境</span></div>
         <p class="mut" v-if="!latestExtracted.run_id">还没有已完成执行。</p>
         <p class="mut" v-else-if="!Object.keys(latestExtracted.variables || {}).length">
-          最近一次执行没有提取变量（jsonExData/sqlExData/reExData）。</p>
+          最近一次执行没有提取变量（接口的 JSON/SQL/正则提取、UI 的 extract_text/get_attribute 都没配或没取到）。</p>
         <div class="log" v-else>{{ JSON.stringify(latestExtracted.variables, null, 2) }}</div>
       </div>
+      <div class="card" style="padding:4px 6px" v-if="varTab === 'used'"><table>
+        <tr><th>变量名</th><th>被几条用例引用</th><th>现在的值从哪来</th></tr>
+        <tr v-for="u in usedVars" :key="u.name">
+          <td class="mono">{{ u.name }}</td><td class="mut">{{ u.count }} 条</td>
+          <td class="mut">{{ u.source }}</td></tr>
+      </table><div class="empty" v-if="!usedVars.length">还没有用例引用变量，在用例里写 {{ varLabel('变量名') }} 后会出现在这里</div></div>
     </section>
 
     <section v-if="page === 'mock'">
       <div class="top"><h1>Mock 规则</h1><span class="sp"></span>
         <button class="btn ghost" @click="page = 'tools'; toolTab = 'mock'">← 工具</button>
         <button class="btn" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button>
-        <div class="sub">模拟服务：请求 /mock/路径 按规则返回（路径里 {参数} 匹配一段，* 通配）。用例选「走模拟服务」并在环境里点「内建」即指向本服务。</div></div>
+        <div class="sub">Mock（模拟服务）是干什么的：真接口还没好、或想测异常返回时，假装成接口按你写的规则返回。请求 /mock/路径 按规则返回（路径里 {参数} 匹配一段，* 通配）。分流靠「方法+路径」：想不同接口返回不同结果，就建不同路径/方法的规则；多条都匹配时按列表顺序第一条生效。同一路径按请求参数内容分流暂不支持。用例选「走模拟服务」并在环境里点「内建」即指向本服务。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
-        <tr><th>名称</th><th>方法</th><th>路径</th><th>状态码</th><th>响应体</th><th>启用</th><th></th></tr>
+        <tr><th>名称</th><th>方法</th><th>路径</th><th>状态码</th><th>延迟</th><th>命中次数</th><th>响应体</th><th>启用</th><th></th></tr>
         <tr v-for="r in mockRules" :key="r.id">
           <td>{{ r.name || '—' }}</td><td><span class="tag">{{ r.method }}</span></td>
           <td class="mono">/mock{{ r.path }}</td><td class="mut">{{ r.status_code }}</td>
+          <td class="mut">{{ r.delay_ms ? r.delay_ms + ' ms' : '无' }}</td>
+          <td class="mut">{{ r.hit_count ?? 0 }}<span v-if="r.last_hit_at"> · 最近 {{ String(r.last_hit_at).slice(0, 16).replace('T', ' ') }}</span></td>
           <td class="mono mut" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.body }}</td>
           <td><span class="tag" :class="r.enabled ? 'ok' : 'warn'">{{ r.enabled ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="editMockRule(r)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteMockRule(r)">删除</button></td></tr>
-      </table><p class="mut" v-if="!mockRules.length" style="padding:12px">暂无 Mock 规则。</p></div>
+      </table><div class="empty" v-if="!mockRules.length">暂无 Mock 规则，点「新建规则」建一条
+        <button class="chip" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button></div>
+      <p class="mut" style="padding:8px 12px">命中次数按真实请求命中记录统计。</p></div>
       <div class="card" v-if="mockEdit">
         <div class="sect">{{ mockEdit.id ? '编辑规则' : '新建规则' }}</div>
         <div class="form">
-          <div class="field"><label>名称</label><input v-model="mockEdit.name"></div>
-          <div class="field"><label>方法</label>
+          <div class="field"><label>名称（按填写保存，不会偷偷改名）</label><input v-model="mockEdit.name" placeholder="如 登录成功模拟">
+            <div class="help">状态码是返回的 HTTP 码（200 成功、500 出错）；延迟是故意等几毫秒再返回，测超时用。</div></div>
+          <div class="field"><label>方法（默认 GET）</label>
             <select v-model="mockEdit.method"><option>GET</option><option>POST</option>
               <option>PUT</option><option>DELETE</option><option>PATCH</option><option>ANY</option></select></div>
-          <div class="field"><label>路径（如 /user/{id}、/order/*）</label>
+          <div class="field"><label>路径 *（如 /user/{id}、/order/*）</label>
             <input class="mono" v-model="mockEdit.path">
-            <PickChips :options="['/user/{id}', '/order/*', '/auth/login']" @pick="(v: any) => mockEdit!.path = v" /></div>
-          <div class="field"><label>状态码</label><input type="number" v-model.number="mockEdit.status_code">
+            <PickChips :options="['/user/{id}', '/order/*', '/auth/login']" @pick="(v: any) => mockEdit!.path = v" />
+            <div class="fielderror" v-if="fieldError('mock.path')">{{ fieldError('mock.path') }}</div></div>
+          <div class="field"><label>状态码（默认 200）</label><input type="number" v-model.number="mockEdit.status_code">
             <PickChips :options="[200, 201, 400, 401, 404, 500].map((n: number) => ({ label: String(n), value: n }))"
-              @pick="(v: any) => mockEdit!.status_code = v" /></div>
-          <div class="field"><label>延迟毫秒（0~5000，0 不延迟）</label>
+              @pick="(v: any) => mockEdit!.status_code = v" />
+            <div class="fielderror" v-if="fieldError('mock.status')">{{ fieldError('mock.status') }}</div></div>
+          <div class="field"><label>延迟毫秒（默认 0，0~5000）</label>
             <input type="number" v-model.number="mockEdit.delay_ms">
             <PickChips :options="[{label:'无延迟',value:0},{label:'100ms',value:100},{label:'500ms',value:500},{label:'1 秒',value:1000}]"
-              @pick="(v: any) => mockEdit!.delay_ms = v" /></div>
-          <div class="field"><label>启用</label>
+              @pick="(v: any) => mockEdit!.delay_ms = v" />
+            <div class="fielderror" v-if="fieldError('mock.delay')">{{ fieldError('mock.delay') }}</div></div>
+          <div class="field"><label>启用（默认启用）</label>
             <select v-model="mockEdit.enabled"><option :value="true">启用</option>
               <option :value="false">停用</option></select></div>
+          <details class="advanced full"><summary>高级：响应头（headers，一般不用改）</summary>
           <div class="field full"><label>响应头（点选模板或填 JSON）</label>
             <textarea class="mono" rows="2" v-model="mockEdit.headers_text"></textarea>
             <PickChips :options="MOCK_HEADER_PICKS"
-              @pick="(v: any) => mockEdit!.headers_text = v" /></div>
-          <div class="field full"><label>响应体（点选模板或填 JSON/纯文本）</label>
+              @pick="(v: any) => mockEdit!.headers_text = v" />
+            <div class="fielderror" v-if="fieldError('mock.headers')">{{ fieldError('mock.headers') }}</div></div>
+          </details>
+          <div class="field full"><label>响应体（返回给用例的内容，点选模板或填 JSON/纯文本）</label>
             <textarea class="mono" rows="4" v-model="mockEdit.body"></textarea>
             <PickChips :options="MOCK_BODY_PICKS"
-              @pick="(v: any) => mockEdit!.body = v" /></div>
+              @pick="(v: any) => mockEdit!.body = v" />
+            <div class="fielderror" v-if="fieldError('mock.body')">{{ fieldError('mock.body') }}</div></div>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveMockRule">保存</button>
+          <button class="btn" :disabled="isBusy('saveMock')" :title="isBusy('saveMock') ? '保存中…' : '保存 Mock 规则'"
+            @click="saveMockRule">保存</button>
           <button class="btn ghost" @click="mockEdit = null">取消</button></div>
       </div>
     </section>
@@ -3772,18 +4617,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="sub">当前项目内用例/环境/套件等增删改记录（含操作人），最近 100 条。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: !logFilter }" @click="logFilter = ''; loadLogs()">全部</button>
-        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['keyword','关键字'],['assertion_method','断言方式'],['assertion_template','多重断言组合'],['case_template','用例模板'],['mock_rule','Mock'],['project','项目'],['project_member','成员']]"
+        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['keyword','关键字'],['assertion_method','断言方式'],['assertion_template','检查点组合（断言组合）'],['case_template','用例模板'],['mock_rule','Mock'],['project','项目'],['project_member','成员']]"
           :key="t[0]" :class="{ on: logFilter === t[0] }"
           @click="logFilter = t[0]; loadLogs()">{{ t[1] }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>时间</th><th>对象</th><th>名称</th><th>操作</th><th>详情</th><th>操作人</th></tr>
         <tr v-for="log in pagedLogs.rows" :key="log.id">
           <td class="mut">{{ log.created_at?.slice(0,19).replace('T',' ') }}</td>
-          <td class="mut">{{ log.entity_type }}</td><td>{{ log.entity_name }}</td>
-          <td><span class="tag">{{ log.action }}</span></td>
+          <td class="mut">{{ LOG_ENTITY[log.entity_type] || log.entity_type }}</td><td>{{ log.entity_name }}</td>
+          <td><span class="tag">{{ LOG_ACTION[log.action] || log.action }}</span></td>
           <td class="mut">{{ log.detail }}</td><td class="mut">{{ log.actor || '—' }}</td></tr>
-      </table><div class="empty" v-if="!opLogs.length">暂无操作记录
-        <button class="chip" @click="logFilter = ''; loadLogs()">查看全部</button></div>
+      </table><div class="empty" v-if="!opLogs.length">暂无操作记录，可能是类型筛选下没有记录
+        <button class="chip" @click="logFilter = ''; loadLogs()">一键清除全部筛选</button></div>
       <div class="pager" v-if="pagedLogs.total">
         <span class="mut">共 {{ pagedLogs.total }} 条 · 第 {{ pagedLogs.cur }} / {{ pagedLogs.totalPages }} 页</span>
         <button class="chip" :disabled="pagedLogs.cur <= 1" @click="logPage = pagedLogs.cur - 1">上一页</button>
@@ -3795,7 +4640,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'users'">
       <div class="top"><h1>用户与成员</h1>
-        <div class="sub">全局角色：管理员（全部+用户管理）、编辑者（用例/环境/执行）、仅查看（查看+导出）。非全局管理员只能访问加入的项目，权限以项目内角色为准。</div></div>
+        <div class="sub">非全局管理员只能访问加入的项目，权限以项目内角色为准。管理员能管人，编辑者能改能跑，仅查看只能看和导出。改角色/停用/删除都会先确认。</div></div>
+      <div class="card"><div class="sect">权限矩阵</div>
+        <table><tr><th>角色</th><th>查看/导出</th><th>新建/修改用例与环境</th><th>执行</th><th>成员与用户管理</th></tr>
+          <tr><td>管理员</td><td>能</td><td>能</td><td>能</td><td>能（全局管理员管全部用户）</td></tr>
+          <tr><td>编辑者</td><td>能</td><td>能</td><td>能</td><td>不能</td></tr>
+          <tr><td>仅查看</td><td>能</td><td>不能</td><td>不能</td><td>不能</td></tr></table>
+        <p class="mut" v-if="userMsg" :style="{ color: userMsg.kind === 'error' ? 'var(--bad)' : 'var(--ok)', marginTop: '10px' }">{{ userMsg.text }}</p>
+      </div>
       <div class="card"><div class="sect">当前项目：{{ currentProject?.name }}
         <span class="tag">{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[myRole] }}</span></div>
         <table v-if="members.length">
@@ -3813,47 +4665,64 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <option v-for="u in users" :key="u.id" :value="u.id">{{ u.username }}</option></select></div>
           <div class="field"><label>项目角色</label>
             <select v-model="memberForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select></div>
+              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <div class="help">{{ ROLE_HELP[memberForm.role] }}（只对当前项目）</div></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px" v-if="isGlobalAdmin">
-          <button class="btn" :disabled="!memberForm.user_id" @click="addMember">保存</button>
+          <button class="btn" :disabled="!memberForm.user_id || isBusy('addMember')" :title="isBusy('addMember') ? '保存中…' : '保存成员角色'" @click="addMember">保存</button>
           <button class="btn ghost" @click="deleteProject">删除当前项目</button></div>
         <p class="mut" v-else style="margin-top:10px">成员维护需项目管理员或全局管理员操作。</p>
       </div>
       <div class="card"><div class="sect">新建项目</div>
         <div class="form">
-          <div class="field"><label>项目名</label><input v-model="projectForm.name"></div>
+          <div class="field"><label>项目名 *</label><input v-model="projectForm.name"><div class="fielderror" v-if="fieldError('project.name')">{{ fieldError('project.name') }}</div></div>
           <div class="field"><label>说明</label><input v-model="projectForm.description"></div>
         </div>
-        <div style="margin-top:12px"><button class="btn" :disabled="currentUser?.role === 'readonly'"
+        <div style="margin-top:12px"><button class="btn" :disabled="currentUser?.role === 'readonly' || isBusy('createProject')"
           @click="createProject">创建并切换</button>
           <span class="mut"> 创建者自动成为该项目管理员；用例/环境/套件按项目隔离。</span></div>
       </div>
       <div class="card" v-if="isGlobalAdmin"><div class="sect">用户管理（管理员）</div>
         <table>
-          <tr><th>用户名</th><th>全局角色</th><th>状态</th><th>创建时间</th><th></th></tr>
+          <tr><th>用户名</th><th>邮箱</th><th>全局角色</th><th>状态</th><th>创建时间</th><th></th></tr>
           <tr v-for="u in users" :key="u.id">
             <td>{{ u.username }}<span class="mut" v-if="u.is_superuser"> · 超级用户</span></td>
-            <td><select :value="u.role" @change="updateUser(u, { role: ($event.target as HTMLSelectElement).value })">
+            <td class="mut">{{ u.email || '未填' }}</td>
+            <td><select :key="u.id + ':' + u.role" :value="u.role" :disabled="isBusy('updateUser:' + u.id)" @change="updateUser(u, { role: ($event.target as HTMLSelectElement).value })">
               <option value="admin">管理员</option><option value="editor">编辑者</option>
               <option value="readonly">仅查看</option></select></td>
             <td><span class="tag" :class="u.is_active ? 'ok' : 'warn'">{{ u.is_active ? '启用' : '停用' }}</span></td>
             <td class="mut">{{ u.date_joined?.slice(0,10) }}</td>
             <td style="white-space:nowrap">
-              <button class="chip" @click="updateUser(u, { is_active: !u.is_active })">{{ u.is_active ? '停用' : '启用' }}</button>
+              <button class="chip" :disabled="isBusy('updateUser:' + u.id)" @click="updateUser(u, { is_active: !u.is_active })">{{ u.is_active ? '停用' : '启用' }}</button>
               <button class="chip" @click="resetUserPassword(u)">重置密码</button>
-              <button class="chip" @click="deleteUser(u)">删除</button></td></tr>
+              <button class="chip" :disabled="isBusy('deleteUser:' + u.id)" @click="deleteUser(u)">删除</button></td></tr>
         </table>
-        <div class="form" style="margin-top:14px">
-          <div class="field"><label>用户名</label><input v-model="userForm.username"></div>
-          <div class="field"><label>初始密码（至少 6 位）</label><input type="password" v-model="userForm.password"></div>
-          <div class="field"><label>全局角色</label>
+        <div class="sect" style="margin-top:16px">新建用户</div>
+        <div class="form">
+          <div class="field"><label>用户名 *</label><input v-model="userForm.username">
+            <div class="fielderror" v-if="fieldError('user.username')">{{ fieldError('user.username') }}</div></div>
+          <div class="field"><label>初始密码 *（至少 6 位）</label>
+            <input type="password" v-model="userForm.password" autocomplete="new-password">
+            <div class="help">创建后把用户名和初始密码告诉本人，用它就能登录验证权限；登录后可自行修改。忘了密码管理员可在用户列表重置，重置后旧登录失效。</div>
+            <div class="fielderror" v-if="fieldError('user.password')">{{ fieldError('user.password') }}</div></div>
+          <div class="field"><label>全局角色（默认编辑者）</label>
             <select v-model="userForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select></div>
-          <div class="field"><label>邮箱（可选）</label><input v-model="userForm.email"></div>
+              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <div class="help">{{ ROLE_HELP[userForm.role] }}</div></div>
+          <div class="field"><label>邮箱（可选）</label><input type="email" v-model="userForm.email" placeholder="name@example.com">
+            <div class="fielderror" v-if="fieldError('user.email')">{{ fieldError('user.email') }}</div></div>
+          <div class="field"><label>加入项目（可选）</label>
+            <select v-model.number="userForm.project_id">
+              <option :value="null">暂不加入，创建后再加</option>
+              <option v-for="pr in projects" :key="pr.id" :value="pr.id">{{ pr.name }}</option></select></div>
+          <div class="field" v-if="userForm.project_id"><label>项目角色（默认编辑者）</label>
+            <select v-model="userForm.project_role"><option value="admin">管理员</option>
+              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <div class="help">{{ ROLE_HELP[userForm.project_role] }}（只对这个项目）</div></div>
         </div>
-        <div style="margin-top:12px"><button class="btn" @click="createUser">创建用户</button>
-          <span class="mut"> 创建后到上方把用户加入项目并分配项目角色。</span></div>
+        <div style="margin-top:12px"><button class="btn" :disabled="isBusy('createUser')" :title="isBusy('createUser') ? '创建中…' : '创建用户'" @click="createUser">创建用户</button>
+          <span class="mut"> 选了项目会一并加入；不选则创建后到上方再加。</span></div>
       </div>
       <p class="mut" v-else>用户管理仅管理员可见；你可查看当前项目成员与新建项目。</p>
     </section>
@@ -3895,45 +4764,48 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
         <div class="c2item">
           <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
-          <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywordTotal }}</span>
+          <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywords.length }}</span>
             <div class="c2meta">操作/断言/业务分组 · Excel 模板下载</div></div>
           <button class="c2icon chev" @click="toolOpen = toolTab === 'templates' ? '' : 'keywords'">
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
       </div>
       <div class="card" v-if="notify && toolTab === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
-        <p class="mut" style="margin-bottom:12px">钉钉 / 企业微信机器人地址 与邮件通知。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。</p>
+        <p class="mut" style="margin-bottom:12px">执行完把结果发到群里或邮箱。机器人地址（webhook）就是群机器人给的一串网址，平台往这个网址发消息，群里就能收到。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。飞书暂无入口，不要把飞书地址填到钉钉/企微里。</p>
         <div class="sect" style="font-size:13.5px">钉钉
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.dingtalk_enabled"> 启用</label></div>
         <div class="form">
-          <div class="field full"><label>钉钉机器人地址</label><input class="mono" v-model="notify.dingtalk_webhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."></div>
+          <div class="field full"><label>钉钉机器人地址（webhook）</label>
+            <div class="help">去哪获取：钉钉群 → 群设置 → 机器人 → 添加自定义机器人，复制它的 webhook 地址粘到这里；安全设置选「加签」时把密钥填下面。</div><input class="mono" v-model="notify.dingtalk_webhook" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."><div class="fielderror" v-if="fieldError('notify.dingtalk')">{{ fieldError('notify.dingtalk') }}</div></div>
           <div class="field"><label>加签密钥（机器人安全设置选「加签」时填）</label><input type="password" v-model="notify.dingtalk_secret"></div>
         </div>
         <div class="sect" style="font-size:13.5px;margin-top:16px">企业微信
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.wechat_enabled"> 启用</label></div>
         <div class="form">
-          <div class="field full"><label>企业微信机器人地址</label><input class="mono" v-model="notify.wechat_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."></div>
+          <div class="field full"><label>企业微信机器人地址（webhook）</label>
+            <div class="help">去哪获取：企业微信群 → 群设置 → 群机器人 → 添加机器人，复制 webhook 地址粘到这里。</div><input class="mono" v-model="notify.wechat_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."><div class="fielderror" v-if="fieldError('notify.wechat')">{{ fieldError('notify.wechat') }}</div></div>
         </div>
         <div class="sect" style="font-size:13.5px;margin-top:16px">邮件通知
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.email_enabled"> 启用</label></div>
         <div class="form">
           <div class="field"><label>邮件服务器主机</label><input class="mono" v-model="notify.smtp_host" placeholder="smtp.qq.com">
             <PickChips :options="['smtp.qq.com', 'smtp.163.com', 'smtp.gmail.com', 'smtp.exmail.qq.com']"
-              @pick="(v: any) => notify!.smtp_host = v" /></div>
+              @pick="(v: any) => notify!.smtp_host = v" /><div class="fielderror" v-if="fieldError('notify.smtp_host')">{{ fieldError('notify.smtp_host') }}</div></div>
           <div class="field"><label>邮件服务器端口</label><input type="number" v-model.number="notify.smtp_port">
             <PickChips :options="[{label:'SSL 465',value:465},{label:'STARTTLS 587',value:587},{label:'25',value:25}]"
-              @pick="(v: any) => notify!.smtp_port = v" /></div>
-          <div class="field"><label>邮件账号</label><input v-model="notify.smtp_user"></div>
-          <div class="field"><label>邮件密码 / 授权码</label><input type="password" v-model="notify.smtp_password"></div>
+              @pick="(v: any) => notify!.smtp_port = v" /><div class="fielderror" v-if="fieldError('notify.smtp_port')">{{ fieldError('notify.smtp_port') }}</div></div>
+          <div class="field"><label>邮件账号</label><input v-model="notify.smtp_user"><div class="fielderror" v-if="fieldError('notify.smtp_user')">{{ fieldError('notify.smtp_user') }}</div></div>
+          <div class="field"><label>邮件密码 / 授权码</label><input type="password" v-model="notify.smtp_password">
+            <div class="help">去哪获取：邮箱设置里开 SMTP 后生成的授权码（QQ/163 邮箱一般填授权码，不是登录密码）。</div></div>
           <div class="field"><label>加密方式</label>
             <select v-model="notify.smtp_use_ssl"><option :value="true">SSL（常用 465 端口）</option><option :value="false">非 SSL（可勾 STARTTLS）</option></select></div>
           <div class="field"><label>加密连接（STARTTLS，非 SSL 时）</label>
             <select v-model="notify.smtp_use_tls"><option :value="true">启用</option><option :value="false">不启用</option></select></div>
-          <div class="field"><label>发件人（留空用 邮件账号）</label><input v-model="notify.email_from"></div>
-          <div class="field"><label>收件人（多个用逗号分隔）</label><input v-model="notify.email_recipients"></div>
-          <div class="field full"><label>报告链接（通知里附带，可留空）</label><input class="mono" v-model="notify.report_link" placeholder="https://..."></div>
+          <div class="field"><label>发件人（留空用邮件账号）</label><input v-model="notify.email_from"><div class="fielderror" v-if="fieldError('notify.from')">{{ fieldError('notify.from') }}</div></div>
+          <div class="field"><label>收件人（多个用逗号分隔）</label><input v-model="notify.email_recipients"><div class="fielderror" v-if="fieldError('notify.recipients')">{{ fieldError('notify.recipients') }}</div></div>
+          <div class="field full"><label>报告链接（通知里附带，可留空）</label><input class="mono" v-model="notify.report_link" placeholder="https://..."><div class="fielderror" v-if="fieldError('notify.report_link')">{{ fieldError('notify.report_link') }}</div></div>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <button class="btn" @click="saveNotify">保存</button>
+          <button class="btn" :disabled="isBusy('saveNotify') || notifyBusy" :title="isBusy('saveNotify') ? '保存中…' : '保存通知配置'" @click="saveNotifyClick">保存</button>
           <button class="btn ghost" :disabled="notifyBusy" @click="testNotify()">发送测试消息（全部已启用）</button>
           <button class="chip" :disabled="notifyBusy" @click="testNotify('dingtalk')">测钉钉</button>
           <button class="chip" :disabled="notifyBusy" @click="testNotify('wechat')">测企业微信</button>
@@ -3947,28 +4819,28 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx')">UI 用例模板（12 列）</button></div>
         <p class="mut" style="margin-top:8px">模板含中文表头行与字段名行，填好后在用例页「导入用例」即可。</p></div>
       <div class="card" v-if="redisCfg && toolTab === 'redis'"><div class="sect">Redis 工具</div>
-        <p class="mut" style="margin-bottom:12px">连接配置与简单 key 查看（SCAN 匹配，上限 50 条展示）。配置保存需管理员，密码脱敏。</p>
+        <p class="mut" style="margin-bottom:12px">Redis 是缓存：把常用数据临时存在内存里加速，如登录 token、验证码。这里配连接、看缓存里存了什么（键名匹配，上限 50 条展示）。主机填机器地址、端口默认 6379、数据库编号默认 0。配置保存需管理员，密码脱敏。</p>
         <div class="form">
-          <div class="field"><label>主机</label><input class="mono" v-model="redisCfg.redis_host" placeholder="127.0.0.1">
-            <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => redisCfg!.redis_host = v" /></div>
-          <div class="field"><label>端口</label><input type="number" v-model.number="redisCfg.redis_port">
-            <PickChips :options="[{label:'默认 6379',value:6379}]" @pick="(v: any) => redisCfg!.redis_port = v" /></div>
+          <div class="field"><label>主机（缓存在哪台机器）</label><input class="mono" v-model="redisCfg.redis_host" placeholder="如 127.0.0.1">
+            <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => redisCfg!.redis_host = v" /><div class="fielderror" v-if="fieldError('redis.host')">{{ fieldError('redis.host') }}</div></div>
+          <div class="field"><label>端口（默认 6379，范围 1~65535）</label><input type="number" v-model.number="redisCfg.redis_port">
+            <PickChips :options="[{label:'默认 6379',value:6379}]" @pick="(v: any) => redisCfg!.redis_port = v" /><div class="fielderror" v-if="fieldError('redis.port')">{{ fieldError('redis.port') }}</div></div>
           <div class="field"><label>数据库编号（默认 0）</label><input type="number" v-model.number="redisCfg.redis_db">
             <PickChips :options="[0,1,2,3].map((n: number) => ({ label: 'DB ' + n, value: n }))"
-              @pick="(v: any) => redisCfg!.redis_db = v" /></div>
+              @pick="(v: any) => redisCfg!.redis_db = v" /><div class="fielderror" v-if="fieldError('redis.db')">{{ fieldError('redis.db') }}</div></div>
           <div class="field"><label>用户名（可选）</label><input v-model="redisCfg.redis_username"></div>
           <div class="field"><label>密码（****** 表示不修改）</label>
             <input type="password" v-model="redisCfg.redis_password"></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <button class="btn" :disabled="!isGlobalAdmin" @click="saveRedis">保存</button>
+          <button class="btn" :disabled="!isGlobalAdmin || isBusy('saveRedis')" :title="isBusy('saveRedis') ? '保存中…' : '保存 Redis 配置'" @click="saveRedis">保存</button>
           <button class="btn ghost" @click="testRedis">测试连接</button>
           <input class="search" style="flex:none;width:200px" v-model="redisPattern" placeholder="键名模式，如 user:*" @keyup.enter="searchRedisKeys" @keyup.esc="redisPattern = '*'">
           <button class="chip" @click="searchRedisKeys">查看 key</button>
         </div>
         <p class="mut" v-if="redisMsg" style="margin-top:8px">{{ redisMsg }}</p>
         <table v-if="redisKeys.length" style="margin-top:10px">
-          <tr><th>key</th><th>类型</th><th>TTL</th><th>值预览</th></tr>
+          <tr><th>键名</th><th>类型</th><th>剩余秒数</th><th>值预览</th></tr>
           <tr v-for="k in redisKeys" :key="k.key">
             <td class="mono">{{ k.key }}</td><td class="mut">{{ k.type }}</td>
             <td class="mut">{{ k.ttl }}</td><td class="mono mut">{{ k.value_preview }}</td></tr>
@@ -3980,7 +4852,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
         <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
         <div class="sub">全部可增删改查，不分内置/自定义；删除/改名前查引用并提示影响用例编号+名称+步号。业务关键字可编排已有步骤组合，执行/导出时展开。</div></div>
-      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空" @click="searchClear('kw')">×</button></span>
+      <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('kw')">×</button></span>
         <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
         <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"
           :class="{ on: keywordCategory === c }" @click="keywordCategory = c">
@@ -3991,7 +4863,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mono"><b>{{ k.name }}</b><span class="mut" v-if="k.steps?.length"> · 组合 {{ k.steps.length }} 步</span></td>
           <td><span class="tag">{{ k.category }}</span></td>
           <td class="mut">{{ k.description }}</td>
-          <td class="mut">被 {{ k.ref_case_count }} 条用例引用</td>
+          <td class="mut">被 {{ k.ref_case_count ?? 0 }} 条用例引用</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="editKeyword(k)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteKeyword(k)">删除</button></td></tr>
@@ -4008,29 +4880,39 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card" v-if="keywordEdit">
         <div class="sect">{{ keywordEdit.id ? '编辑关键字' : '新增关键字' }}</div>
         <div class="form">
-          <div class="field"><label>关键字名称</label><input class="mono" v-model="keywordEdit.name">
-            <div class="help">改名会提示影响用例，并可同步更新引用</div></div>
+          <div class="field"><label>关键字名称 *</label><input class="mono" v-model="keywordEdit.name">
+            <div class="help">改名会提示影响用例，并可同步更新引用{{ keywordEdit.id ? `；当前被 ${keywords.find(k => k.id === keywordEdit?.id)?.ref_case_count ?? 0} 条用例引用` : '' }}</div>
+            <div class="fielderror" v-if="fieldError('keyword.name')">{{ fieldError('keyword.name') }}</div></div>
           <div class="field"><label>分类</label>
             <select v-model="keywordEdit.category"><option>操作</option><option>断言</option><option>业务</option></select></div>
           <div class="field full"><label>中文说明（填写用例时下拉显示）</label>
             <input v-model="keywordEdit.description"></div>
         </div>
+        <p class="mut" style="margin-top:12px" v-if="keywordEdit.id">
+          这一步要找页面元素吗？<b>{{ stepGuide(keywordEdit.name)?.needs_locator ? '要，填的时候选找法和文字' : '不用' }}</b> ·
+          这一步要填数据吗？<b>{{ stepGuide(keywordEdit.name)?.data ? '要：' + stepGuide(keywordEdit.name)?.data?.title : '不用' }}</b> ·
+          被 {{ keywords.find(k => k.id === keywordEdit?.id)?.ref_case_count ?? 0 }} 条用例引用</p>
+        <p class="mut" style="margin-top:12px" v-else>新关键字先起名字、写中文说明；要找元素/要填数据由下面组合步骤决定，保存后用例里就能选。</p>
         <div class="sect" style="margin-top:16px">业务组合步骤（可选；填了即为组合关键字，执行/导出展开）</div>
         <div v-for="(st, i) in keywordEdit.steps" :key="i" class="extractrow">
           <div class="kvrow assert">
             <div><label>步骤名称</label><input v-model="st.step_name" list="step-name-suggest"></div>
             <div><label>关键字</label>
               <select v-model="st.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
-            <button class="xbtn" @click="keywordEdit.steps.splice(i, 1)">×</button>
+            <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="keywordEdit.steps.splice(i, 1)">×</button>
           </div>
           <div class="form" style="margin-top:8px">
             <LocatorTpl v-if="stepNeeds(st.keyword).by" :target="st" />
-            <div class="field" v-if="stepNeeds(st.keyword).by"><label>定位方式</label>
-              <select v-model="st.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
-              <div class="help">{{ locatorGuide(st.by).help }}</div></div>
-            <div class="field" v-if="stepNeeds(st.keyword).value">
-              <label>{{ stepLocatorTitle(st.keyword) }}</label>
-              <input class="mono" v-model="st.value" :placeholder="'例：' + locatorGuide(st.by).example"></div>
+            <details class="advanced full" v-if="stepNeeds(st.keyword).by">
+              <summary>高级：技术定位写法（xpath / CSS，一般不用改）{{ st.by ? ' · 当前 ' + byLabel(st.by) : '' }}</summary>
+              <div class="form" style="margin-top:8px">
+              <div class="field"><label>定位方式</label>
+                <select v-model="st.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
+                <div class="help">{{ locatorGuide(st.by).help }}</div></div>
+              <div class="field" v-if="stepNeeds(st.keyword).value">
+                <label>{{ stepLocatorTitle(st.keyword) }}</label>
+                <input class="mono" v-model="st.value" :placeholder="'例：' + locatorGuide(st.by).example"></div>
+              </div></details>
             <div class="field" v-if="stepNeeds(st.keyword).data">
               <label>{{ stepDataGuide(st.keyword).title }}</label>
               <input class="mono" v-model="st.data" :placeholder="'例：' + stepDataGuide(st.keyword).example">
@@ -4039,9 +4921,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <p class="mut" v-if="stepUnusedNote(st.keyword)">{{ stepUnusedNote(st.keyword) }}</p>
           </div>
         </div>
-        <button class="addrow" @click="keywordEdit.steps.push({ step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null })">＋ 加组合步</button>
+        <button class="addrow" @click="keywordEdit.steps.push({ step_name: '', keyword: 'click', by: '', value: '', data: '', index: null })">＋ 加组合步</button>
         <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveKeyword">保存</button>
+          <button class="btn" :disabled="isBusy('saveKeyword')" :title="isBusy('saveKeyword') ? '保存中…' : '保存关键字'" @click="saveKeyword">保存</button>
           <button class="btn ghost" @click="keywordEdit = null">取消</button></div>
       </div>
     </section>
@@ -4058,19 +4940,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td><span class="tag">{{ t.kind === 'ui' ? 'UI' : '接口' }}</span></td>
           <td class="mut mono">{{ t.kind === 'ui' ? (t.steps?.length || 0) + ' 步骨架' :
             ((t.fields.method || '') + ' ' + (t.fields.path || '')) }}</td>
-          <td class="mut">{{ t.used_count }} 次 · {{ t.ref_case_count }} 条用例</td>
+          <td class="mut">累计套用 {{ t.used_count }} 次（只增不减，删用例不回退）· 现有 {{ t.ref_case_count }} 条用例引用</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite" @click="caseTemplateEdit = JSON.parse(JSON.stringify(t))">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteTemplate('case', t)">删除</button></td></tr>
-      </table><p class="mut" v-if="!caseTemplates.length" style="padding:12px">暂无用例模板。</p></div>
+      </table><div class="empty" v-if="!caseTemplates.length">暂无用例模板，点上方新建，或在用例列表「存模板」
+        <button class="chip" :disabled="!canWrite" @click="newCaseTemplate('api')">＋ 接口模板</button></div></div>
       <div class="card" v-if="caseTemplateEdit">
         <div class="sect">{{ caseTemplateEdit.id ? '编辑用例模板' : '新增用例模板' }}</div>
         <div class="form">
-          <div class="field"><label>模板名称</label><input v-model="caseTemplateEdit.name"></div>
+          <div class="field"><label>模板名称 *</label><input v-model="caseTemplateEdit.name"><div class="fielderror" v-if="fieldError('template.name')">{{ fieldError('template.name') }}</div></div>
           <div class="field"><label>类型</label>
             <div class="toolbar" style="margin:0">
-              <button class="chip kind-api" :class="{ on: caseTemplateEdit.kind === 'api' }" @click="caseTemplateEdit.kind = 'api'">接口</button>
-              <button class="chip kind-ui" :class="{ on: caseTemplateEdit.kind === 'ui' }" @click="caseTemplateEdit.kind = 'ui'">UI</button>
+              <button class="chip kind-api" :class="{ on: caseTemplateEdit.kind === 'api' }" @click="setTemplateKind('api')">接口</button>
+              <button class="chip kind-ui" :class="{ on: caseTemplateEdit.kind === 'ui' }" @click="setTemplateKind('ui')">UI</button>
             </div></div>
           <div class="field full"><label>说明</label><input v-model="caseTemplateEdit.description"></div>
           <template v-if="caseTemplateEdit.kind === 'api'">
@@ -4099,23 +4982,27 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           </template>
         </div>
         <template v-if="caseTemplateEdit.kind === 'ui'">
-          <div class="sect" style="margin-top:16px">步骤骨架</div>
+          <div class="sect" style="margin-top:16px">步骤骨架（默认带打开页面 + 断言成功提示，可改可删）</div>
           <div v-for="(st, i) in caseTemplateEdit.steps" :key="i" class="extractrow">
             <div class="kvrow assert">
               <div><label>步骤名称</label><input v-model="st.fields.step_name" list="step-name-suggest"></div>
               <div><label>关键字</label>
                 <select v-model="st.fields.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
-              <button class="xbtn" @click="caseTemplateEdit.steps.splice(i, 1)">×</button>
+              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="caseTemplateEdit.steps.splice(i, 1)">×</button>
             </div>
             <div class="form" style="margin-top:8px">
               <LocatorTpl v-if="stepNeeds(st.fields.keyword).by" :target="st.fields" />
-              <div class="field" v-if="stepNeeds(st.fields.keyword).by"><label>定位方式</label>
-                <select v-model="st.fields.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b">{{ b }}</option></select>
-                <div class="help">{{ locatorGuide(st.fields.by).help }}</div></div>
-              <div class="field" v-if="stepNeeds(st.fields.keyword).value">
-                <label>{{ stepLocatorTitle(st.fields.keyword) }}</label>
-                <input class="mono" v-model="st.fields.value"
-                  :placeholder="'例：' + locatorGuide(st.fields.by).example"></div>
+              <details class="advanced full" v-if="stepNeeds(st.fields.keyword).by">
+                <summary>高级：技术定位写法（xpath / CSS，一般不用改）{{ st.fields.by ? ' · 当前 ' + byLabel(st.fields.by) : '' }}</summary>
+                <div class="form" style="margin-top:8px">
+                <div class="field"><label>定位方式</label>
+                  <select v-model="st.fields.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
+                  <div class="help">{{ locatorGuide(st.fields.by).help }}</div></div>
+                <div class="field" v-if="stepNeeds(st.fields.keyword).value">
+                  <label>{{ stepLocatorTitle(st.fields.keyword) }}</label>
+                  <input class="mono" v-model="st.fields.value"
+                    :placeholder="'例：' + locatorGuide(st.fields.by).example"></div>
+                </div></details>
               <div class="field" v-if="stepNeeds(st.fields.keyword).data">
                 <label>{{ stepDataGuide(st.fields.keyword).title }}</label>
                 <input class="mono" v-model="st.fields.data"
@@ -4126,10 +5013,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <p class="mut" v-if="stepUnusedNote(st.fields.keyword)">{{ stepUnusedNote(st.fields.keyword) }}</p>
             </div>
           </div>
-          <button class="addrow" @click="caseTemplateEdit.steps.push({ fields: { step_num: caseTemplateEdit.steps.length + 1, step_name: '', keyword: 'click', by: 'xpath', value: '', data: '', index: null } })">＋ 加一步</button>
+          <button class="addrow" @click="caseTemplateEdit.steps.push({ fields: { step_num: caseTemplateEdit.steps.length + 1, step_name: '', keyword: 'click', by: '', value: '', data: '', index: null } })">＋ 加一步</button>
         </template>
         <div style="margin-top:14px;display:flex;gap:8px">
-          <button class="btn" @click="saveCaseTemplate">保存</button>
+          <button class="btn" :disabled="isBusy('saveTemplate')" :title="isBusy('saveTemplate') ? '保存中…' : '保存用例模板'" @click="saveCaseTemplate">保存</button>
           <button class="btn ghost" @click="caseTemplateEdit = null">取消</button></div>
       </div>
     </section>
@@ -4156,20 +5043,20 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="card"><div class="sect">修改密码</div>
         <div class="form">
-          <div class="field"><label>原密码</label><input type="password" v-model="pwdForm.old_password"></div>
-          <div class="field"><label>新密码（至少 6 位）</label><input type="password" v-model="pwdForm.new_password"></div>
+          <div class="field"><label>原密码 *</label><input type="password" v-model="pwdForm.old_password"><div class="fielderror" v-if="fieldError('pwd.old')">{{ fieldError('pwd.old') }}</div></div>
+          <div class="field"><label>新密码 *（至少 6 位）</label><input type="password" v-model="pwdForm.new_password"><div class="fielderror" v-if="fieldError('pwd.new')">{{ fieldError('pwd.new') }}</div></div>
         </div>
-        <div style="margin-top:12px"><button class="btn" @click="changePassword">修改密码</button>
+        <div style="margin-top:12px"><button class="btn" :disabled="isBusy('changePassword')" @click="changePassword">修改密码</button>
           <span class="mut"> 修改后其他设备登录失效。</span></div>
       </div>
       <div class="card"><div class="sect">其他工具</div>
         <table>
           <tr><td>Mock 服务</td><td><span class="tag ok">已实现</span>
-            <span class="mut"> 「Mock」页维护规则，/mock/{path} 按规则返回；is_mock 用例 mock_url 填 builtin</span></td></tr>
+            <span class="mut"> 「Mock」页维护规则，按路径返回；用例选「走模拟服务」、环境模拟地址点「内建」即指向本服务</span></td></tr>
           <tr><td>Allure 报告</td><td><span class="tag ok">已接</span>
-            <span class="mut"> 执行生成 allure-results；装 allure CLI 后报告页可生成 Allure 报告与离线单文件（--single-file），未装时降级平台单文件并标注</span></td></tr>
+            <span class="mut"> 执行后生成 Allure 数据；本地装了 Allure 工具时可生成离线单文件，未装时用平台单文件并标注</span></td></tr>
           <tr><td>定时任务</td><td><span class="tag ok">已实现</span>
-            <span class="mut"> 「套件/定时」页 cron 定时触发套件</span></td></tr>
+            <span class="mut"> 「定时任务」页点选频率定时触发套件</span></td></tr>
         </table></div>
     </section>
   </div>
@@ -4194,7 +5081,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </template>
       <template v-else-if="impactModal.impact.tier === 'fold'">
         <div class="toolbar" style="margin-top:10px">
-          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="按编号/名称过滤（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空" @click="searchClear('impact')">×</button></span>
+          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="按编号/名称过滤（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('impact')">×</button></span>
           <button class="chip" @click="copyImpactList(impactModal.impact.refs)">复制影响清单</button>
         </div>
         <details v-for="(g, gi) in impactGroups(impactModal.impact)" :key="g.feature"
@@ -4213,7 +5100,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <template v-else>
         <p class="mut" style="margin-top:10px">影响超过 50 条，全量清单分页查看（每页 50 条）：</p>
         <div class="toolbar" style="margin-top:8px">
-          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="搜索编号/名称（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空" @click="searchClear('impact')">×</button></span>
+          <span class="searchwrap"><input class="search" v-model="impactSearchInput" placeholder="搜索编号/名称（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('impact')" @keyup.esc="searchClear('impact')"><button v-if="impactSearchInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('impact')">×</button></span>
           <button class="chip" @click="loadImpactPage(1)">搜索</button>
           <button class="chip" @click="download(impactModal.listPath + '?export=csv', 'impact.csv')">导出清单 CSV</button>
         </div>
@@ -4263,30 +5150,46 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
   <div class="mask" v-if="showImport" @click.self="showImport = false">
     <div class="modal">
       <h3 style="font-size:17px">导入用例</h3>
-      <p class="mut" style="margin-top:6px">自动识别接口（22 列）与 UI（12 列）两种格式；字段、类型、Sheet 与行序无损保留。</p>
-      <div class="field" style="margin-top:12px"><label>编号已存在时（导入冲突）</label>
+      <p class="mut" style="margin-top:6px">只接受 .xlsx 文件，自动识别两种格式：接口用例 22 列、UI 用例 12 列；
+        字段、类型、页签与行序无损保留。导入到当前项目「{{ currentProject?.name }}」。</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="chip" @click="download('/api/template/api', 'api_template.xlsx')">下载接口模板（22 列）</button>
+        <button class="chip" @click="download('/api/template/ui', 'ui_template.xlsx')">下载 UI 模板（12 列）</button>
+      </div>
+      <div class="field" style="margin-top:12px"><label>编号已存在时怎么办（默认报错）</label>
         <select v-model="importConflict">
-          <option value="error">报错：整批不导入（默认）</option>
-          <option value="overwrite">覆盖已有用例</option>
-          <option value="skip">跳过冲突行</option>
-        </select></div>
-      <label class="drop" style="display:block">点击选择 .xlsx 文件
-        <input type="file" accept=".xlsx" style="display:none" @change="onImportFile"></label>
+          <option value="error">报错：整批不导入，先改编号再导（默认）</option>
+          <option value="overwrite">覆盖：用文件里的内容替换已有同编号用例</option>
+          <option value="skip">跳过：同编号行不导入，其余正常导入</option>
+        </select>
+        <div class="help">{{ importConflict === 'overwrite'
+          ? '注意：覆盖后已有用例内容被替换，不能撤销。'
+          : importConflict === 'skip' ? '跳过的行数会在结果里报出来。'
+          : '只要有一条编号冲突，整批都不导入。' }}</div></div>
+      <label class="drop" style="display:block" :style="isBusy('import') ? 'opacity:.6;pointer-events:none' : ''">
+        {{ isBusy('import') ? '导入中…' : '点击选择 .xlsx 文件（选好立即导入）' }}
+        <input type="file" accept=".xlsx" style="display:none" :disabled="isBusy('import')"
+          @change="onImportFile"></label>
       <div v-if="importResult">
         <table>
           <tr><th>识别结果</th><th>内容</th></tr>
-          <tr><td>格式</td><td class="mut">{{ importResult.kind }} · Sheet：{{ importResult.sheets.join('、') }}</td></tr>
-          <tr><td>导入</td><td class="mut">接口 {{ importResult.imported.api }} 条 · UI {{ importResult.imported.ui }} 条</td></tr>
-          <tr><td>校验</td><td><span class="tag" :class="importResult.errors.length ? 'bad' : 'ok'">
-            {{ importResult.errors.length ? importResult.errors.length + ' 处错误' : '通过' }}</span></td></tr>
+          <tr><td>格式</td><td class="mut">{{ importResult.kind === 'ui' ? 'UI 用例（12 列）'
+            : importResult.kind === 'api' ? '接口用例（22 列）' : '未识别'
+            }}<template v-if="importResult.sheets?.length"> · 页签：{{ importResult.sheets.join('、') }}</template></td></tr>
+          <tr><td>导入</td><td class="mut">接口 {{ importResult.imported?.api ?? 0 }} 条 · UI {{ importResult.imported?.ui ?? 0 }} 条</td></tr>
+          <tr><td>校验</td><td><span class="tag" :class="importResult.errors?.length ? 'bad' : 'ok'">
+            {{ importResult.errors?.length ? importResult.errors.length + ' 行有误未导入' : '通过' }}</span></td></tr>
         </table>
-        <p class="mut" v-if="importResult.detail" style="color:var(--bad)">{{ importResult.detail }}</p>
+        <p class="mut" v-if="importResult.detail" style="color:var(--bad);margin-top:8px">{{ importResult.detail }}</p>
         <p class="mut" v-for="(c, i) in importResult.conflicts || []" :key="'c'+i">
-          冲突：{{ c.kind }} 编号 {{ c.case_uid }}（{{ c.sheet }}）</p>
+          编号冲突：{{ c.kind === 'ui' ? 'UI' : '接口' }}用例 {{ c.case_uid }}（页签 {{ c.sheet }}）已存在</p>
         <p class="mut" v-if="importResult.skipped || importResult.overwritten">
           跳过 {{ importResult.skipped }} 条 · 覆盖 {{ importResult.overwritten }} 条</p>
-        <p class="mut" v-for="(e, i) in importResult.errors" :key="i">
-          {{ e.sheet }} 第 {{ e.row }} 行 {{ e.col }}：{{ e.message }}</p>
+        <template v-if="importResult.errors?.length">
+          <div class="sect" style="margin-top:12px;font-size:13.5px">逐行错误（改好后重新导入这些行）</div>
+          <p class="mut" v-for="(e, i) in importResult.errors" :key="i" style="color:var(--bad)">
+            页签「{{ e.sheet }}」第 {{ e.row }} 行「{{ importColLabel(e.col) }}」列：{{ e.message }}（这一行未导入）</p>
+        </template>
       </div>
       <div style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end">
         <button class="btn ghost" @click="showImport = false">关闭</button></div>

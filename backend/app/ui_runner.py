@@ -1,9 +1,9 @@
-"""UI case runner: Selenium headless Chrome, 33 keywords.
+"""UI case runner: Selenium headless Chrome, 34 keywords.
 
 Semantics mirror the old kdt-ui-auto-framework (core/keywords.py,
 assert_keywords.py, business_keywords.py) without copying its eval() usage:
 dict-shaped `data` cells are parsed with ast.literal_eval, step strings are
-rendered with Jinja2 against extracted variables (get_attribute).
+rendered with Jinja2 against extracted variables (extract_text/get_attribute).
 
 Differences from the old framework, on purpose:
 - Element lookup failure raises with a clear message instead of returning
@@ -416,14 +416,45 @@ class UiKeywords:
         self._locate("xpath", "//span[.='登 录']").click()
         return f"登录系统（账号 {data['username']}，密码已脱敏）"
 
-    def get_attribute(self, step):
-        spec = parse_data_dict(step.get("data"), "get_attribute")
+    @staticmethod
+    def _extract_spec(step, keyword, example):
+        spec = parse_data_dict(step.get("data"), keyword)
         if len(spec) != 1:
-            raise StepError("get_attribute 的 data 应为单组键值对 {'保存到的变量名': '属性名'}")
-        (key, attribute_name), = spec.items()
-        value = self.find(step).get_attribute(str(attribute_name))
-        self.variables[str(key)] = value
+            raise StepError(f"{keyword} 的 data 应为单组键值对 {example}")
+        (key, what), = spec.items()
+        key = str(key).strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise StepError(
+                f"{keyword} 保存到的变量名不合法：{key!r}，变量名应为字母/下划线"
+                "开头、字母数字下划线组成，建议如 order_no（订单号）、token（令牌），"
+                "后续用 {{变量名}} 引用")
+        return key, what
+
+    def get_attribute(self, step):
+        """提取元素属性保存到变量：data={'变量名': '属性名'}。"""
+        key, attribute_name = self._extract_spec(
+            step, "get_attribute", "{'保存到的变量名': '属性名'}")
+        if attribute_name is None or str(attribute_name).strip() == "":
+            raise StepError("get_attribute 的属性名不能为空，如 {'row_id': 'data-id'}；"
+                            "要提取元素文本请用 extract_text")
+        value = self.find(step).get_attribute(str(attribute_name).strip())
+        self.variables[key] = value
         return f"提取 {key} = {value!r}（属性 {attribute_name}）"
+
+    def extract_text(self, step):
+        """把元素文本保存到变量：data={'变量名': 'text'}（或人话 '文本'）；
+        值填属性名时提取该属性（与 get_attribute 同口径）。"""
+        key, what = self._extract_spec(
+            step, "extract_text", "{'保存到的变量名': 'text'}")
+        what_text = "" if what is None else str(what).strip()
+        element = self.find(step)
+        if what_text in ("", "text", "文本", "inner_text"):
+            value = element.text
+            self.variables[key] = value
+            return f"提取文本 {key} = {value!r}"
+        value = element.get_attribute(what_text)
+        self.variables[key] = value
+        return f"提取 {key} = {value!r}（属性 {what_text}）"
 
 
 def run_ui_case(case_fields, steps, env, variables, screenshot_dir=None,

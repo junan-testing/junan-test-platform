@@ -1,4 +1,4 @@
-"""关键字逐步填写说明：33 个全覆盖，needs_locator/data 语义与 ui_runner 一致。
+"""关键字逐步填写说明：34 个全覆盖，needs_locator/data 语义与 ui_runner 一致。
 
 Leo 反馈业务组合步骤最后参数「数据 data」填法不明：表单按此数据源动态
 显示中文标题+说明+示例，不需要 data/定位的关键字直接隐藏。
@@ -10,8 +10,8 @@ from app.ui_runner import BY_ALIASES
 GUIDE = {g["keyword"]: g for g in KEYWORD_STEP_GUIDE}
 
 
-def test_guide_covers_exactly_33_keywords():
-    assert len(KEYWORD_STEP_GUIDE) == 33
+def test_guide_covers_exactly_34_keywords():
+    assert len(KEYWORD_STEP_GUIDE) == 34
     assert set(GUIDE) == KEYWORDS
 
 
@@ -65,6 +65,6 @@ def test_locator_by_guide_covers_all_by_options():
 
 def test_field_guide_serves_keyword_steps(client):
     data = client.get("/api/tools/field-guide").json()
-    assert len(data["keyword_steps"]) == 33
+    assert len(data["keyword_steps"]) == 34
     assert data["locator_by"]["xpath"]["example"] == "//button[text()='新增']"
     assert FIELD_GUIDE["keyword_steps"] is KEYWORD_STEP_GUIDE

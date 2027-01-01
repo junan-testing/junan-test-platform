@@ -330,7 +330,7 @@ class Keyword(models.Model):
     """UI 关键字（不分内置/自定义，全部增删改查）。
 
     steps 非空为业务关键字：由已有关键字步骤组合，执行/导出时展开。
-    预置 33 个按项目懒初始化（core/assets.ensure_presets）。
+    预置 34 个按项目懒初始化（core/assets.ensure_presets）。
     """
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="keywords")
     name = models.CharField(max_length=80)

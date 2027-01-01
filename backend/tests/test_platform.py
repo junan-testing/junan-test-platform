@@ -114,7 +114,7 @@ def test_db_test_failure_and_keywords(client):
     r = client.get("/api/tools/keywords")
     assert r.status_code == 200
     data = r.json()
-    assert data["total"] == 33
+    assert data["total"] == 34
     groups = {g["group"]: [k["name"] for k in g["keywords"]] for g in data["groups"]}
     assert set(groups) == {"操作", "断言", "业务"}
     assert "assert_text" in groups["断言"] and "login" in groups["业务"]

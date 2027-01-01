@@ -65,7 +65,7 @@ API_FIELDS_GUIDE = [
      "description": "高级用法，一般用「从返回里取」就够了。",
      "example": "保存 id"},
     {"field": "variables", "group": "提取", "title": "变量引用 {{变量名}}",
-     "description": "前面用例提取的变量（jsonExData/sqlExData/reExData），在后面用例的 path/headers/params/data/json/check/SQL 等任意文本里用 {{变量名}} 引用，执行时替换。变量按执行顺序传递：提取的用例必须排在引用它的用例之前（看 order）。并行执行时变量不跨用例传递，依赖变量的用例请串行。",
+     "description": "前面用例提取的变量（jsonExData/sqlExData/reExData，或 UI 的 extract_text 把元素文本保存到变量），在后面用例的 path/headers/params/data/json/check/SQL 等任意文本里用 {{变量名}} 引用，执行时替换。变量名建议用英文小写加下划线，如 order_no（订单号）、token（令牌）。变量按执行顺序传递：提取的用例必须排在引用它的用例之前（看 order）。并行执行时变量不跨用例传递，依赖变量的用例请串行。",
      "example": '{"x-auth-token":"{{token}}"}'},
     {"field": "function_call", "group": "请求", "title": "函数调用与验证码识别（未实现）",
      "description": "旧框架登录用例在 data 里写 get_res_sn_text()[\"sn\"] 和 get_res_sn_text()[\"text\"]：该函数先请求验证码接口拿到 sn，再 OCR 识别验证码图片文字，返回 {\"sn\": ..., \"text\": ...}。注意调用次数配对：sn 与 text 必须来自同一次验证码请求，旧框架靠函数内部缓存保证两次调用拿到同一组，改写时不要拆成两次独立获取。平台当前状态：函数调用类前置处理未实现，含函数调用的单元格执行时会明确报错、不会假装通过；验证码 OCR 接入在后续规划中。当前替代：把验证码相关用例 is_true 设为停用，或在测试环境使用固定验证码后直接填值。",
@@ -102,16 +102,16 @@ UI_FIELDS_GUIDE = [
      "description": "这一步做什么，写给人看的说明，会出现在步骤级执行结果里。",
      "example": "点击仓库/库区菜单"},
     {"field": "keyword", "group": "步骤", "title": "关键动作",
-     "description": "33 个关键字之一：操作（open/click/input/clear/wait/shot/refresh/forward/back/switch_to_window/select_by_text/select_by_value/accept_alert/dismiss_alert/scroll_to/execute_js/double_click/right_click/move_to_element/drag_and_drop/enter/upload/switch_to_frame/switch_to_default_content/find/locate）、断言（assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist）、业务（login/get_attribute）。完整清单见工具页。未知关键字导入时报错。",
+     "description": "34 个关键字之一：操作（open/click/input/clear/wait/shot/refresh/forward/back/switch_to_window/select_by_text/select_by_value/accept_alert/dismiss_alert/scroll_to/execute_js/double_click/right_click/move_to_element/drag_and_drop/enter/upload/switch_to_frame/switch_to_default_content/find/locate/extract_text）、断言（assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist）、业务（login/get_attribute）。extract_text 把元素文本保存到变量，get_attribute 提取元素属性保存到变量。完整清单见工具页。未知关键字导入时报错。",
      "example": "click"},
     {"field": "by", "group": "步骤", "title": "定位方式",
      "description": "元素定位方式：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。旧用例以 xpath 为主，如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",
      "example": "xpath"},
     {"field": "value", "group": "步骤", "title": "元素信息",
-     "description": "与 by 配对的定位表达式。支持 {{变量名}} 引用 get_attribute 提取的变量。元素定位等待上限 10 秒，超时该步失败并截图。",
+     "description": "与 by 配对的定位表达式。支持 {{变量名}} 引用 extract_text/get_attribute 提取的变量。元素定位等待上限 10 秒，超时该步失败并截图。",
      "example": "//span[.='仓库/库区']"},
     {"field": "data", "group": "步骤", "title": "数据",
-     "description": "关键字的数据：open 填 URL（相对路径会拼环境 base_url）；input 填要输入的文本；wait 填秒数；assert_* 填预期包含的文本/URL/标题；select_by_text/value 填选项文本/value；switch_to_window 填窗口索引（从 0 开始）；scroll_to 填 {'x':0,'y':1000}；drag_and_drop 填 {'by':'xpath','value':'目标定位'}；upload 填服务器本地文件路径；execute_js 填 JS 代码；login/get_attribute 填字典（见下）。支持 {{变量名}}。",
+     "description": "关键字的数据：open 填 URL（相对路径会拼环境 base_url）；input 填要输入的文本；wait 填秒数；assert_* 填预期包含的文本/URL/标题；select_by_text/value 填选项文本/value；switch_to_window 填窗口索引（从 0 开始）；scroll_to 填 {'x':0,'y':1000}；drag_and_drop 填 {'by':'xpath','value':'目标定位'}；upload 填服务器本地文件路径；execute_js 填 JS 代码；login/get_attribute/extract_text 填字典（见下）。支持 {{变量名}}。",
      "example": "TEST-WH7"},
     {"field": "index", "group": "步骤", "title": "第几个相同元素",
      "description": "定位到一组元素时取第几个（从 0 开始），如页面上有多个「确 定」按钮取第 2 个填 1。只定位单个元素时留空。",
@@ -122,12 +122,15 @@ UI_FIELDS_GUIDE = [
     {"field": "login", "group": "业务关键字", "title": "登录（业务关键字）",
      "description": "data 填字典 {'username':'账号','password':'密码','code':'验证码'}。执行时打开环境 base_url（也可在 data 里加 'url' 指定登录页），按 placeholder 定位账号/密码/验证码输入框填写，再点「登 录」。密码在日志与报告中脱敏。code 可留空字符串（测试环境固定验证码场景按实际填）。",
      "example": "{'username': 'your-username', 'password': 'your-password', 'code': '2'}"},
-    {"field": "get_attribute", "group": "业务关键字", "title": "提取元素属性",
+    {"field": "get_attribute", "group": "业务关键字", "title": "提取元素属性保存到变量",
      "description": "data 填单组键值对 {'保存到的变量名':'属性名'}：读取 by/value 定位元素的该属性存入变量，后续步骤用 {{变量名}} 引用（常用于动态 id 拼接定位）。",
      "example": "{'row_id': 'data-id'}"},
+    {"field": "extract_text", "group": "操作关键字", "title": "把元素文本保存到变量",
+     "description": "data 填单组键值对 {'保存到的变量名':'text'}（也可写人话 {'变量名':'文本'}）：读取 by/value 定位元素的文本存入变量，后续步骤用 {{变量名}} 引用。值填属性名（如 data-id）时提取该属性。",
+     "example": "{'order_no': 'text'}"},
 ]
 
-# 33 个关键字逐步填写说明（语义以 ui_runner.UiKeywords 为准）：
+# 34 个关键字逐步填写说明（语义以 ui_runner.UiKeywords 为准）：
 # needs_locator=False 时编辑表单不露 by/value；data=None 时不露数据框
 # （不用填）；data 有值时给中文标题+说明+真实示例，表单动态显示。
 # locator_title 是 value 框的标题（要定位的是什么元素）。
@@ -200,8 +203,11 @@ KEYWORD_STEP_GUIDE = [
         "填字典 {'username': '账号', 'password': '密码', 'code': '验证码'}；登录页不是环境 base_url 时再加 'url'。不用填定位。",
         "{'username': 'your-username', 'password': 'your-password', 'code': '2'}")),
     _kw("get_attribute", True, "要提取属性的元素定位", _data(
-        "要提取的属性", "填单组键值对 {'保存到的变量名': '属性名'}，后续步骤用 {{变量名}} 引用。",
+        "要提取的属性", "填单组键值对 {'保存到的变量名': '属性名'}，把元素属性保存到变量，后续步骤用 {{变量名}} 引用。",
         "{'row_id': 'data-id'}")),
+    _kw("extract_text", True, "要提取文本的元素定位", _data(
+        "保存到的变量", "填单组键值对 {'保存到的变量名': 'text'}（也可写 {'变量名': '文本'}），把元素文本保存到变量，后续步骤用 {{变量名}} 引用；值填属性名则提取属性。",
+        "{'order_no': 'text'}")),
 ]
 
 # 定位方式 by -> value 怎么填（说明+示例），表单随所选 by 动态显示

@@ -50,7 +50,7 @@ def parse_assertions(fields):
                 rows.append({"type": "status_code", "value": str(parsed["status_code"])})
             if "code" in parsed:
                 rows.append({"type": "code", "value": str(parsed["code"])})
-            strs = parsed.get("str") or []
+            strs = parsed.get("str") or parsed.get("contains") or []
             for s in strs if isinstance(strs, (list, tuple)) else [strs]:
                 if s:
                     rows.append({"type": "contains", "value": str(s)})
@@ -78,8 +78,10 @@ def parse_assertions(fields):
         return rows
     if check:
         expected = fields.get("expected")
-        if str(check) == "status_code":
-            rows.append({"type": "status_code",
+        check_name = {"返回状态是": "status_code", "返回码是": "code",
+                      "包含文字": "contains"}.get(str(check).strip(), str(check))
+        if check_name in ("status_code", "code", "contains", "time"):
+            rows.append({"type": check_name,
                          "value": "" if expected is None else str(expected)})
         else:
             rows.append({"type": "field_equals", "field": str(check),
