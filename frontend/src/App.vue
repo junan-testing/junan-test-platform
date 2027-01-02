@@ -52,7 +52,8 @@ function settleConfirm(ok: boolean) {
   confirmState.value?.resolve(ok); confirmState.value = null
 }
 const pendingWrites = ref(0)
-const navOpen = ref(localStorage.getItem('tp_nav_open') !== '0')
+const navOpen = ref(localStorage.getItem('tp_nav_open')
+  ? localStorage.getItem('tp_nav_open') === '1' : window.innerWidth > 760)
 function toggleNav() { navOpen.value = !navOpen.value; localStorage.setItem('tp_nav_open', navOpen.value ? '1' : '0') }
 const writeSeconds = ref(0)
 let writeTimer: any = null
@@ -3886,6 +3887,7 @@ async function goPage(key: string) {
   if (key !== page.value && anyEditDirty() &&
       !await askConfirm('当前有未保存的修改，切走后修改还留着，回来继续改；确定切走？')) return
   page.value = key
+  if (window.innerWidth <= 760) navOpen.value = false
 }
 function goApiModule(feature: string) {
   featureFilter.value = feature === '未分模块' ? '' : feature; page.value = 'api'
@@ -4862,7 +4864,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>接口用例</h1>
         <div class="sub">Excel 22 列，导入导出无损往返；导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
-        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
         <button class="chip" @click="download('/api/template/api', 'api_template.xlsx', '接口用例模板已下载：api_template.xlsx（22 列）')">下载模板</button>
@@ -5134,7 +5135,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>UI 用例</h1>
         <div class="sub">Excel 12 列，导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
-        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" @click="download('/api/template/ui', 'ui_template.xlsx', 'UI 用例模板已下载：ui_template.xlsx（12 列）')">下载模板</button>
@@ -5411,7 +5411,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'run'">
       <div class="top"><h1>测试报告</h1><span class="sp"></span>
-        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="btn" :disabled="!canWrite || runBusyHere('api')"
           :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在执行中' : '在当前环境执行接口用例'"
           @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
@@ -5450,7 +5449,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <h3>报告详情 · {{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}执行 #{{ currentRun.id }}
           <span class="tag" :class="currentRun.kind === 'ui' ? 'ui' : 'api'">{{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}</span>
           <span class="mut">· {{ currentRun.env_name }} 环境 · {{ currentRun.created_at?.slice(0, 19).replace('T', ' ') }} · {{ currentRun.status === 'finished' ? '已完成' : '执行中' }}</span>
-          <span style="float:right;display:inline-flex;gap:8px;align-items:center">
+          <span class="reportactions" style="float:right;display:inline-flex;gap:8px;align-items:center">
             <button class="iconbtn wide" title="导出离线 Allure 单文件 HTML，双击即可打开"
               aria-label="导出离线 Allure 单文件 HTML"
               @click="download(`/api/reports/${currentRun.id}/allure-offline.html`, `run_${currentRun.id}_allure_offline.html`)">

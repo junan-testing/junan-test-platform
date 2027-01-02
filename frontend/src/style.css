@@ -605,3 +605,21 @@ html,body{overflow-x:clip}
   .listtable th:nth-child(2),.listtable td:nth-child(2){min-width:92px}
   .listtable th:nth-child(3),.listtable td:nth-child(3){position:static;box-shadow:none;min-width:130px}
 }
+
+/* 手机全站兼容（约390px）：抽屉可关、菜单/弹窗/表单不溢出、按钮可点 */
+.ddopt{white-space:normal;word-break:break-word}
+.dd-full .ddbtn>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:760px){
+  .navtoggle{position:relative;z-index:71}
+  .nav{box-shadow:8px 0 24px rgba(0,0,0,.18)}
+  .top .ddmenu{left:auto;right:0}
+  .colpickbox{min-width:0;width:min(320px,calc(100vw - 24px))}
+  .card{-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y}
+  .chip{padding:9px 14px}
+  .delbtn{padding:8px 8px}
+  .modal{padding:16px}
+  input:not([type=checkbox]):not([type=radio]),textarea{font-size:16px}
+  .sheetgrid input{font-size:12.5px}
+  .reportactions{float:none!important;display:flex;flex-wrap:wrap;margin-top:8px}
+  .btn{min-width:0}
+}
