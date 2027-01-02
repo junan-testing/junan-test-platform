@@ -32,7 +32,7 @@ def test_registry_matches_implementation_exactly():
         assert k["implementation"] if "implementation" in k else True
     overview = builtin_keyword_overview()
     assert len(overview) == 34
-    assert all(k["builtin"] and k["implementation"] == "平台内置实现"
+    assert all(k["builtin"] and k["implementation"] == "内置"
                for k in overview)
 
 

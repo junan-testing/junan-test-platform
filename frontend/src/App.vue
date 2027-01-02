@@ -858,13 +858,13 @@ async function deleteSuite(suite: AnyObj) {
   })
 }
 async function runSuite(suite: AnyObj) {
-  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行套件（执行在本地平台服务上跑）'; return }
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行套件'; return }
   await runBusy('runSuite:' + suite.id, () => guard(async () => {
     const run = await api(`/api/suites/${suite.id}/run`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: '{}' })
     trackRun(run)
     if (page.value === 'run') { currentRun.value = run; expandedResult.value = null }
-    toast(`${run.env_name} 环境套件「${suite.name}」已在后台执行，可切换环境或页面`)
+    toast(`${run.env_name} 环境套件「${suite.name}」已开始执行`)
   }))
 }
 function buildCron(): string {
@@ -1042,7 +1042,7 @@ async function saveVariable() {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variableEdit.value?.name || '')) {
     const sug = suggestVarName(variableEdit.value?.name || '')
     setFieldError('variable.name',
-      `只能用字母、数字、下划线，且不能以数字开头，如 token、order_no；「${variableEdit.value?.name}」可改成「${sug}」（点下方按钮采用，不会偷偷改）`)
+      `只能用字母、数字、下划线，且不能以数字开头，如 token、order_no；「${variableEdit.value?.name}」可改成「${sug}」（点下方按钮采用）`)
     message.value = `变量名不对，可改成「${sug}」`; return }
   await runBusy('saveVariable', async () => {
     const v = variableEdit.value!
@@ -2969,7 +2969,7 @@ const KEY_HINTS: AnyObj = {
     '22 列左右滚动查看全部，编号/标题冻结',
     '编号自动生成（模块英文名_序号，如 login_0003），不可编辑；删除后序号不复用',
     '双击单元格直接编辑，或点表格最后一行「＋ 添加行」在表格里加行填写；新增用例走编辑页',
-    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；接口 / UI 分别缓存上次选择的页码和每页条数，刷新恢复；查询时临时回第 1 页且不覆盖缓存，清空查询恢复缓存页码，查询中翻页不缓存；切每页条数回第 1 页并缓存',
+    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；切每页条数回第 1 页',
     '左上角全选只选当前页，翻页 / 查询 / 切每页条数后勾选清空',
     '单行显示时过长内容省略，双击编辑时换行显示，提交后仍单行显示；表上可切换换行显示',
     '花括号数据与 SQL 自动分色：换行显示时缩进成多行看层级，单行显示时分色省略；单行 SQL 关键字 / 字符串 / 数字同样分色',
@@ -2984,7 +2984,7 @@ const KEY_HINTS: AnyObj = {
     '改步骤序号是插入：如 4 改 2，原 2、3 顺势后延；只动步骤，前方合并格不动，焦点仍在本行',
     '子步骤可拖序号旁 ⋮⋮ 上下拖拽排序（只在本条用例内），拖时虚线显示落点，松手插入顺延、步骤序号自动重编，合并格不动，焦点仍在本行',
     'UI 分页按步骤行数算，整条用例不拆页',
-    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；接口 / UI 分别缓存上次选择的页码和每页条数，刷新恢复；查询时临时回第 1 页且不覆盖缓存，清空查询恢复缓存页码，查询中翻页不缓存；切每页条数回第 1 页并缓存',
+    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；切每页条数回第 1 页',
     '左上角全选只选当前页，翻页 / 查询 / 切每页条数后勾选清空',
     '单行显示时过长内容省略，双击编辑时换行显示，提交后仍单行显示；表上可切换换行显示',
     '花括号数据自动美化分色：换行显示时缩进成多行看层级，单行显示时分色省略',
@@ -3299,24 +3299,23 @@ async function startRun(body: AnyObj) {
   trackRun(run)
   if (page.value === 'run') { currentRun.value = run; expandedResult.value = null }
   if (run.warning) message.value = '⚠ ' + run.warning
-  toast(`${run.env_name} 环境${kindLabel(run.kind)}用例已在后台执行，可切换环境或页面，` +
-    '切回来状态照常显示')
+  toast(`${run.env_name} 环境${kindLabel(run.kind)}用例已开始执行`)
   return run
 }
 async function runApi(ids: number[] = []) {
-  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上发真实请求）'; return }
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行'; return }
   if (!inRange(concurrency.value, 1, 16)) { message.value = '并发数填 1~16 的整数（默认 1 串行）'; return }
   const env = envName.value  // 启动环境就此锁定，之后切环境不影响本次执行
-  if (runBusyHere('api')) { message.value = `${env} 环境接口用例正在后台执行中，等它跑完再执行；切换到其他环境可另行执行`; return }
+  if (runBusyHere('api')) { message.value = `${env} 环境接口用例正在执行中，跑完后再执行；也可切换到其他环境执行`; return }
   await runBusy('runApi:' + env, () => guard(async () => {
     await startRun(pidBody({ case_ids: ids, env_name: env, kind: 'api',
                      concurrency: concurrency.value }))
   }))
 }
 async function runUi(ids: number[] = []) {
-  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上用本机 Chrome 跑）'; return }
+  if (!canWrite.value) { message.value = '当前账号仅查看，不能执行'; return }
   const env = envName.value
-  if (runBusyHere('ui')) { message.value = `${env} 环境UI用例正在后台执行中，等它跑完再执行；切换到其他环境可另行执行`; return }
+  if (runBusyHere('ui')) { message.value = `${env} 环境UI用例正在执行中，跑完后再执行；也可切换到其他环境执行`; return }
   await runBusy('runUi:' + env, () => guard(async () => {
     await startRun(pidBody({ case_ids: ids, env_name: env, kind: 'ui' }))
   }))
@@ -3519,7 +3518,7 @@ async function saveEnvEdit() {
   for (const [di, d] of (e0.datasources || []).entries()) {
     if (!dsTouched(d) && (e0.datasources || []).length > 1) {
       failField('env.ds.name',
-        `第 ${di + 1} 个数据源什么都没填：填名称、主机、库名，或删掉这一行（空行不会再保存成默认假数据）`)
+        `第 ${di + 1} 个数据源什么都没填：填名称、主机、库名，或删掉这一行`)
       return }
     if (!validateDsFields(d, 'env.ds')) {
       const first = Object.values(formErrors.value)[0]
@@ -3987,7 +3986,7 @@ async function applyCaseTemplate(t: AnyObj) {
     if (t.steps?.length) editingUi.value.steps = JSON.parse(JSON.stringify(t.steps))
   }
   onFeatureInput((t.kind === 'api' ? editingApi.value : editingUi.value)?.fields.feature || '')
-  message.value = `已套用模板「${t.name}」（已覆盖表单内容），改模板不会回写本用例`
+  message.value = `已套用模板「${t.name}」（已覆盖表单内容），之后改模板不影响本用例`
 }
 async function applyAssertionTemplate(t: AnyObj) {
   appliedAssertionId.value = t.id
@@ -3996,7 +3995,7 @@ async function applyAssertionTemplate(t: AnyObj) {
   easy.value.sql_assertions.push(...JSON.parse(JSON.stringify(t.sql_assertions || [])))
   message.value = `已把组合「${t.name}」的断言行复制进本用例，可逐条改删，只影响本用例`
 }
-// 本用例断言存为组合（可选）：存进组合库供以后套用，之后改组合不回写本用例
+// 本用例断言存为组合（可选）：存进组合库供以后套用，之后改组合不影响本用例
 async function saveAssertionsAsCombo(kind: string) {
   const name = comboSaveName.value.trim()
   if (!name) { message.value = '先填组合名称，再存为组合'; return }
@@ -4017,7 +4016,7 @@ async function saveAssertionsAsCombo(kind: string) {
       body: JSON.stringify(pidBody({ name, kind, assertions, sql_assertions,
         description: '从用例断言存入' })) })
     comboSaveName.value = ''
-    message.value = `已存为组合「${name}」，以后套用是复制行进来，改组合不回写本用例`
+    message.value = `已存为组合「${name}」，以后套用是复制行进来，之后改组合不影响本用例`
     await refreshCurrent()
   })
 }
@@ -4720,9 +4719,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <div v-if="activeRuns.length" class="runbar" role="status">
       <div v-for="r in activeRuns" :key="r.id">
-        <span class="dot"></span>{{ r.env_name }} 环境{{ kindLabel(r.kind) }}用例后台执行中
-        （执行 #{{ r.id }}<template v-if="r.total">，已完成 {{ r.total }} 条</template>），
-        可切换环境或页面，切回来状态照常显示；报告按启动环境生成。
+        <span class="dot"></span>{{ r.env_name }} 环境{{ kindLabel(r.kind) }}用例执行中
+        （执行 #{{ r.id }}<template v-if="r.total">，已完成 {{ r.total }} 条</template>）
         <button class="linkbtn" @click="openRun(r)">查看结果</button>
       </div>
     </div>
@@ -4732,14 +4730,13 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="btn ghost" @click="openImport"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.upload" /></svg>导入用例</button>
         <button class="btn" :disabled="!canWrite || runBusyHere('api')"
-          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上发真实请求执行，后台运行'"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在执行中' : '在当前环境执行接口用例'"
           @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
         <button class="btn ghost" :disabled="!canWrite || runBusyHere('ui')"
-          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上用本机 Chrome 真实执行，后台运行'"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在执行中' : '在当前环境用 Chrome 执行 UI 用例'"
           @click="runUi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('ui') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('ui') ? '执行中…（后台运行）' : '执行UI用例' }}</button>
         <button class="chip" v-if="!showGuide" @click="showGuide = true">新手引导</button>
-        <div class="sub">执行在后台运行：运行中可切换环境、切换页面去看其他内容，后台任务按启动时的环境继续跑，不受切换影响；切回来运行状态和报告照常显示。同一环境重复执行按钮置灰，切到其他环境可另行执行。</div>
-        <div class="sub">接口 {{ dash.api_cases ?? apiCases.length }} 条 · UI {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 定时 {{ dash.schedules ?? schedules.length }} 个（启用 {{ dash.schedules_enabled ?? schedules.filter(x => x.enabled).length }}）· 关键字 {{ dash.keywords ?? keywordTotal }} 个 · 自定义工具函数 {{ dash.code_tools ?? codeTools.length }} 个 · Mock {{ dash.mock_rules ?? mockRules.length }} 条 · 检查点组合 {{ dash.assertion_templates ?? assertionTemplates.length }} 个 · 用例模板 {{ dash.case_templates ?? caseTemplates.length }} 个 · 数字读工作台统计，与各列表同源</div>
+        <div class="sub">接口 {{ dash.api_cases ?? apiCases.length }} 条 · UI {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 定时 {{ dash.schedules ?? schedules.length }} 个（启用 {{ dash.schedules_enabled ?? schedules.filter(x => x.enabled).length }}）· 关键字 {{ dash.keywords ?? keywordTotal }} 个 · 自定义工具函数 {{ dash.code_tools ?? codeTools.length }} 个 · Mock {{ dash.mock_rules ?? mockRules.length }} 条 · 检查点组合 {{ dash.assertion_templates ?? assertionTemplates.length }} 个 · 用例模板 {{ dash.case_templates ?? caseTemplates.length }} 个</div>
       </div>
       <div class="card guidecard" v-if="showGuide">
         <div class="sect">新手三步 <button class="chip" style="float:right" @click="hideGuide">知道了，收起</button></div>
@@ -4749,7 +4746,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div><b>2. 备好用例</b><p class="mut">导入 Excel（接口 22 列 / UI 12 列），或新建一条填完保存。</p>
             <button class="chip" @click="openImport"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.upload" /></svg>导入用例</button>
             <button class="chip" @click="goPage('api')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新建接口用例</button></div>
-          <div><b>3. 执行看报告</b><p class="mut">点执行后在本地平台服务上真实跑，报告只显示真实结果，没有示例数据。</p>
+          <div><b>3. 执行看报告</b><p class="mut">点「执行」开始运行，跑完到测试报告页看结果。</p>
             <button class="chip" :disabled="!canWrite || runBusyHere('api')" :title="canWrite ? '' : '仅查看账号不能执行'"
               @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行接口用例</button>
             <button class="chip" @click="goPage('run')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.doc" /></svg>看测试报告</button></div>
@@ -5421,12 +5418,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>测试报告</h1><span class="sp"></span>
         <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="btn" :disabled="!canWrite || runBusyHere('api')"
-          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上发真实请求执行，后台运行'"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在执行中' : '在当前环境执行接口用例'"
           @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
         <button class="btn ghost" :disabled="!canWrite || runBusyHere('ui')"
-          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上用本机 Chrome 真实执行，后台运行'"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在执行中' : '在当前环境用 Chrome 执行 UI 用例'"
           @click="runUi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('ui') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('ui') ? '执行中…（后台运行）' : '执行UI用例' }}</button>
-        <div class="sub">这里只显示本地真实执行生成的报告，没有示例报告；还没跑过时列表为空。接口/UI 分开看，点击报告行或「查看结果」，在下方查看每条用例的通过、失败、断言、失败原因和耗时。报告按启动时选定的环境记录，执行中切换环境不影响已启动的任务。</div></div>
+        <div class="sub">点击报告行或「查看结果」，在下方查看每条用例的通过、失败、断言、失败原因和耗时。</div></div>
       <div style="display:flex;gap:8px;margin-bottom:12px">
         <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.doc" /></svg>全部报告</button>
         <button class="chip" :class="{ on: reportKind === 'api' }" @click="reportKind = 'api'; runPage = 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.code" /></svg>接口报告</button>
@@ -5446,7 +5443,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
           <td><button class="iconbtn wide" title="查看这份报告的结果" aria-label="查看结果" @click.stop="openRun(r)">
             <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg><span>查看结果</span></button></td></tr>
-      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告（真实执行后才有，不放示例）。Allure 是另一种报告样式（图表更全），要先跑出报告、点开报告后才能生成/导出，现在还没有可生成的。去用例页点「执行」或套件页点「执行」，跑完报告会出现在这里
+      </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告。去用例页或套件页点「执行」，跑完报告会出现在这里
         <button class="chip" v-if="reportKind !== 'all'" @click="reportKind = 'all'; runPage = 1">一键清除类型筛选</button>
         <button class="chip" @click="goPage('api')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
@@ -5457,7 +5454,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card" v-if="currentRun">
         <h3>报告详情 · {{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}执行 #{{ currentRun.id }}
           <span class="tag" :class="currentRun.kind === 'ui' ? 'ui' : 'api'">{{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}</span>
-          <span class="mut">· {{ currentRun.env_name }} 环境（启动环境）· {{ currentRun.created_at?.slice(0, 19).replace('T', ' ') }} · {{ currentRun.status === 'finished' ? '已完成' : '执行中' }}</span>
+          <span class="mut">· {{ currentRun.env_name }} 环境 · {{ currentRun.created_at?.slice(0, 19).replace('T', ' ') }} · {{ currentRun.status === 'finished' ? '已完成' : '执行中' }}</span>
           <span style="float:right;display:inline-flex;gap:8px;align-items:center">
             <button class="iconbtn wide" title="导出离线 Allure 单文件 HTML，双击即可打开"
               aria-label="导出离线 Allure 单文件 HTML"
@@ -5902,24 +5899,24 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <section v-if="page === 'suites'">
       <div class="top"><h1>套件</h1><span class="sp"></span>
         <button class="btn" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button>
-        <div class="sub">套件按模块 / 场景 / 勾选用例组合（取并集），一键执行；列表是当前项目真实套件。执行顺序：接口按用例「执行顺序」、UI 按页签与行序，勾选先后不决定执行顺序。</div></div>
+        <div class="sub">套件按模块 / 场景 / 勾选用例组合（取并集），一键执行。执行顺序：接口按用例「执行顺序」、UI 按页签与行序。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>套件</th><th>类型</th><th>选例</th><th>环境</th><th>并发</th><th></th></tr>
         <tr v-for="suite in suites" :key="suite.id">
           <td><b>{{ suite.name }}</b><div class="mut">{{ suite.description }}</div>
             <div v-for="(w, wi) in suite.warnings || []" :key="wi" style="color:var(--warn);font-size:12.5px">⚠ {{ w.message }}</div></td>
           <td><span class="tag">{{ ({api:'接口',ui:'UI',mixed:'混合'} as AnyObj)[suite.kind] }}</span></td>
-          <td class="mut">共 {{ suite.case_count ?? ((suite.resolved_api_count || 0) + (suite.resolved_ui_count || 0)) }} 条（接口 {{ suite.resolved_api_count }} · UI {{ suite.resolved_ui_count }}，与勾选/模块命中同源）
+          <td class="mut">共 {{ suite.case_count ?? ((suite.resolved_api_count || 0) + (suite.resolved_ui_count || 0)) }} 条（接口 {{ suite.resolved_api_count }} · UI {{ suite.resolved_ui_count }}）
             <span v-if="suite.features.length">· 模块 {{ suite.features.join('、') }}</span>
             <span v-if="suite.stories.length">· 场景 {{ suite.stories.join('、') }}</span></td>
           <td class="mut">{{ suite.env_name }}</td><td class="mut">{{ suite.concurrency }}</td>
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite || isBusy('runSuite:' + suite.id)"
-              :title="canWrite ? '在本地平台服务上执行套件' : '仅查看账号不能执行'"
+              :title="canWrite ? '执行套件' : '仅查看账号不能执行'"
               @click="runSuite(suite)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行</button>
             <button class="chip" :disabled="!canWrite" @click="editSuite(suite)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteSuite(suite)">删除</button></td></tr>
-      </table><div class="empty" v-if="!suites.length">当前项目暂无套件（没有预置示例套件），点「新建套件」按模块/场景/勾选建一个
+      </table><div class="empty" v-if="!suites.length">当前项目暂无套件，点「新建套件」按模块/场景/勾选建一个
         <button class="chip" :disabled="!canWrite" @click="newSuite">＋ 新建套件</button></div></div>
       <div class="card" v-if="suiteEdit">
         <div class="sect">{{ suiteEdit.id ? '编辑套件' : '新建套件' }}</div>
@@ -6012,7 +6009,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'schedules'">
       <div class="top"><h1>定时任务</h1>
-        <div class="sub">点选频率和时间，自动触发套件。时区：按服务器本地时区（平台配置 Asia/Shanghai），下次执行以列表为准。重叠策略：到点即触发，不等上一轮结束，同一套件可能并行跑两轮；服务停机错过的时间只补触发一次，不逐次补跑。失败不自动重试（没有重试设置），看报告后下一轮到点再跑。</div></div>
+        <div class="sub">点选频率和时间，自动触发套件。时区：按服务器本地时区（平台配置 Asia/Shanghai），下次执行以列表为准。重叠策略：到点即触发，不等上一轮结束，同一套件可能并行跑两轮；服务停机错过的时间只补触发一次，不逐次补跑。失败不自动重试，看报告后下一轮到点再跑。</div></div>
       <div class="card"><div class="sect">定时任务</div>
         <table v-if="schedules.length">
           <tr><th>套件</th><th>定时计划</th><th>状态</th><th>下次执行</th><th>上次执行</th><th></th></tr>
@@ -6098,7 +6095,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: varTab === 'extracted' }" @click="varTab = 'extracted'">提取变量（{{ Object.keys(latestExtracted.variables || {}).length }}）</button>
         <button class="chip" :class="{ on: varTab === 'used' }" @click="varTab = 'used'">最近使用（{{ usedVars.length }}）</button>
       </div>
-      <p class="mut" style="margin:0 0 10px">{{ VAR_TAB_HELP[varTab] }} 计数与下面列表同源。</p>
+      <p class="mut" style="margin:0 0 10px">{{ VAR_TAB_HELP[varTab] }}</p>
       <div class="card" style="padding:4px 6px" v-if="varTab === 'global' || varTab === 'env'"><table>
         <tr><th>变量名</th><th>值</th><th>说明</th><th>来源</th><th>引用</th><th></th></tr>
         <tr v-for="v in variables.filter(x => (x.scope || 'global') === varTab)" :key="v.id">
@@ -6197,11 +6194,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <button class="chip" :disabled="!canWrite" @click="deleteMockRule(r)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.trash" /></svg>删除</button></td></tr>
       </table><div class="empty" v-if="!mockRules.length">暂无 Mock 规则，点「新建规则」建一条
         <button class="chip" :disabled="!canWrite" @click="newMockRule"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新建规则</button></div>
-      <p class="mut" style="padding:8px 12px">列表与上方 JSON 同源：改 JSON 保存后列表同步；单条新建、编辑、删除也同步回 JSON。命中次数按真实请求命中记录统计。</p></div>
+      <p class="mut" style="padding:8px 12px">改 JSON 保存后列表同步更新；单条新建、编辑、删除也同步回 JSON。</p></div>
       <div class="card" v-if="mockEdit">
         <div class="sect">{{ mockEdit.id ? '编辑规则' : '新建规则' }}</div>
         <div class="form">
-          <div class="field"><label>名称（按填写保存，不会偷偷改名）</label><input v-model="mockEdit.name" placeholder="如 登录成功模拟">
+          <div class="field"><label>名称</label><input v-model="mockEdit.name" placeholder="如 登录成功模拟">
             <div class="help">状态码是返回的 HTTP 码（200 成功、500 出错）；延迟是故意等几毫秒再返回，测超时用。</div></div>
           <div class="field"><label>方法（默认 GET）</label>
             <DropDown full v-model="mockEdit.method"
@@ -6349,8 +6346,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'tools'">
-      <div class="top"><h1>工具</h1>
-        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / 自定义工具函数 / Redis / 模板下载。</div></div>
+      <div class="top"><h1>工具</h1></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.bell" /></svg>通知</button>
         <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.mock" /></svg>Mock</button>
@@ -6392,7 +6388,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
       </div>
       <div class="card" v-if="notify && toolTab === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
-        <p class="mut" style="margin-bottom:12px">执行完把结果发到群里或邮箱。机器人地址（webhook）就是群机器人给的一串网址，平台往这个网址发消息，群里就能收到。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会如实记录在执行详情的通知记录里。飞书暂无入口，不要把飞书地址填到钉钉/企微里。</p>
+        <p class="mut" style="margin-bottom:12px">执行完把结果发到群里或邮箱。机器人地址（webhook）就是群机器人给的一串网址，平台往这个网址发消息，群里就能收到。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会记录在执行详情的通知记录里。飞书暂无入口，不要把飞书地址填到钉钉/企微里。</p>
         <div class="sect" style="font-size:13.5px">钉钉
           <label class="mut" style="font-weight:400"><input type="checkbox" v-model="notify.dingtalk_enabled"> 启用</label></div>
         <div class="form">
@@ -6445,8 +6441,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="card" v-if="toolTab === 'code'"><div class="sect">自定义工具函数</div>
         <p class="mut">1）用途：统一管理 Python 工具函数，适用于接口处理、UI 关键字实现、断言与提取扩展、数据预处理、加密解密等场景，类型可自定义。</p>
         <p class="mut">2）引用：用例参数中写入 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动调用并回填结果。</p>
-        <p class="mut">3）范围：通知、Mock、数据库与缓存连接、报告等功能在各自页面配置，不在此维护。</p>
-        <p class="mut" style="margin-bottom:10px">4）边界：内置 UI 关键字见「数据 - UI 关键字」；本页函数可供 UI 步骤参数引用，不替换内置关键字实现。</p>
         <div class="toolbar">
           <button class="btn" :disabled="!canWrite" @click="newCodeTool()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新增工具函数</button>
           <span class="mut">示例：</span>
@@ -6574,14 +6568,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>UI 关键字</h1><span class="sp"></span>
         <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
         <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
-        <div class="sub">平台内置 {{ builtinKeywords.length }} 个 UI 关键字全部在平台代码里实现（不用去自定义工具函数页补），一览表与执行引擎同源；下面可增删改查的是本项目关键字行与自定义组合，删除/改名前查引用并提示影响用例。</div></div>
+        <div class="sub">内置关键字见下方一览；这里可增删改查本项目关键字与自定义组合，删除/改名前会提示受影响的用例。</div></div>
       <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('kw')">×</button></span>
         <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
         <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"
           :class="{ on: keywordCategory === c }" @click="keywordCategory = c">
           {{ c }} {{ keywords.filter(k => k.category === c).length }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto">
-        <div class="sect" style="padding:10px 10px 4px">UI 关键字一览（平台内置 {{ builtinKeywords.length }} 个，筛选后 {{ filteredBuiltinKeywords.length }} 个）</div>
+        <div class="sect" style="padding:10px 10px 4px">UI 关键字一览（内置 {{ builtinKeywords.length }} 个，筛选后 {{ filteredBuiltinKeywords.length }} 个）</div>
         <table>
         <tr><th>关键字</th><th>分类</th><th>用途</th><th>参数示例（一整步怎么填）</th><th>实现</th></tr>
         <tr v-for="k in filteredBuiltinKeywords" :key="'builtin-' + k.name">
@@ -6666,7 +6660,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>用例模板</h1><span class="sp"></span>
         <button class="btn ghost" :disabled="!canWrite" @click="newCaseTemplate('ui')">＋ UI 模板</button>
         <button class="btn" :disabled="!canWrite" @click="newCaseTemplate('api')">＋ 接口模板</button>
-        <div class="sub">预置登录/查询/新增可改可删；新增用例第一步套用预填，套用后脱钩，改模板不回写已建用例。也可在用例列表「存模板」。</div></div>
+        <div class="sub">预置登录/查询/新增模板可改可删；新增用例第一步可套用模板预填，之后改模板不影响已建用例。也可在用例列表「存模板」。</div></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>模板</th><th>类型</th><th>预填</th><th>套用</th><th></th></tr>
         <tr v-for="t in caseTemplates" :key="t.id">
@@ -6755,10 +6749,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'backup'">
-      <div class="top"><h1>备份恢复</h1>
-        <div class="sub">项目 JSON 备份/恢复与账号密码，一页只干系统维护。</div></div>
+      <div class="top"><h1>备份恢复</h1></div>
       <div class="card"><div class="sect">平台数据备份 / 恢复</div>
-        <p class="mut" style="margin-bottom:8px">当前项目现在有：接口用例 {{ dash.api_cases ?? apiCases.length }} 条 · UI 用例 {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 环境 {{ dash.environments ?? envs.length }} 个 · 变量 {{ dash.variables ?? variables.length }} 个（读工作台统计，与备份文件里的 counts 同源，增删后这里跟着变）。</p>
+        <p class="mut" style="margin-bottom:8px">当前项目有：接口用例 {{ dash.api_cases ?? apiCases.length }} 条 · UI 用例 {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 环境 {{ dash.environments ?? envs.length }} 个 · 变量 {{ dash.variables ?? variables.length }} 个。</p>
         <p class="mut" style="margin-bottom:12px">导出当前项目 JSON 备份（用例含原始单元格层、环境/变量密钥脱敏、套件/变量/Mock/定时/成员）；恢复可选新建项目或覆盖同名项目（覆盖需管理员）。</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn ghost" @click="download(`/api/backup/export?project_id=${currentProjectId}`, 'platform_backup.json', '项目备份已下载：platform_backup.json')">导出当前项目备份</button>
@@ -6785,11 +6778,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       <div class="card"><div class="sect">其他工具</div>
         <table>
-          <tr><td>Mock 服务</td><td><span class="tag ok">已实现</span>
+          <tr><td>Mock 服务</td><td>
             <span class="mut"> 「Mock」页维护规则，按路径返回；用例选「走模拟服务」、环境模拟地址点「内建」即指向本服务</span></td></tr>
-          <tr><td>Allure 报告</td><td><span class="tag ok">已接</span>
-            <span class="mut"> 执行后生成 Allure 数据；本地装了 Allure 工具时可生成离线单文件，未装时用平台单文件并标注</span></td></tr>
-          <tr><td>定时任务</td><td><span class="tag ok">已实现</span>
+          <tr><td>Allure 报告</td><td>
+            <span class="mut"> 执行后生成 Allure 数据；装了 Allure 工具时可生成离线单文件，未装时导出平台单文件报告</span></td></tr>
+          <tr><td>定时任务</td><td>
             <span class="mut"> 「定时任务」页点选频率定时触发套件</span></td></tr>
         </table></div>
     </section>

@@ -303,7 +303,7 @@ def keyword_out(kw, refs=None):
            "category": kw.category, "description": kw.description or "",
            "steps": kw.steps or [], "sort_order": kw.sort_order,
            "builtin": bool(builtin) and not kw.steps,
-           "implementation": ("平台内置实现" if builtin and not kw.steps
+           "implementation": ("内置" if builtin and not kw.steps
                               else "自定义组合（执行时展开）" if kw.steps
                               else "未实现（无组合步骤，执行会报错）"),
            "param_example": (builtin or {}).get("param_example", ""),

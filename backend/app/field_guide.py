@@ -66,7 +66,7 @@ API_FIELDS_GUIDE = [
      "description": "字典格式的 query 参数，会拼到 URL 后面。数字不用加引号，布尔按接口要求写 true/false 字符串或布尔值。支持 {{变量名}}。",
      "example": '{"pageIndex":1,"pageSize":20,"available":"true"}'},
     {"field": "data", "group": "请求", "title": "data参数",
-     "description": "字典格式，以表单（application/x-www-form-urlencoded）发送。值支持 {{变量名}}。函数调用写法（如 get_res_sn_text()）见下方「函数调用与 OCR」说明，平台当前未实现。",
+     "description": "字典格式，以表单（application/x-www-form-urlencoded）发送。值支持 {{变量名}}。函数调用写法（如 get_res_sn_text()）暂不支持，见下方「函数调用与验证码识别」说明。",
      "example": '{"code":"test_ck_04","name":"测试仓库4"}'},
     {"field": "json", "group": "请求", "title": "json参数",
      "description": "字典格式，以 JSON body 发送（Content-Type: application/json）。与 data 二选一，按接口要求填。支持 {{变量名}}。",
@@ -77,9 +77,9 @@ API_FIELDS_GUIDE = [
     {"field": "check", "group": "断言", "title": "校验字段",
      "description": ("两种填法。单断言：check 只填字段名，不带花括号、不带引号，期望值填「预期结果」expected，"
                      "如 check 填 code、expected 填 200，或 check 填 status_code、expected 填 200。"
-                     "多重断言：check 填花括号字典，期望值都写在花括号里，expected 留空。框架断言模版 6 条："
+                     "多重断言：check 填花括号字典，期望值都写在花括号里，expected 留空。多重断言模板 6 条："
                      + "；".join("%s %s" % (t["name"], t["check"]) for t in ASSERTION_TEMPLATES)
-                     + "。在用例向导里也可以选「返回码是/包含文字/字段是」填期望，后台自动组装成上面的写法。"),
+                     + "。在用例向导里也可以选「返回码是/包含文字/字段是」填期望，保存时自动生成上面的写法。"),
      "example": "code"},
     {"field": "expected", "group": "断言", "title": "预期结果",
      "description": "单断言时填期望值（如 check 填 code，这里填 200）；check 填多重断言（花括号字典）时这里留空。",
@@ -94,7 +94,7 @@ API_FIELDS_GUIDE = [
      "description": "字典写法 {\"变量名\":\"响应字段\"}：把响应 JSON 里的字段存为变量，后面用 {{变量名}} 引用，如登录提取 token 供后续接口请求头使用。",
      "example": '{"token":"token"}'},
     {"field": "sqlExData", "group": "提取", "title": "sql提取",
-     "description": "{\"变量名\": \"SQL\"}：连环境 MySQL 执行 SQL，把首行整行结果（字典）存入变量，后续用 {{变量名.字段}} 或整体引用。未配置数据库会如实报错。",
+     "description": "{\"变量名\": \"SQL\"}：连环境 MySQL 执行 SQL，把首行整行结果（字典）存入变量，后续用 {{变量名.字段}} 或整体引用。未配置数据库会报错。",
      "example": '{"store": "select id, name from base_data_store_center where code=\'test_ck_04\';"}'},
     {"field": "reExData", "group": "提取", "title": "正则提取",
      "description": "字典写法 {\"变量名\":\"正则表达式\"}：从响应文本按正则提取存为变量，后面用 {{变量名}} 引用。",
@@ -103,7 +103,7 @@ API_FIELDS_GUIDE = [
      "description": "前面用例提取的变量（jsonExData/sqlExData/reExData，或 UI 的 extract_text 把元素文本保存到变量），在后面用例的 path/headers/params/data/json/check/SQL 等任意文本里用 {{变量名}} 引用，执行时替换。变量名建议用英文小写加下划线，如 order_no（订单号）、token（令牌）。变量按执行顺序传递：提取的用例必须排在引用它的用例之前（看 order）。并行执行时变量不跨用例传递，依赖变量的用例请串行。",
      "example": '{"x-auth-token":"{{token}}"}'},
     {"field": "function_call", "group": "请求", "title": "函数调用与验证码识别（未实现）",
-     "description": "旧框架登录用例在 data 里写 get_res_sn_text()[\"sn\"] 和 get_res_sn_text()[\"text\"]：该函数先请求验证码接口拿到 sn，再 OCR 识别验证码图片文字，返回 {\"sn\": ..., \"text\": ...}。注意调用次数配对：sn 与 text 必须来自同一次验证码请求，旧框架靠函数内部缓存保证两次调用拿到同一组，改写时不要拆成两次独立获取。平台当前状态：函数调用类前置处理未实现，含函数调用的单元格执行时会明确报错、不会假装通过；验证码 OCR 接入在后续规划中。当前替代：把验证码相关用例 is_true 设为停用，或在测试环境使用固定验证码后直接填值。",
+     "description": "get_res_sn_text()[\"sn\"] / [\"text\"] 是验证码函数写法：先请求验证码接口拿到 sn，再识别验证码图片文字，返回 {\"sn\": ..., \"text\": ...}。sn 与 text 必须来自同一次验证码请求，改写时不要拆成两次独立获取。当前未实现函数调用，含函数调用的单元格执行时会报错。替代做法：把验证码相关用例 is_true 设为停用，或在测试环境使用固定验证码后直接填值。",
      "example": '{"password":"your-password","username":"your-username","sn":get_res_sn_text()["sn"],"captcha":get_res_sn_text()["text"]}',
      "status": "未实现"},
     {"field": "reruns", "group": "执行", "title": "重试次数",
@@ -131,19 +131,19 @@ UI_FIELDS_GUIDE = [
      "description": "用例标题，只写在首行，执行记录与报告按标题展示。",
      "example": "创建仓库_创建仓库成功"},
     {"field": "step_num", "group": "步骤", "title": "步骤序号",
-     "description": "步骤顺序号，执行日志按此标识每一步。调试用等待步骤旧框架写 debug 也可以。",
+     "description": "步骤顺序号，执行日志按此标识每一步。调试用等待步骤可写 debug。",
      "example": "1"},
     {"field": "step_name", "group": "步骤", "title": "步骤名称",
      "description": "这一步做什么，写给人看的说明，会出现在步骤级执行结果里。",
      "example": "点击仓库/库区菜单"},
     {"field": "keyword", "group": "步骤", "title": "关键动作",
-     "description": "平台内置 UI 关键字之一（共 %d 个，全部在平台代码里实现）：%s。断言没有单独的列，断言就是一步：keyword 选 assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist，期望值填输入数据 data；assert_text/assert_element_exist 还要填定位方式 by 与定位值 value（多个加组元素索引 index），其余不用定位；assert_element_exist 不用填 data。完整一览（名称/分类/用途/参数示例）见「数据 - UI 关键字」页。未知关键字导入时报错。" % (
+     "description": "内置 UI 关键字之一（共 %d 个）：%s。断言没有单独的列，断言就是一步：keyword 选 assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist，期望值填输入数据 data；assert_text/assert_element_exist 还要填定位方式 by 与定位值 value（多个加组元素索引 index），其余不用定位；assert_element_exist 不用填 data。完整一览（名称/分类/用途/参数示例）见「数据 - UI 关键字」页。未知关键字导入时报错。" % (
          len(UI_KEYWORDS),
          "；".join("%s（%s）" % (c, "/".join(k["name"] for k in UI_KEYWORDS if k["category"] == c))
                    for c in ("操作", "断言", "业务"))),
      "example": "click"},
     {"field": "by", "group": "步骤", "title": "定位方式",
-     "description": "定位方式共 8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。旧用例以 xpath 为主，如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",
+     "description": "定位方式共 8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",
      "example": "xpath"},
     {"field": "value", "group": "步骤", "title": "定位值",
      "description": "与定位方式 by 配对的定位表达式，按所选定位方式填。支持 {{变量名}} 引用 extract_text/get_attribute 提取的变量。元素定位等待上限 10 秒，超时该步失败并截图。",
@@ -174,7 +174,7 @@ KEYWORD_STEP_GUIDE = keyword_step_guide()
 
 # 定位方式 by -> value 怎么填（说明+示例），表单随所选 by 动态显示
 LOCATOR_BY_GUIDE = {
-    "xpath": {"help": "按 XPath 找元素，旧用例以它为主：按文字、按 placeholder 定位最常用。",
+    "xpath": {"help": "按 XPath 找元素：按文字、按 placeholder 定位最常用。",
               "example": "//button[text()='新增']"},
     "css selector": {"help": "按 CSS 选择器找元素：.类名、#id、标签[属性='值']。",
                      "example": ".el-button--primary"},
@@ -199,7 +199,7 @@ EXAMPLES = [
                 "check": '{"status_code":200,"code":200,"str":("data:image/jpeg;base64","success"),"type":({"check_name":"code","check_type":int,"index":0},)}',
                 "jsonExData": '{"sn":"sn","image":"image"}'}},
     {"title": "正常登录（单字段断言 + token 提取）", "kind": "api",
-     "description": "check 单字段填法：check=code、expected=200。jsonExData 提取 token，后续用例 headers 里用 {{token}}。data 中的 get_res_sn_text() 是旧框架 OCR 验证码函数，平台当前未实现（见函数调用说明），该用例在平台执行会明确报错。",
+     "description": "check 单字段填法：check=code、expected=200。jsonExData 提取 token，后续用例 headers 里用 {{token}}。data 中的 get_res_sn_text() 是验证码函数，当前未实现（见函数调用说明），执行会报错。",
      "fields": {"method": "post", "path": "/auth/login",
                 "headers": '{"accept":"application/json, text/plain, */*"}',
                 "data": '{"password":"your-password","username":"your-username","sn":get_res_sn_text()["sn"],"captcha":get_res_sn_text()["text"]}',
@@ -249,6 +249,6 @@ FIELD_GUIDE = {
     "notes": [
         "字典类字段（headers/params/data/json/提取）填 Python/JSON 风格字典，字符串用双引号或单引号均可；元组用圆括号，如 str 断言与 SQL 多条。",
         "变量引用统一写 {{变量名}}，提取在前、引用在后；并行执行不传递变量，有依赖请串行。",
-        "函数调用（如 get_res_sn_text() OCR 验证码）平台当前未实现，执行明确报错，不会假装通过。",
+        "函数调用（如 get_res_sn_text() 验证码识别）当前未实现，执行会报错。",
     ],
 }

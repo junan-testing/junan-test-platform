@@ -2362,7 +2362,7 @@ def allure_status(run):
         "message": ("Allure CLI 可用，可生成 Allure 报告（含 --single-file 离线单文件）"
                     if cli else
                     "本机未安装 allure CLI：allure-results 可下载，"
-                    "报告查看/离线导出降级为平台自带单文件 HTML（已标注）"),
+                    "报告查看/离线导出降级为平台自带单文件 HTML"),
     }
 
 
@@ -4247,7 +4247,7 @@ def backup_import(request):
     backup = data.get("backup") or {}
     if backup.get("format") != "junan-test-platform-backup" \
             or not backup.get("projects"):
-        return err("不是本平台的备份文件（format/projects 不符）", 422)
+        return err("不是有效的备份文件（format/projects 不符）", 422)
     if mode == "overwrite":
         denied = require_global_admin(request)
         if denied:

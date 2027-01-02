@@ -255,7 +255,7 @@ class UiKeywords:
     def shot(self, step):
         filename = self._save_screenshot(f"step{step.get('step_num')}")
         if filename is None:
-            raise StepError("截图失败：未配置截图目录，截图没有保存（不假装成功）")
+            raise StepError("截图失败：未配置截图目录，截图没有保存")
         return f"截图已保存：{filename}"
 
     def refresh(self, step):

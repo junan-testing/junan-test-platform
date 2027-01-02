@@ -280,5 +280,5 @@ def keyword_step_guide():
 
 def builtin_keyword_overview():
     """UI 关键字一览（平台内置实现，与执行引擎同源）。"""
-    return [{**k, "builtin": True, "implementation": "平台内置实现"}
+    return [{**k, "builtin": True, "implementation": "内置"}
             for k in UI_KEYWORDS]

@@ -181,7 +181,7 @@ def generate_allure_report(results_dir, report_dir, single_file=True):
     if not cli:
         return False, False, ("本机未安装 allure CLI，未生成 Allure 报告；"
                               "allure-results 已生成可下载，"
-                              "当前查看的是平台自带报告（降级）")
+                              "当前查看的是平台自带报告（Allure 未生成）")
     results_dir, report_dir = Path(results_dir), Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     attempts = []
