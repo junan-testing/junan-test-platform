@@ -569,3 +569,39 @@ tr.selrow td{background:var(--soft)}
 .ddopt{display:block;width:100%;text-align:left;border:0;background:none;padding:9px 12px;border-radius:8px;font-size:14px;cursor:pointer;color:var(--ink);white-space:nowrap}
 .ddopt:hover{background:var(--soft)}
 .ddopt.on{background:var(--acc);color:#fff;font-weight:600}
+
+/* 开关居中：False/开关/True 整组在单元格/字段行内水平+垂直居中，不靠右上 */
+.sw{display:flex;justify-content:center;width:100%;min-height:38px}
+td .sw{min-height:0}
+.swrow{display:flex;justify-content:center;width:100%}
+td:has(>.sw),td:has(>.swrow),td:has(>.switch){text-align:center;vertical-align:middle}
+.sheetcard.wrap-mode td:has(>.sw){vertical-align:middle}
+.sect>label{display:inline-flex;align-items:center;gap:4px;vertical-align:middle;margin-left:8px}
+/* 布尔/开关类下拉居中（启用/停用、保密等）：文字居中，角标靠右 */
+.dd-center .ddbtn{justify-content:center;position:relative}
+.dd-center .ddbtn .chev{position:absolute;right:12px}
+.dd-center .ddopt{text-align:center}
+/* 下拉菜单限高滚动（关键字等长列表）；表格内下拉居中且菜单不被单元格裁剪 */
+.ddmenu{max-height:min(320px,60vh);overflow-y:auto}
+.sheetgrid td:has(>.dd){overflow:visible;text-align:center;vertical-align:middle}
+.sheetgrid td:has(.ddmenu){z-index:20}
+.sheetgrid .dd{display:flex;justify-content:center}
+.sheetgrid .ddbtn{padding:4px 10px;font-size:12.5px}
+.sheetgrid .ddmenu{text-align:left}
+
+/* 手机表格横滑：容器触摸横滚看全列；冻结列不挡（标题列手机不冻结，勾选/编号缩小）；页面不横溢 */
+html,body{overflow-x:clip}
+.sheetwrap{max-width:100%}
+.sheetcard{touch-action:pan-x pan-y;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.sheetgrid th,.sheetgrid td{touch-action:pan-x pan-y}
+.sheetgrid .grip,.sheetgrid .fillhandle{touch-action:none}
+@media(max-width:760px){
+  .sheetgrid .chk{width:34px;min-width:34px;max-width:34px}
+  .sheetgrid .col-id,.ui-grid .col-id{min-width:92px;max-width:92px}
+  .sheetgrid .fz-id{left:34px}
+  .api-grid .fz-title,.ui-grid .fz-title{position:static;box-shadow:none}
+  .sheetgrid .col-title{min-width:140px;max-width:140px}
+  .sheetgrid th,.sheetgrid td{padding:6px 8px}
+  .listtable th:nth-child(2),.listtable td:nth-child(2){min-width:92px}
+  .listtable th:nth-child(3),.listtable td:nth-child(3){position:static;box-shadow:none;min-width:130px}
+}
