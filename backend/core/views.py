@@ -2219,13 +2219,16 @@ def notify_out(c):
             "smtp_password": MASK if c.smtp_password else "",
             "smtp_use_ssl": bool(c.smtp_use_ssl), "smtp_use_tls": bool(c.smtp_use_tls),
             "email_from": c.email_from, "email_recipients": c.email_recipients,
-            "report_link": c.report_link}
+            "report_link": c.report_link,
+            "dingtalk_template": c.dingtalk_template,
+            "wechat_template": c.wechat_template}
 
 
 NOTIFY_FIELDS = ("dingtalk_enabled", "dingtalk_webhook", "dingtalk_secret",
                  "wechat_enabled", "wechat_webhook", "email_enabled", "smtp_host",
                  "smtp_port", "smtp_user", "smtp_password", "smtp_use_ssl",
-                 "smtp_use_tls", "email_from", "email_recipients", "report_link")
+                 "smtp_use_tls", "email_from", "email_recipients", "report_link",
+                 "dingtalk_template", "wechat_template")
 
 
 def _validate_notify(data, config):
@@ -2765,7 +2768,8 @@ def reports_view(request):
     if env_name:
         qs = qs.filter(env_name=env_name)
     if kind:
-+        qs = qs.filter(kind=kind)
+        # 接口+UI（mixed）报告两类都含，接口/UI 筛选下都出现，与前端页签一致
+        qs = qs.filter(kind__in=(kind, "mixed"))
     return JsonResponse([report_summary(r) for r in qs[:100]], safe=False)
 
 

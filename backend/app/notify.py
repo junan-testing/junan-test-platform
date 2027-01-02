@@ -51,6 +51,28 @@ def _scrub(text, config):
     return out
 
 
+DEFAULT_TEMPLATE = """**{kind}自动化测试概述**
+- **测试时间**：{time}
+- **环境**：{env_name}
+- **测试结果**：
+  - 成功：{passed}条
+  - 失败：{failed}条
+  - 跳过：{skipped}条
+  - 通过率：{pass_rate}"""
+
+
+def render_template(template, summary):
+    kind_label = "UI" if summary.get("kind") == "ui" else "接口"
+    values = {**summary, "kind": kind_label}
+    text = (template or "").strip() or DEFAULT_TEMPLATE
+    for key in ("kind", "time", "env_name", "total", "passed", "failed",
+                "skipped", "pass_rate", "report_link"):
+        text = text.replace("{" + key + "}", str(values.get(key, "")))
+    if summary.get("report_link") and "{report_link}" not in (template or ""):
+        text += f"\n- **测试报告链接**：[点击访问]({summary['report_link']})"
+    return text
+
+
 def summary_markdown(summary):
     kind_label = "UI" if summary.get("kind") == "ui" else "接口"
     lines = [
@@ -109,14 +131,14 @@ def send_dingtalk(config, summary, http_post=None):
     kind_label = "UI" if summary.get("kind") == "ui" else "接口"
     _post_json(url, {"msgtype": "markdown",
                      "markdown": {"title": f"{kind_label}自动化测试报告",
-                                  "text": summary_markdown(summary)}}, http_post)
+                                  "text": render_template(getattr(config, "dingtalk_template", ""), summary)}}, http_post)
 
 
 def send_wechat(config, summary, http_post=None):
     if not config.wechat_webhook:
         raise ValueError("企业微信已启用但未配置 webhook")
     _post_json(config.wechat_webhook,
-               {"msgtype": "markdown", "markdown": {"content": summary_markdown(summary)}},
+               {"msgtype": "markdown", "markdown": {"content": render_template(getattr(config, "wechat_template", ""), summary)}},
                http_post)
 
 

@@ -623,3 +623,9 @@ html,body{overflow-x:clip}
   .reportactions{float:none!important;display:flex;flex-wrap:wrap;margin-top:8px}
   .btn{min-width:0}
 }
+
+/* 表格整行左右滑：行高不变、单元格不堆叠换行（报告/变量/其他页一致） */
+.card:has(> table){overflow-x:auto}
+.card table{min-width:max-content}
+.card td{white-space:nowrap}
+.card td.wrapcell{white-space:normal}

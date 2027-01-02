@@ -297,11 +297,21 @@ def _refs_csv(refs, filename):
 
 
 # --- 关键字 ---------------------------------------------------------------------
+def _builtin_code(name):
+    try:
+        import inspect
+        from app.ui_runner import UiKeywords
+        return inspect.getsource(getattr(UiKeywords, name)).rstrip()
+    except Exception:
+        return ""
+
+
 def keyword_out(kw, refs=None):
     builtin = KEYWORD_BY_NAME.get(kw.name)
     out = {"id": kw.id, "project_id": kw.project_id, "name": kw.name,
            "category": kw.category, "description": kw.description or "",
            "steps": kw.steps or [], "sort_order": kw.sort_order,
+           "code": kw.code or _builtin_code(kw.name),
            "builtin": bool(builtin) and not kw.steps,
            "implementation": ("内置" if builtin and not kw.steps
                               else "自定义组合（执行时展开）" if kw.steps
@@ -376,7 +386,7 @@ def keywords_view(request):
         kw = Keyword.objects.create(
             project=p, name=name, category=data["category"],
             description=data.get("description") or "",
-            steps=data.get("steps") or [],
+            steps=data.get("steps") or [], code=data.get("code") or "",
             sort_order=Keyword.objects.filter(project=p).count())
         _sync_keyword_to_method(kw)
         op_log(p.id, "keyword", kw.id, kw.name, "create", actor=actor_of(request))
@@ -416,6 +426,8 @@ def keyword_detail(request, keyword_id):
         kw.category = "断言" if linked else data["category"]
         kw.description = data.get("description") or ""
         kw.steps = data.get("steps") or []
+        if "code" in data:
+            kw.code = data.get("code") or ""
         kw.save()
         _sync_keyword_to_method(kw)
         synced = 0

@@ -186,6 +186,8 @@ class NotifyConfig(models.Model):
     email_from = models.CharField(max_length=200, default="", blank=True)
     email_recipients = models.CharField(max_length=500, default="", blank=True)
     report_link = models.CharField(max_length=500, default="", blank=True)
+    dingtalk_template = models.TextField(default="", blank=True)
+    wechat_template = models.TextField(default="", blank=True)
 
     class Meta:
         db_table = "notify_config"
@@ -337,6 +339,7 @@ class Keyword(models.Model):
     category = models.CharField(max_length=20, default="操作")  # 操作/断言/业务
     description = models.CharField(max_length=500, default="", blank=True)
     steps = models.JSONField(default=list)  # [{step_name,keyword,by,value,data,index}]
+    code = models.TextField(default="", blank=True)  # 关键字代码（业务/自定义填写，内置为空时展示引擎源码）
     sort_order = models.IntegerField(default=0)
 
     class Meta:
