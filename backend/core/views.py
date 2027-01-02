@@ -2702,6 +2702,15 @@ def runs_view(request):
         p, denied = resolve_project(request, data.get("project_id"), level=2)
         if denied:
             return denied
+        env_name = data.get("env_name") or "test"
+        running = (Run.objects.filter(project=p, kind__in=(kind, "mixed"),
+                                      env_name=env_name, status="running")
+                   .order_by("-id").first())
+        if running:
+            label = "接口" if kind == "api" else "UI"
+            return err(f"{env_name} 环境{label}用例正在后台执行中"
+                       f"（执行 #{running.id}），等它跑完再执行；"
+                       "切换到其他环境可另行执行", 409)
         model = ApiCase if kind == "api" else UiCase
         case_ids = data.get("case_ids") or []
         if case_ids:
@@ -2712,7 +2721,7 @@ def runs_view(request):
         run = _start_run(project_id=p.id, kind=kind,
                          api_ids=ids if kind == "api" else [],
                          ui_ids=ids if kind == "ui" else [],
-                         env_name=data.get("env_name") or "test",
+                         env_name=env_name,
                          concurrency=concurrency)
         op_log(p.id, "run", run.id, f"执行 #{run.id}", "create",
                f"{kind} 环境 {run.env_name}", actor=actor_of(request))
@@ -3976,6 +3985,121 @@ def mock_rule_detail(request, rule_id):
                actor=actor_of(request))
         r.delete()
         return JsonResponse({"ok": True})
+    return err("方法不允许", 405)
+
+
+MOCK_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD",
+                "OPTIONS", "ANY")
+
+
+def _mock_config_obj(project):
+    """现有规则 -> JSON 配置格式（同方法+路径多条时取第一条，
+    与 /mock 服务命中顺序一致）。"""
+    obj = {}
+    for r in MockRule.objects.filter(project=project).order_by("id"):
+        key = f"{r.method} {str(r.path).lstrip('/')}"
+        if key in obj:
+            continue
+        body = (r.body or "").strip()
+        try:
+            response = json.loads(body) if body else {}
+        except (ValueError, TypeError):
+            response = r.body or ""
+        obj[key] = {"status_code": r.status_code, "response": response}
+    return obj
+
+
+def _parse_mock_config(raw):
+    """校验 JSON 配置，返回 (entries, error_response)。
+    entries: [(method, path, status_code, body_text)]"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError as exc:
+            return None, err(f"Mock JSON 格式不对：{exc}，检查逗号和引号", 422)
+    if not isinstance(raw, dict):
+        return None, err("Mock JSON 最外层要是一个对象，如 "
+                         '{"GET user/query": {"status_code": 200, '
+                         '"response": {"code": 200}}}', 422)
+    entries = []
+    for key, value in raw.items():
+        parts = str(key).strip().split(None, 1)
+        if len(parts) != 2 or parts[0].upper() not in MOCK_METHODS:
+            return None, err(f"条目「{key}」的键要写成「请求方式 路径」，"
+                             "如 \"GET basedata/storecenter/query\"，请求方式只能是 "
+                             + "/".join(MOCK_METHODS), 422)
+        method, path = parts[0].upper(), parts[1].strip().lstrip("/")
+        if not path or any(ch.isspace() for ch in path) or "?" in path \
+                or "#" in path:
+            return None, err(f"条目「{key}」的路径不能含空格、? 或 #，"
+                             "如 basedata/storecenter/query", 422)
+        if not isinstance(value, dict):
+            return None, err(f"条目「{key}」的值要是一个对象，含 "
+                             "status_code 和 response", 422)
+        status = _int_value(value.get("status_code", 200))
+        if status is None or not 100 <= status <= 599:
+            return None, err(f"条目「{key}」的 status_code 应为 100~599 "
+                             f"的整数，实际为 {value.get('status_code')!r}", 422)
+        response = value.get("response", {})
+        body = response if isinstance(response, str) else json.dumps(
+            response, ensure_ascii=False)
+        entries.append((method, "/" + path, status, body))
+    return entries, None
+
+
+@csrf_exempt
+def mock_config_view(request):
+    """Mock JSON 配置：GET 读现有全部配置，
+    PUT 按 JSON 同步规则（新增/编辑/删除），保存立即生效。"""
+    if request.method == "GET":
+        p, denied = resolve_project(request, int_param(request, "project_id"),
+                                    level=1)
+        if denied:
+            return denied
+        obj = _mock_config_obj(p)
+        return JsonResponse({
+            "filename": "mock-config.json", "count": len(obj), "config": obj,
+            "content": json.dumps(obj, ensure_ascii=False, indent=2)})
+    if request.method == "PUT":
+        data = body_of(request)
+        p, denied = resolve_project(request, data.get("project_id"), level=2)
+        if denied:
+            return denied
+        entries, invalid = _parse_mock_config(
+            data.get("content", data.get("config")))
+        if invalid:
+            return invalid
+        created = updated = deleted = 0
+        with transaction.atomic():
+            existing = {}
+            for r in MockRule.objects.filter(project=p).order_by("id"):
+                existing.setdefault((r.method, r.path), r)
+            keep = set()
+            for method, path, status, body in entries:
+                keep.add((method, path))
+                r = existing.get((method, path))
+                if r is None:
+                    MockRule.objects.create(
+                        project=p, method=method, path=path,
+                        status_code=status, body=body, enabled=True)
+                    created += 1
+                elif r.status_code != status or (r.body or "") != body:
+                    # 只改 JSON 里有的两项，名称/响应头/延迟/启用保留原值
+                    r.status_code, r.body = status, body
+                    r.save(update_fields=["status_code", "body"])
+                    updated += 1
+            for (method, path), r in existing.items():
+                if (method, path) not in keep:
+                    r.delete()
+                    deleted += 1
+        op_log(p.id, "mock_rule", None, "Mock JSON 配置", "update",
+               f"JSON 配置同步：新增 {created}、修改 {updated}、删除 {deleted}",
+               actor=actor_of(request))
+        obj = _mock_config_obj(p)
+        return JsonResponse({
+            "filename": "mock-config.json", "count": len(obj), "config": obj,
+            "content": json.dumps(obj, ensure_ascii=False, indent=2),
+            "created": created, "updated": updated, "deleted": deleted})
     return err("方法不允许", 405)
 
 

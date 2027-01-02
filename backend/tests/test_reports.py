@@ -56,3 +56,25 @@ def test_report_html_export_kept_with_assertions_and_slow(client):
     assert resp.status_code == 200 and "attachment" in resp.headers["content-disposition"]
     assert "断言结果" in resp.text and "慢接口 Top" in resp.text
     assert "code 500 != 200" in resp.text
+
+
+def test_same_env_run_not_duplicated_other_env_allowed(client):
+    # 后台执行中：同项目+同类型+同环境再执行被拦（409），不新建报告
+    busy = Run.objects.create(project=client.project, kind="api",
+                              env_name="test", status="running")
+    dup = client.post("/api/runs", json={"case_ids": [], "env_name": "test",
+                                         "kind": "api"})
+    assert dup.status_code == 409 and "后台执行中" in dup.json()["detail"]
+    assert Run.objects.filter(project=client.project, kind="api",
+                              env_name="test").count() == 1
+    # 切到其他环境可另行执行，报告按启动环境记录
+    other = client.post("/api/runs", json={"case_ids": [],
+                                           "env_name": "staging",
+                                           "kind": "api"})
+    assert other.status_code == 200
+    assert other.json()["env_name"] == "staging"
+    # 同环境 UI 是另一类执行，不被接口的后台任务挡住
+    ui = client.post("/api/runs", json={"case_ids": [], "env_name": "test",
+                                        "kind": "ui"})
+    assert ui.status_code == 200 and ui.json()["env_name"] == "test"
+    busy.delete()

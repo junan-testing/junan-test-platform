@@ -542,3 +542,30 @@ body.dragging-step{cursor:grabbing!important;user-select:none;-webkit-user-selec
 .sheetgrid th{overflow:visible}
 @keyframes numflash{0%{background:#fff3cd;color:#b54708}100%{background:transparent}}
 .num-changed{animation:numflash 1.2s ease-out;font-weight:800;color:var(--acc)}
+
+/* #126：全平台分段文字首行缩进 2 字符（标题/表格/按钮/标签不缩进） */
+p,.sub,.help,.note{text-indent:2em}
+td p,th p,button p,label p,.confirmmodal p,.toast p,.empty p,.fielderror,.sect,.top h1,h1,h2,h3{text-indent:0}
+.sub{line-height:1.7}
+p.mut{line-height:1.7;margin:6px 0}
+/* #126：按钮图标统一 Iconsax Linear（单色线条、1.5 粗细、圆角端点） */
+.btn,.chip{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn svg,.chip svg,.ic{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+label.btn svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+/* #126：后台执行状态条 */
+.runbar{background:var(--soft);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:12px;padding:10px 14px;font-size:13px;line-height:1.8;margin-bottom:14px}
+.runbar .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--acc);margin-right:6px;animation:runpulse 1s infinite alternate}
+@keyframes runpulse{from{opacity:.35}to{opacity:1}}
+tr.selrow td{background:var(--soft)}
+/* #126：自定义下拉（选项纯文字、无单选按钮、选中高亮、按钮带下拉角标） */
+.dd{position:relative;display:inline-block;vertical-align:middle}
+.dd-full{display:block;width:100%}
+.ddbtn{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);font-size:14px;cursor:pointer;white-space:nowrap}
+.dd-full .ddbtn{width:100%;justify-content:space-between;border-radius:9px}
+.ddbtn .chev{width:16px;height:16px;color:var(--acc)}
+.ddbtn:disabled{opacity:.5;cursor:default}
+.ddmenu{position:absolute;left:0;top:calc(100% + 6px);min-width:160px;max-width:88vw;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.14);padding:6px;z-index:80}
+.dd-full .ddmenu{right:0}
+.ddopt{display:block;width:100%;text-align:left;border:0;background:none;padding:9px 12px;border-radius:8px;font-size:14px;cursor:pointer;color:var(--ink);white-space:nowrap}
+.ddopt:hover{background:var(--soft)}
+.ddopt.on{background:var(--acc);color:#fff;font-weight:600}

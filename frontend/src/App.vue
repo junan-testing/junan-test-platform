@@ -254,6 +254,7 @@ const schedules = ref<AnyObj[]>([])
 const variables = ref<AnyObj[]>([])
 const latestExtracted = ref<AnyObj>({ variables: {} })
 const mockRules = ref<AnyObj[]>([])
+const mockJson = ref('{}')
 const codeTools = ref<AnyObj[]>([])
 const codeKinds = ref<AnyObj[]>([])
 const opLogs = ref<AnyObj[]>([])
@@ -611,6 +612,7 @@ async function loadAll() {
     api(`/api/variables/latest-extracted${pid}`), api(`/api/mock-rules${pid}`),
     api(`/api/operation-logs${pid}`), api('/api/tools/redis-config'),
     api(`/api/code-tools${pid}`), api(`/api/code-tools/kinds${pid}`)])
+  mockJson.value = (await api(`/api/mock-config${pid}`)).content
   const [kw, at, ct, am] = await Promise.all([
     api(`/api/keywords${pid}`), api(`/api/assertion-templates${pid}`),
     api(`/api/case-templates${pid}`), api(`/api/assertion-methods${pid}`)])
@@ -622,6 +624,7 @@ async function loadAll() {
     envName.value = envs.value[0].name
   }
   selectedApi.value = []; selectedUi.value = []
+  syncActiveRuns()
   if (isGlobalAdmin.value) users.value = await api('/api/users')
   if (currentProjectId.value) {
     members.value = await api(`/api/projects/${currentProjectId.value}/members`)
@@ -642,7 +645,8 @@ async function refreshParts(parts: string[]) {
     schedules: async () => { schedules.value = await api(`/api/schedules${pid}`) },
     vars: async () => { variables.value = await api(`/api/variables${pid}`);
       latestExtracted.value = await api(`/api/variables/latest-extracted${pid}`) },
-    mock: async () => { mockRules.value = await api(`/api/mock-rules${pid}`) },
+    mock: async () => { mockRules.value = await api(`/api/mock-rules${pid}`)
+      mockJson.value = (await api(`/api/mock-config${pid}`)).content },
     codetools: async () => { codeTools.value = await api(`/api/code-tools${pid}`); codeKinds.value = await api(`/api/code-tools/kinds${pid}`) },
     logs: async () => { opLogs.value = await api(`/api/operation-logs${pid}`) },
     redis: async () => { redisCfg.value = await api('/api/tools/redis-config') },
@@ -663,6 +667,7 @@ async function refreshCurrent() {
     schedules: ['schedules','suites','dash'], vars: ['vars','dash'], keywords: ['keywords','dash'],
     caseTemplates: ['templates','dash'], env: ['env','dash'],
     tools: ['notify','mock','redis','logs','codetools','dash'],
+    mock: ['mock','dash'],
     users: ['users'], logs: ['logs'], backup: ['dash'] }
   const parts = map[page.value] || ['dash']
   await refreshParts(parts.includes('logs') ? parts : [...parts, 'logs'])
@@ -672,6 +677,7 @@ async function switchProject(id: number) {
   currentProjectId.value = id
   localStorage.setItem('tp_project', String(id))
   editingApi.value = null; editingUi.value = null; currentRun.value = null
+  activeRuns.value = []
   await loadAll()
 }
 function pidBody(extra: AnyObj = {}) {
@@ -856,11 +862,9 @@ async function runSuite(suite: AnyObj) {
   await runBusy('runSuite:' + suite.id, () => guard(async () => {
     const run = await api(`/api/suites/${suite.id}/run`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: '{}' })
-    page.value = 'run'; currentRun.value = run
-    const timer = setInterval(async () => {
-      currentRun.value = await api(`/api/runs/${run.id}`)
-      if (currentRun.value?.status === 'finished') { clearInterval(timer); await refreshCurrent() }
-    }, 800)
+    trackRun(run)
+    if (page.value === 'run') { currentRun.value = run; expandedResult.value = null }
+    toast(`${run.env_name} 环境套件「${suite.name}」已在后台执行，可切换环境或页面`)
   }))
 }
 function buildCron(): string {
@@ -1230,7 +1234,47 @@ async function deleteCodeKind(k: AnyObj) {
     message.value = `类型「${k.name}」已删除，${out.moved_to_uncategorized} 段代码归入未分类`
   })
 }
-// Mock
+// Mock：JSON 配置保存后同步规则表，列表与 JSON 同源
+async function saveMockConfig() {
+  let obj: AnyObj
+  try { obj = JSON.parse(mockJson.value || '{}') }
+  catch { message.value = 'Mock JSON 格式不对，检查逗号和引号'; return }
+  const keys = new Set(Object.keys(obj || {}).map(k => {
+    const p = k.trim().split(/\s+/, 2)
+    return p.length === 2 ? `${p[0].toUpperCase()} /${p[1].replace(/^\//, '')}` : k
+  }))
+  const removed = mockRules.value.filter(
+    r => !keys.has(`${r.method} ${r.path}`))
+  if (removed.length && !await askConfirm(
+    `JSON 里少了 ${removed.length} 条已有配置（${removed.map(r => `${r.method} ${r.path}`).join('、')}），保存后这些规则会被删除，确定吗？`)) return
+  await runBusy('saveMockConfig', () => guard(async () => {
+    const out = await api('/api/mock-config',
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pidBody({ content: mockJson.value })) })
+    mockJson.value = out.content
+    await refreshCurrent()
+    message.value = `Mock JSON 配置已保存并立即生效：新增 ${out.created}、修改 ${out.updated}、删除 ${out.deleted}，共 ${out.count} 条`
+  }))
+}
+function formatMockJson() {
+  try { mockJson.value = JSON.stringify(JSON.parse(mockJson.value || '{}'), null, 2) }
+  catch { message.value = 'Mock JSON 格式不对，检查逗号和引号' }
+}
+function downloadMockJson() {
+  const blob = new Blob([mockJson.value], { type: 'application/json' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob); a.download = 'mock-config.json'; a.click()
+  URL.revokeObjectURL(a.href)
+  message.value = '已下载 JSON 配置'
+}
+async function importMockJson(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  mockJson.value = await file.text()
+  formatMockJson()
+  message.value = `已读入 ${file.name}，检查后点「保存」生效`
+  ;(e.target as HTMLInputElement).value = ''
+}
 
 function newMockRule() {
   mockEdit.value = { id: null, name: '', method: 'GET', path: '/', status_code: 200,
@@ -1808,6 +1852,48 @@ const CodeArea = defineComponent({
     ])
   },
 })
+// 自定义下拉：选项纯文字（无单选按钮），选中项高亮，按钮带下拉角标
+const DropDown = defineComponent({
+  props: { modelValue: { type: null as any, default: '' },
+    options: { type: Array as any, default: () => [] },
+    disabled: { type: Boolean, default: false },
+    placeholder: { type: String, default: '请选择' },
+    full: { type: Boolean, default: false } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    const open = ref(false)
+    const root = ref<HTMLElement | null>(null)
+    const label = () => {
+      const hit = (props.options as AnyObj[]).find(o => o.value === props.modelValue)
+      return hit ? hit.label : props.placeholder
+    }
+    const onDoc = (e: Event) => {
+      if (root.value && !root.value.contains(e.target as Node)) open.value = false
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') open.value = false }
+    onMounted(() => { document.addEventListener('click', onDoc)
+      document.addEventListener('keydown', onKey) })
+    onUnmounted(() => { document.removeEventListener('click', onDoc)
+      document.removeEventListener('keydown', onKey) })
+    return () => h('span', { class: ['dd', { 'dd-full': props.full }], ref: root }, [
+      h('button', { type: 'button', class: 'ddbtn', disabled: props.disabled,
+        'aria-haspopup': 'listbox', 'aria-expanded': open.value,
+        onClick: () => { if (!props.disabled) open.value = !open.value } }, [
+        h('span', label()),
+        h('svg', { class: 'ic chev', viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+          [h('path', { d: ICONS.chevDown })]),
+      ]),
+      open.value ? h('span', { class: 'ddmenu', role: 'listbox' },
+        (props.options as AnyObj[]).map(o => h('button', {
+          type: 'button', class: ['ddopt', { on: o.value === props.modelValue }],
+          role: 'option', 'aria-selected': o.value === props.modelValue,
+          onClick: () => { emit('update:modelValue', o.value); open.value = false },
+        }, o.label))) : null,
+    ])
+  },
+})
+const envOptions = computed(() => envs.value.map((e: AnyObj) =>
+  ({ value: e.name, label: `${e.name} 环境` })))
 // 开关：左 False 右 True，默认开
 const SwitchBool = defineComponent({
   props: { modelValue: { type: Boolean, default: true },
@@ -3171,28 +3257,68 @@ async function importFile(file: File) {
     }
   })
 }
+// 后台执行：启动时锁定环境，运行中可切环境/切页，后台按启动环境继续跑；
+// 同环境同类执行中按钮置灰（后端也拦 409），切到其他环境可另行执行。
+const activeRuns = ref<AnyObj[]>([])
+const kindLabel = (k: string) => k === 'ui' ? 'UI' : k === 'mixed' ? '套件' : '接口'
+const runBusyHere = (kind: string) => activeRuns.value.some(
+  r => (r.kind === kind || r.kind === 'mixed') && r.env_name === envName.value)
+let runPollTimer: any = null
+function trackRun(run: AnyObj) {
+  if (!run || run.status === 'finished') return
+  if (!activeRuns.value.some(r => r.id === run.id))
+    activeRuns.value = [...activeRuns.value, run]
+  if (runPollTimer) return
+  runPollTimer = setInterval(async () => {
+    for (const r of [...activeRuns.value]) {
+      try {
+        const fresh = await api(`/api/runs/${r.id}`)
+        if (currentRun.value?.id === fresh.id) currentRun.value = fresh
+        if (fresh.status === 'finished') {
+          activeRuns.value = activeRuns.value.filter(x => x.id !== fresh.id)
+          await refreshParts(['runs', 'dash'])
+          toast(`${fresh.env_name} 环境${kindLabel(fresh.kind)}用例执行完成：` +
+            `${fresh.passed} 通过 / ${fresh.failed} 失败 / ${fresh.skipped} 跳过`,
+            '', { actionLabel: '查看结果', onAction: () => openRun(fresh) })
+        } else {
+          activeRuns.value = activeRuns.value.map(x => x.id === fresh.id ? fresh : x)
+        }
+      } catch { /* 轮询失败下轮再试，不清状态条 */ }
+    }
+    if (!activeRuns.value.length && runPollTimer) {
+      clearInterval(runPollTimer); runPollTimer = null
+    }
+  }, 1200)
+}
+function syncActiveRuns() {
+  for (const r of runs.value) if (r.status === 'running') trackRun(r)
+}
 async function startRun(body: AnyObj) {
   const run = await api('/api/runs', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body) })
-  page.value = 'run'; currentRun.value = run; expandedResult.value = null
+  trackRun(run)
+  if (page.value === 'run') { currentRun.value = run; expandedResult.value = null }
   if (run.warning) message.value = '⚠ ' + run.warning
-  const timer = setInterval(async () => {
-    currentRun.value = await api(`/api/runs/${run.id}`)
-    if (currentRun.value?.status === 'finished') { clearInterval(timer); await refreshCurrent() }
-  }, 800)
+  toast(`${run.env_name} 环境${kindLabel(run.kind)}用例已在后台执行，可切换环境或页面，` +
+    '切回来状态照常显示')
+  return run
 }
 async function runApi(ids: number[] = []) {
   if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上发真实请求）'; return }
   if (!inRange(concurrency.value, 1, 16)) { message.value = '并发数填 1~16 的整数（默认 1 串行）'; return }
-  await runBusy('runApi', () => guard(async () => {
-    await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'api',
+  const env = envName.value  // 启动环境就此锁定，之后切环境不影响本次执行
+  if (runBusyHere('api')) { message.value = `${env} 环境接口用例正在后台执行中，等它跑完再执行；切换到其他环境可另行执行`; return }
+  await runBusy('runApi:' + env, () => guard(async () => {
+    await startRun(pidBody({ case_ids: ids, env_name: env, kind: 'api',
                      concurrency: concurrency.value }))
   }))
 }
 async function runUi(ids: number[] = []) {
   if (!canWrite.value) { message.value = '当前账号仅查看，不能执行（执行在本地平台服务上用本机 Chrome 跑）'; return }
-  await runBusy('runUi', () => guard(async () => {
-    await startRun(pidBody({ case_ids: ids, env_name: envName.value, kind: 'ui' }))
+  const env = envName.value
+  if (runBusyHere('ui')) { message.value = `${env} 环境UI用例正在后台执行中，等它跑完再执行；切换到其他环境可另行执行`; return }
+  await runBusy('runUi:' + env, () => guard(async () => {
+    await startRun(pidBody({ case_ids: ids, env_name: env, kind: 'ui' }))
   }))
 }
 function toggleSelect(kind: 'api' | 'ui', id: number, checked: boolean) {
@@ -3315,6 +3441,19 @@ const ICONS = {
   chev: 'm9 5 7 7-7 7',
   download: 'M12 3v12m0 0 4.5-4.5M12 15 7.5 10.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
   eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  play: 'M8 5.5v13l11-6.5z',
+  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3.5 2',
+  save: 'M5 3h11l5 5v13H5zM8 3v6h8V3M8 21v-7h8v7',
+  format: 'M4 6h16M4 12h10M4 18h13',
+  upload: 'M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+  share: 'M14 5h5v5M19 5l-7 7M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6',
+  doc: 'M7 3h7l4 4v14H7zM14 3v4h4M10 12h5M10 16h5',
+  back: 'M15 5l-7 7 7 7',
+  chevDown: 'm6 9 6 6 6-6',
+  mock: 'M3 5h18v14H3zM3 10h18M7 15h4',
+  tool: 'M14.5 6.5a4 4 0 0 1 5-3.8l-2.6 2.6 1 2.4 2.4 1a4 4 0 0 1-5.2 4.8L7 21.6a2.1 2.1 0 0 1-3-3l8.1-8.1a4 4 0 0 1 2.4-4z',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  x: 'M6 6l12 12M18 6L6 18',
 }
 function blankDs(isDefault = false): AnyObj {
   return { id: null, name: '', purpose: '', db_type: 'mysql', host: '',  // 名称/主机/库名不预填假值，空着保存会被拦
@@ -4529,10 +4668,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
   </datalist>
   <nav class="nav">
     <div class="logo"><i>✓</i><b>TestPlatform</b></div>
-    <select class="envsel" style="width:100%;margin-bottom:8px" :value="currentProjectId"
-      @change="switchProject(Number(($event.target as HTMLSelectElement).value))">
-      <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
-    </select>
+    <DropDown full style="margin-bottom:8px" :model-value="currentProjectId"
+      :options="projects.map((p: AnyObj) => ({ value: p.id, label: p.name }))"
+      @update:model-value="switchProject" />
     <div class="mut" style="padding:0 8px 8px">项目角色：{{ ({admin:'管理员',editor:'编辑者',readonly:'仅查看'} as AnyObj)[myRole] || '—' }}</div>
     <template v-for="g in navGroups" :key="g.group">
       <div class="navgroup">
@@ -4580,31 +4718,41 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span v-if="w.case_uid" class="mono mut">{{ w.case_uid }}</span> {{ w.message || w.name }}</li></ul>
     </div>
 
+    <div v-if="activeRuns.length" class="runbar" role="status">
+      <div v-for="r in activeRuns" :key="r.id">
+        <span class="dot"></span>{{ r.env_name }} 环境{{ kindLabel(r.kind) }}用例后台执行中
+        （执行 #{{ r.id }}<template v-if="r.total">，已完成 {{ r.total }} 条</template>），
+        可切换环境或页面，切回来状态照常显示；报告按启动环境生成。
+        <button class="linkbtn" @click="openRun(r)">查看结果</button>
+      </div>
+    </div>
+
     <section v-if="page === 'dash'">
       <div class="top"><h1>工作台</h1><span class="sp"></span>
-        <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <button class="btn ghost" @click="openImport">导入用例</button>
-        <button class="btn" :disabled="!canWrite || isBusy('runApi')"
-          :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
-          @click="runApi()">▶ 接口全部执行</button>
-        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
-          :title="canWrite ? '在本地平台服务上用本机 Chrome 真实执行' : '仅查看账号不能执行'"
-          @click="runUi()">▶ UI 全部执行</button>
+        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
+        <button class="btn ghost" @click="openImport"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.upload" /></svg>导入用例</button>
+        <button class="btn" :disabled="!canWrite || runBusyHere('api')"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上发真实请求执行，后台运行'"
+          @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
+        <button class="btn ghost" :disabled="!canWrite || runBusyHere('ui')"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上用本机 Chrome 真实执行，后台运行'"
+          @click="runUi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('ui') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('ui') ? '执行中…（后台运行）' : '执行UI用例' }}</button>
         <button class="chip" v-if="!showGuide" @click="showGuide = true">新手引导</button>
+        <div class="sub">执行在后台运行：运行中可切换环境、切换页面去看其他内容，后台任务按启动时的环境继续跑，不受切换影响；切回来运行状态和报告照常显示。同一环境重复执行按钮置灰，切到其他环境可另行执行。</div>
         <div class="sub">接口 {{ dash.api_cases ?? apiCases.length }} 条 · UI {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 定时 {{ dash.schedules ?? schedules.length }} 个（启用 {{ dash.schedules_enabled ?? schedules.filter(x => x.enabled).length }}）· 关键字 {{ dash.keywords ?? keywordTotal }} 个 · 自定义工具函数 {{ dash.code_tools ?? codeTools.length }} 个 · Mock {{ dash.mock_rules ?? mockRules.length }} 条 · 检查点组合 {{ dash.assertion_templates ?? assertionTemplates.length }} 个 · 用例模板 {{ dash.case_templates ?? caseTemplates.length }} 个 · 数字读工作台统计，与各列表同源</div>
       </div>
       <div class="card guidecard" v-if="showGuide">
         <div class="sect">新手三步 <button class="chip" style="float:right" @click="hideGuide">知道了，收起</button></div>
         <div class="guidesteps">
           <div><b>1. 选环境</b><p class="mut">环境就是被测系统地址（如测试环境）；先在右上角选好，没有就去建。</p>
-            <button class="chip" @click="goPage('env')">去环境与数据库</button></div>
+            <button class="chip" @click="goPage('env')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.db" /></svg>去环境与数据库</button></div>
           <div><b>2. 备好用例</b><p class="mut">导入 Excel（接口 22 列 / UI 12 列），或新建一条填完保存。</p>
-            <button class="chip" @click="openImport">导入用例</button>
-            <button class="chip" @click="goPage('api')">新建接口用例</button></div>
+            <button class="chip" @click="openImport"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.upload" /></svg>导入用例</button>
+            <button class="chip" @click="goPage('api')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新建接口用例</button></div>
           <div><b>3. 执行看报告</b><p class="mut">点执行后在本地平台服务上真实跑，报告只显示真实结果，没有示例数据。</p>
-            <button class="chip" :disabled="!canWrite" :title="canWrite ? '' : '仅查看账号不能执行'"
-              @click="runApi()">接口全部执行</button>
-            <button class="chip" @click="goPage('run')">看测试报告</button></div>
+            <button class="chip" :disabled="!canWrite || runBusyHere('api')" :title="canWrite ? '' : '仅查看账号不能执行'"
+              @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行接口用例</button>
+            <button class="chip" @click="goPage('run')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.doc" /></svg>看测试报告</button></div>
         </div>
         <p class="mut" style="margin-top:10px">术语一句话：<b>用例</b>一条要测的事 · <b>断言</b>检查结果对不对 ·
           <b>提取</b>把返回值存成变量给后面用 · <b>变量</b>可复用的值（如 token） ·
@@ -4695,7 +4843,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <td class="mut">#{{ x.run_id }}</td></tr></table>
       </div>
       <div class="card"><h3>最近执行</h3>
-        <p class="mut" v-if="!runs.length">暂无测试报告，导入用例后点「接口全部执行」。</p>
+        <p class="mut" v-if="!runs.length">暂无测试报告，导入用例后点「执行接口用例」。</p>
         <table v-else><tr v-for="r in runs.slice(0, 7)" :key="r.id" class="clickable" @click="openRun(r)">
           <td><span class="tag" :class="r.kind === 'ui' ? 'ui' : 'api'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span> 执行 #{{ r.id }}<span class="mut"> · {{ r.env_name }}</span></td>
           <td><span class="tag" :class="r.failed ? 'bad' : 'ok'">{{ r.passed }}/{{ r.total }}</span></td>
@@ -4708,13 +4856,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>接口用例</h1>
         <div class="sub">Excel 22 列，导入导出无损往返；导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
-        <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
+        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <label class="mut">并发数
           <input type="number" min="1" max="16" v-model.number="concurrency" style="width:58px;padding:6px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel)"></label>
-        <button class="btn" :disabled="!selectedApi.length || !canWrite || isBusy('runApi')"
-          @click="runApi(selectedApi)">▶ 执行选中（{{ selectedApi.length }}）</button>
-        <button class="btn ghost" :disabled="!canWrite || isBusy('runApi')"
-          @click="runApi()">▶ 全部执行</button>
+        <button class="btn" :disabled="!selectedApi.length || !canWrite || runBusyHere('api')"
+          @click="runApi(selectedApi)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行选中（{{ selectedApi.length }}）</button>
+        <button class="btn ghost" :disabled="!canWrite || runBusyHere('api')"
+          :title="runBusyHere('api') ? envName + ' 环境接口用例正在后台执行中，切换到其他环境可另行执行' : '后台执行全部接口用例'"
+          @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
         <button class="chip" @click="download('/api/template/api', 'api_template.xlsx', '接口用例模板已下载：api_template.xlsx（22 列）')">下载模板</button>
@@ -4810,12 +4959,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                     @keyup.esc="cancelEditCell('api')">
                 </template>
                 <template v-else>
-                  <select v-if="col[0] === 'method' && !row.draft" class="cellselect"
-                    :value="rowRaw('api', row, col[0])" :disabled="!canWrite"
+                  <DropDown v-if="col[0] === 'method' && !row.draft"
+                    :model-value="rowRaw('api', row, col[0])" :disabled="!canWrite"
+                    :options="[{ value: '', label: '请选择' }, ...METHODS.map((m: string) => ({ value: m, label: m }))]"
                     @click.stop="selectCell('api', r, ci)"
-                    @change="pushHistory(); setRowVal('api', row, col[0], ($event.target as HTMLSelectElement).value)">
-                    <option value=""></option>
-                    <option v-for="m in METHODS" :key="m" :value="m">{{ m }}</option></select>
+                    @update:model-value="(v: any) => { pushHistory(); setRowVal('api', row, col[0], v) }" />
                   <SwitchBool v-else-if="['is_true', 'is_mock'].includes(col[0])" small
                     :model-value="rowRaw('api', row, col[0]) !== 'False'"
                     @update:model-value="(v: boolean) => { pushHistory(); setRowVal('api', row, col[0], v) }" />
@@ -4894,9 +5042,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span class="mut">共 {{ pagedApi.total }} 条 · 第 {{ pagedApi.cur }} / {{ pagedApi.totalPages }} 页</span>
         <button class="chip" :disabled="pagedApi.cur <= 1" @click="apiPage = pagedApi.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedApi.cur >= pagedApi.totalPages" @click="apiPage = pagedApi.cur + 1">下一页</button>
-        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
-          <option :value="10">10</option><option :value="20">20</option>
-          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
+        <label class="mut">每页 <DropDown v-model="pageSize" :options="[10, 20, 50, 100].map(n => ({ value: n, label: String(n) }))" /> 条</label></div></div>
       <div class="card" v-if="editingApi">
         <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新增接口用例' }}</div>
         <div class="form">
@@ -4916,8 +5062,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <input v-model="editingApi.fields.title" placeholder="正常登录获取token">
             <div class="fielderror" data-errkey="api.title" v-if="fieldError('api.title')">{{ fieldError('api.title') }}</div></div>
           <div class="field"><label>请求方式 <span class="f">method</span></label>
-            <select v-model="editingApi.fields.method"><option value=""></option>
-              <option v-for="m in METHODS" :key="m" :value="m">{{ m }}</option></select>
+            <DropDown full v-model="editingApi.fields.method" :options="[{ value: '', label: '请选择' }, ...METHODS.map((m: string) => ({ value: m, label: m }))]" />
             <div class="fielderror" data-errkey="api.method" v-if="fieldError('api.method')">{{ fieldError('api.method') }}</div></div>
           <div class="field full"><label>路径 <span class="f">path</span><FieldQ kind="api" field="path" /></label>
             <input class="mono" v-model="editingApi.fields.path" placeholder="/auth/login">
@@ -4976,8 +5121,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <button class="chip danger-chip" v-if="editingApi.id" :disabled="!canWrite"
             @click="deleteCase('api', editingApi)">删除用例</button>
           <span class="sp" style="flex:1"></span>
-          <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-          <button class="btn ghost" :disabled="debugBusy || !canWrite" @click="debugApi">{{ debugBusy ? '试运行中…' : '▶ 试运行' }}</button>
+          <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
+          <button class="btn ghost" :disabled="debugBusy || !canWrite" @click="debugApi"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>{{ debugBusy ? '试运行中…' : '试运行' }}</button>
           <button class="btn ghost" @click="cancelEdit('api', editingApi, () => editingApi = null)">取消</button>
           <button class="btn" :disabled="!canWrite || isBusy('saveApi')" @click="saveApi">保存</button>
         </div>
@@ -4998,11 +5143,12 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>UI 用例</h1>
         <div class="sub">Excel 12 列，导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
-        <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <button class="btn" :disabled="!selectedUi.length || !canWrite || isBusy('runUi')"
-          @click="runUi(selectedUi)">▶ 执行选中（{{ selectedUi.length }}）</button>
-        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
-          @click="runUi()">▶ 全部执行</button>
+        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
+        <button class="btn" :disabled="!selectedUi.length || !canWrite || runBusyHere('ui')"
+          @click="runUi(selectedUi)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行选中（{{ selectedUi.length }}）</button>
+        <button class="btn ghost" :disabled="!canWrite || runBusyHere('ui')"
+          :title="runBusyHere('ui') ? envName + ' 环境UI用例正在后台执行中，切换到其他环境可另行执行' : '后台执行全部UI用例'"
+          @click="runUi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('ui') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('ui') ? '执行中…（后台运行）' : '执行UI用例' }}</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
         <button class="chip" @click="download('/api/template/ui', 'ui_template.xlsx', 'UI 用例模板已下载：ui_template.xlsx（12 列）')">下载模板</button>
@@ -5192,9 +5338,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span class="mut">共 {{ pagedUi.total }} 条 · 第 {{ pagedUi.cur }} / {{ pagedUi.totalPages }} 页</span>
         <button class="chip" :disabled="pagedUi.cur <= 1" @click="uiPage = pagedUi.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedUi.cur >= pagedUi.totalPages" @click="uiPage = pagedUi.cur + 1">下一页</button>
-        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
-          <option :value="10">10</option><option :value="20">20</option>
-          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
+        <label class="mut">每页 <DropDown v-model="pageSize" :options="[10, 20, 50, 100].map(n => ({ value: n, label: String(n) }))" /> 条</label></div></div>
       <div class="card" v-if="editingUi">
         <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新增 UI 用例' }}</div>
         <div class="form">
@@ -5226,10 +5370,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <span class="grip" title="上下拖拽排序" aria-label="拖拽排序"
               @pointerdown="cardDragStart(i, $event)">⋮⋮</span>
             <span>步骤序号：</span>
-            <select class="stepseq" aria-label="步骤序号" :value="i + 1"
-              @change="moveUiStepTo(i, Number(($event.target as HTMLSelectElement).value))">
-              <option v-for="n in editingUi.steps.length" :key="n" :value="n">{{ circled(n) }}</option>
-            </select>
+            <DropDown aria-label="步骤序号" :model-value="i + 1"
+              :options="Array.from({ length: editingUi.steps.length }, (_, n) => ({ value: n + 1, label: circled(n + 1) }))"
+              @update:model-value="(v: any) => moveUiStepTo(i, Number(v))" />
             <span v-if="String(s.fields.keyword).startsWith('assert_')" class="kwtag">断言</span>
             <span class="sp" style="flex:1"></span>
             <button class="delbtn" :disabled="editingUi.steps.length <= 1"
@@ -5276,21 +5419,23 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'run'">
       <div class="top"><h1>测试报告</h1><span class="sp"></span>
-        <button class="btn" :disabled="!canWrite || isBusy('runApi')"
-          :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
-          @click="runApi()">▶ 接口全部执行</button>
-        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
-          :title="canWrite ? '在本地平台服务上用本机 Chrome 真实执行' : '仅查看账号不能执行'"
-          @click="runUi()">▶ UI 全部执行</button>
-        <div class="sub">这里只显示本地真实执行生成的报告，没有示例报告；还没跑过时列表为空。接口/UI 分开看，点开看通过率、明细、断言、失败原因、截图与耗时。</div></div>
+        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
+        <button class="btn" :disabled="!canWrite || runBusyHere('api')"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上发真实请求执行，后台运行'"
+          @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中…（后台运行）' : '执行接口用例' }}</button>
+        <button class="btn ghost" :disabled="!canWrite || runBusyHere('ui')"
+          :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('ui') ? envName + ' 环境UI用例正在后台执行中，切换到其他环境可另行执行' : '在本地平台服务上用本机 Chrome 真实执行，后台运行'"
+          @click="runUi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('ui') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('ui') ? '执行中…（后台运行）' : '执行UI用例' }}</button>
+        <div class="sub">这里只显示本地真实执行生成的报告，没有示例报告；还没跑过时列表为空。接口/UI 分开看，点击报告行或「查看结果」，在下方查看每条用例的通过、失败、断言、失败原因和耗时。报告按启动时选定的环境记录，执行中切换环境不影响已启动的任务。</div></div>
       <div style="display:flex;gap:8px;margin-bottom:12px">
-        <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1">全部报告</button>
-        <button class="chip" :class="{ on: reportKind === 'api' }" @click="reportKind = 'api'; runPage = 1">接口报告</button>
-        <button class="chip" :class="{ on: reportKind === 'ui' }" @click="reportKind = 'ui'; runPage = 1">UI 报告</button>
+        <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.doc" /></svg>全部报告</button>
+        <button class="chip" :class="{ on: reportKind === 'api' }" @click="reportKind = 'api'; runPage = 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.code" /></svg>接口报告</button>
+        <button class="chip" :class="{ on: reportKind === 'ui' }" @click="reportKind = 'ui'; runPage = 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.eye" /></svg>UI 报告</button>
       </div>
       <div class="card" style="padding:4px 6px"><table>
         <tr><th>#</th><th>类型</th><th>环境</th><th>结果</th><th>通过率</th><th>耗时</th><th>状态</th><th>时间</th><th></th></tr>
-        <tr v-for="r in pagedRuns.rows" :key="r.id" class="clickable" @click="openRun(r)">
+        <tr v-for="r in pagedRuns.rows" :key="r.id" class="clickable"
+          :class="{ selrow: currentRun?.id === r.id }" @click="openRun(r)">
           <td>{{ r.id }}</td>
           <td><span class="tag" :class="r.kind === 'ui' ? 'warn' : 'ok'">{{ r.kind === 'ui' ? 'UI' : '接口' }}</span></td>
           <td>{{ r.env_name }}</td>
@@ -5299,40 +5444,37 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mono">{{ r.duration_ms === null || r.duration_ms === undefined ? '—' : r.duration_ms + ' ms' }}</td>
           <td class="mut">{{ r.status === 'finished' ? '已完成' : '执行中' }}</td>
           <td class="mut">{{ r.created_at?.slice(0, 19).replace('T', ' ') }}</td>
-          <td><button class="iconbtn wide" title="看报告" aria-label="看报告" @click.stop="openRun(r)">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg><span>看报告</span></button></td></tr>
+          <td><button class="iconbtn wide" title="查看这份报告的结果" aria-label="查看结果" @click.stop="openRun(r)">
+            <svg viewBox="0 0 24 24"><path :d="ICONS.eye" /></svg><span>查看结果</span></button></td></tr>
       </table><div class="empty" v-if="!filteredRuns.length">暂无{{ reportKind === 'ui' ? ' UI' : reportKind === 'api' ? '接口' : '' }}报告（真实执行后才有，不放示例）。Allure 是另一种报告样式（图表更全），要先跑出报告、点开报告后才能生成/导出，现在还没有可生成的。去用例页点「执行」或套件页点「执行」，跑完报告会出现在这里
         <button class="chip" v-if="reportKind !== 'all'" @click="reportKind = 'all'; runPage = 1">一键清除类型筛选</button>
-        <button class="chip" @click="goPage('api')">去执行接口用例</button></div>
+        <button class="chip" @click="goPage('api')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>去执行接口用例</button></div>
       <div class="pager" v-if="pagedRuns.total">
         <span class="mut">筛选后共 {{ pagedRuns.total }} 条（全部 {{ runs.length }} 条） · 第 {{ pagedRuns.cur }} / {{ pagedRuns.totalPages }} 页</span>
-        <button class="chip" :disabled="pagedRuns.cur <= 1" @click="runPage = pagedRuns.cur - 1">上一页</button>
-        <button class="chip" :disabled="pagedRuns.cur >= pagedRuns.totalPages" @click="runPage = pagedRuns.cur + 1">下一页</button>
-        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
-          <option :value="10">10</option><option :value="20">20</option>
-          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
+        <button class="chip" :disabled="pagedRuns.cur <= 1" @click="runPage = pagedRuns.cur - 1"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.back" /></svg>上一页</button>
+        <button class="chip" :disabled="pagedRuns.cur >= pagedRuns.totalPages" @click="runPage = pagedRuns.cur + 1">下一页<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.chev" /></svg></button>
+        <label class="mut">每页 <DropDown v-model="pageSize" :options="[10, 20, 50, 100].map(n => ({ value: n, label: String(n) }))" /> 条</label></div></div>
       <div class="card" v-if="currentRun">
-        <h3>{{ currentRun.kind === 'ui' ? 'UI' : '接口' }}执行 #{{ currentRun.id }} 报告
-          <span class="mut">· {{ currentRun.env_name }} 环境</span>
+        <h3>报告详情 · {{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}执行 #{{ currentRun.id }}
+          <span class="tag" :class="currentRun.kind === 'ui' ? 'ui' : 'api'">{{ currentRun.kind === 'ui' ? 'UI' : currentRun.kind === 'mixed' ? '套件' : '接口' }}</span>
+          <span class="mut">· {{ currentRun.env_name }} 环境（启动环境）· {{ currentRun.created_at?.slice(0, 19).replace('T', ' ') }} · {{ currentRun.status === 'finished' ? '已完成' : '执行中' }}</span>
           <span style="float:right;display:inline-flex;gap:8px;align-items:center">
             <button class="iconbtn wide" title="导出离线 Allure 单文件 HTML，双击即可打开"
               aria-label="导出离线 Allure 单文件 HTML"
               @click="download(`/api/reports/${currentRun.id}/allure-offline.html`, `run_${currentRun.id}_allure_offline.html`)">
               <svg viewBox="0 0 24 24"><path :d="ICONS.download" /></svg><span>导出离线报告</span></button>
-            <button class="btn ghost" @click="download(`/api/runs/${currentRun.id}/report.html?masked=1`, `run_${currentRun.id}_report.html`)">导出 HTML 报告</button>
+            <button class="btn ghost" @click="download(`/api/runs/${currentRun.id}/report.html?masked=1`, `run_${currentRun.id}_report.html`)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" /></svg>导出 HTML 报告</button>
           </span></h3>
         <div class="sharebox">
           <div class="sect" style="margin:0">Allure 与分享</div>
           <p class="mut" style="margin:6px 0 0">Allure 是另一种报告样式，内容和上面同一份执行结果；生成后可下载离线文件发给别人看。分享链接免登录只看这一份脱敏报告。</p>
           <p class="mut" style="margin:6px 0 10px">{{ currentRun.allure?.message || 'Allure 状态未知' }}</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button class="chip" :disabled="!canWrite || allureBusy" @click="generateAllure">生成 Allure 报告</button>
-            <button class="chip" @click="download(`/api/reports/${currentRun.id}/allure-results.zip`, `run_${currentRun.id}_allure-results.zip`)">下载 allure-results</button>
+            <button class="chip" :disabled="!canWrite || allureBusy" @click="generateAllure"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.doc" /></svg>生成 Allure 报告</button>
+            <button class="chip" @click="download(`/api/reports/${currentRun.id}/allure-results.zip`, `run_${currentRun.id}_allure-results.zip`)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" /></svg>下载 allure-results</button>
             <span class="mut">分享链接有效期（默认 7 天）</span>
-            <select class="envsel" v-model="shareDays">
-              <option :value="1">1 天</option><option :value="7">7 天</option>
-              <option :value="30">30 天</option><option :value="null">永不过期</option></select>
-            <button class="chip" :disabled="!canWrite" title="免登录只看这一份脱敏报告，可设过期、可撤销" @click="createShare">生成分享链接</button>
+            <DropDown v-model="shareDays" :options="[{ value: 1, label: '1 天' }, { value: 7, label: '7 天' }, { value: 30, label: '30 天' }, { value: null, label: '永不过期' }]" />
+            <button class="chip" :disabled="!canWrite" title="免登录只看这一份脱敏报告，可设过期、可撤销" @click="createShare"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.share" /></svg>生成分享链接</button>
           </div>
           <div v-if="shareUrl" style="display:flex;gap:8px;margin-top:10px;align-items:center">
             <input class="mono" readonly :value="shareUrl" style="flex:1" @click="($event.target as HTMLInputElement).select()">
@@ -5344,10 +5486,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <td><span class="tag" :class="s.state === 'active' ? 'ok' : 'warn'">{{ s.state === 'active' ? '有效' : s.state === 'revoked' ? '已撤销' : '已过期' }}</span></td>
               <td class="mut">{{ s.expires_at ? s.expires_at.slice(0, 19).replace('T', ' ') : '永不过期' }}</td>
               <td class="mono">{{ s.view_count }}</td>
-              <td><button class="chip" v-if="s.state === 'active'" :disabled="!canWrite" @click="revokeShare(s)">撤销</button></td></tr>
+              <td><button class="chip" v-if="s.state === 'active'" :disabled="!canWrite" @click="revokeShare(s)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.x" /></svg>撤销</button></td></tr>
           </table>
         </div>
-        <div class="grid" style="grid-template-columns:repeat(5,1fr)">
+        <div class="grid" style="grid-template-columns:repeat(6,1fr)">
+          <div class="stat"><div class="n">{{ currentRun.total }}</div><div class="t">用例总数</div></div>
           <div class="stat"><div class="n">{{ currentRun.pass_rate === null || currentRun.pass_rate === undefined ? '—' : currentRun.pass_rate + '%' }}</div><div class="t">通过率</div></div>
           <div class="stat"><div class="n" style="color:var(--ok)">{{ currentRun.passed }}</div><div class="t">通过</div></div>
           <div class="stat"><div class="n" style="color:var(--bad)">{{ currentRun.failed }}</div><div class="t">失败</div></div>
@@ -5356,14 +5499,18 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <p class="mut" v-if="currentRun.warning" style="color:var(--warn)">⚠ {{ currentRun.warning }}</p>
         <p class="mut" v-if="currentRun.notification_log">通知：{{ currentRun.notification_log }}</p>
-        <table v-if="currentRun.results?.length"><tr><th>用例</th><th>结果</th><th>耗时</th><th></th></tr>
+        <table v-if="currentRun.results?.length"><tr><th>编号</th><th>用例</th><th>结果</th><th>耗时</th><th>操作</th></tr>
           <template v-for="(x, i) in currentRun.results" :key="i">
           <tr class="clickable" @click="expandedResult = expandedResult === i ? null : i">
-            <td>{{ x.title }}<span class="mut mono"> · {{ x.case_uid }}</span></td>
+            <td class="mono">{{ x.case_uid }}</td>
+            <td>{{ x.title }}</td>
             <td><span class="tag" :class="x.status === 'passed' ? 'ok' : x.status === 'skipped' ? 'warn' : 'bad'">{{ statusLabel(x.status) }}</span></td>
             <td class="mono">{{ x.duration_ms }} ms</td>
-            <td class="mut">{{ expandedResult === i ? '收起' : '详情' }}</td></tr>
-          <tr v-if="expandedResult === i"><td colspan="4">
+            <td><button class="iconbtn wide" :title="expandedResult === i ? '收起断言' : '查看断言'"
+              @click.stop="expandedResult = expandedResult === i ? null : i">
+              <svg viewBox="0 0 24 24"><path :d="expandedResult === i ? ICONS.chevDown : ICONS.eye" /></svg>
+              <span>{{ expandedResult === i ? '收起断言' : '查看断言' }}</span></button></td></tr>
+          <tr v-if="expandedResult === i"><td colspan="5">
             <div v-if="x.steps?.length" style="overflow-x:auto"><table>
               <tr><th>步</th><th>步骤名称</th><th>关键字</th><th>结果</th><th>耗时</th><th>详情 / 失败原因</th></tr>
               <template v-for="(st, j) in x.steps" :key="j">
@@ -5451,8 +5598,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>用途（点选或自定义）</label><input v-model="dsEdit.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => dsEdit!.purpose = v" /></div>
               <div class="field"><label>类型（默认接口）</label>
-                <select v-model="dsEdit.db_type" @change="onDsTypeChange">
-                  <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select>
+                <DropDown full :model-value="dsEdit.db_type" :options="DS_TYPES.map((t: AnyObj) => ({ value: t.value, label: t.label }))"
+                  @update:model-value="(v: any) => { dsEdit!.db_type = v; onDsTypeChange() }" />
                 <div class="fielderror" data-errkey="ds.db_type" v-if="fieldError('ds.db_type')">{{ fieldError('ds.db_type') }}</div></div>
               <div class="field"><label>主机 *（数据库在哪台机器）</label><input class="mono" v-model="dsEdit.host" placeholder="如 127.0.0.1">
                 <div class="fielderror" data-errkey="ds.host" v-if="fieldError('ds.host')">{{ fieldError('ds.host') }}</div>
@@ -5464,22 +5611,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>密码（****** 表示不修改）</label>
                 <input type="password" v-model="dsEdit.password"></div>
               <div class="field"><label>是否默认库（用例不选数据源时用它）</label>
-                <select v-model="dsEdit.is_default">
-                  <option :value="true">是，默认库</option><option :value="false">否</option></select></div>
+                <DropDown full v-model="dsEdit.is_default" :options="[{ value: true, label: '是，默认库' }, { value: false, label: '否' }]" /></div>
               <div class="field"><label>分库分表</label>
-                <select v-model="dsEdit.shard_enabled">
-                  <option :value="false">不分片，单库单表</option>
-                  <option :value="true">分片（数据源组）</option></select></div>
+                <DropDown full v-model="dsEdit.shard_enabled" :options="[{ value: false, label: '不分片，单库单表' }, { value: true, label: '分片（数据源组）' }]" /></div>
             </div>
             <details class="advanced" v-if="dsEdit.shard_enabled" open style="margin-top:14px">
               <summary>高级：分片规则（数据源组，一般不用改）</summary>
               <div class="form">
                 <div class="field"><label>逻辑表名（SQL 里写这个名）</label><input class="mono" v-model="dsEdit.logical_name" placeholder="orders"></div>
                 <div class="field"><label>分片方式</label>
-                  <select v-model="dsEdit.shard_strategy">
-                    <option value="mod">按字段取模</option>
-                    <option value="range">按范围分段</option>
-                    <option value="hash">哈希取模</option></select>
+                  <DropDown full v-model="dsEdit.shard_strategy" :options="[{ value: 'mod', label: '按字段取模' }, { value: 'range', label: '按范围分段' }, { value: 'hash', label: '哈希取模' }]" />
                   <div class="fielderror" data-errkey="ds.shard_strategy" v-if="fieldError('ds.shard_strategy')">{{ fieldError('ds.shard_strategy') }}</div></div>
                 <div class="field"><label>分片字段</label><input class="mono" v-model="dsEdit.shard_field" placeholder="user_id">
                   <PickChips :options="['user_id', 'order_id', 'id', 'merchant_id']" @pick="(v: any) => dsEdit!.shard_field = v" /></div>
@@ -5512,8 +5653,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>用途（点选或自定义）</label><input v-model="dsEdit.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => dsEdit!.purpose = v" /></div>
               <div class="field"><label>类型</label>
-                <select v-model="dsEdit.db_type" @change="onDsTypeChange">
-                  <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select>
+                <DropDown full :model-value="dsEdit.db_type" :options="DS_TYPES.map((t: AnyObj) => ({ value: t.value, label: t.label }))"
+                  @update:model-value="(v: any) => { dsEdit!.db_type = v; onDsTypeChange() }" />
                 <div class="fielderror" data-errkey="ds.db_type" v-if="fieldError('ds.db_type')">{{ fieldError('ds.db_type') }}</div></div>
               <div class="field"><label>主机 *（数据库在哪台机器）</label><input class="mono" v-model="dsEdit.host" placeholder="如 127.0.0.1">
                 <div class="fielderror" data-errkey="ds.host" v-if="fieldError('ds.host')">{{ fieldError('ds.host') }}</div>
@@ -5525,22 +5666,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>密码（****** 表示不修改）</label>
                 <input type="password" v-model="dsEdit.password"></div>
               <div class="field"><label>是否默认库（用例不选数据源时用它）</label>
-                <select v-model="dsEdit.is_default">
-                  <option :value="true">是，默认库</option><option :value="false">否</option></select></div>
+                <DropDown full v-model="dsEdit.is_default" :options="[{ value: true, label: '是，默认库' }, { value: false, label: '否' }]" /></div>
               <div class="field"><label>分库分表</label>
-                <select v-model="dsEdit.shard_enabled">
-                  <option :value="false">不分片，单库单表</option>
-                  <option :value="true">分片（数据源组）</option></select></div>
+                <DropDown full v-model="dsEdit.shard_enabled" :options="[{ value: false, label: '不分片，单库单表' }, { value: true, label: '分片（数据源组）' }]" /></div>
             </div>
             <details class="advanced" v-if="dsEdit.shard_enabled" open style="margin-top:14px">
               <summary>高级：分片规则（数据源组，一般不用改）</summary>
               <div class="form">
                 <div class="field"><label>逻辑表名（SQL 里写这个名）</label><input class="mono" v-model="dsEdit.logical_name" placeholder="orders"></div>
                 <div class="field"><label>分片方式</label>
-                  <select v-model="dsEdit.shard_strategy">
-                    <option value="mod">按字段取模</option>
-                    <option value="range">按范围分段</option>
-                    <option value="hash">哈希取模</option></select>
+                  <DropDown full v-model="dsEdit.shard_strategy" :options="[{ value: 'mod', label: '按字段取模' }, { value: 'range', label: '按范围分段' }, { value: 'hash', label: '哈希取模' }]" />
                   <div class="fielderror" data-errkey="ds.shard_strategy" v-if="fieldError('ds.shard_strategy')">{{ fieldError('ds.shard_strategy') }}</div></div>
                 <div class="field"><label>分片字段</label><input class="mono" v-model="dsEdit.shard_field" placeholder="user_id">
                   <PickChips :options="['user_id', 'order_id', 'id', 'merchant_id']" @pick="(v: any) => dsEdit!.shard_field = v" /></div>
@@ -5595,8 +5730,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>用途</label><input v-model="d.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => d.purpose = v" /></div>
               <div class="field"><label>类型</label>
-                <select v-model="d.db_type" @change="d.port = DS_TYPES.find(t => t.value === d.db_type)?.port || d.port">
-                  <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
+                <DropDown full :model-value="d.db_type" :options="DS_TYPES.map((t: AnyObj) => ({ value: t.value, label: t.label }))"
+                  @update:model-value="(v: any) => { d.db_type = v; d.port = DS_TYPES.find(t => t.value === v)?.port || d.port }" /></div>
               <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="d.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => d.host = v" /></div>
               <div class="field"><label>端口</label><input type="number" v-model.number="d.port"></div>
@@ -5617,9 +5752,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="form" v-if="d.shard_enabled" style="margin-top:10px">
               <div class="field"><label>逻辑表名</label><input class="mono" v-model="d.logical_name" placeholder="orders"></div>
               <div class="field"><label>分片方式</label>
-                <select v-model="d.shard_strategy">
-                  <option value="mod">按字段取模</option><option value="range">按范围分段</option>
-                  <option value="hash">哈希取模</option></select></div>
+                <DropDown full v-model="d.shard_strategy" :options="[{ value: 'mod', label: '按字段取模' }, { value: 'range', label: '按范围分段' }, { value: 'hash', label: '哈希取模' }]" /></div>
               <div class="field"><label>分片字段</label><input class="mono" v-model="d.shard_field" placeholder="user_id"></div>
               <div class="field"><label>分片数</label><input type="number" v-model.number="d.shard_count"></div>
               <div class="field" v-if="d.shard_strategy === 'range'"><label>每段大小</label>
@@ -5677,8 +5810,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="field"><label>用途</label><input v-model="d.purpose" placeholder="主库/订单库/日志库">
                 <PickChips :options="DS_PURPOSES" @pick="(v: any) => d.purpose = v" /></div>
               <div class="field"><label>类型</label>
-                <select v-model="d.db_type" @change="d.port = DS_TYPES.find(t => t.value === d.db_type)?.port || d.port">
-                  <option v-for="t in DS_TYPES" :key="t.value" :value="t.value">{{ t.label }}</option></select></div>
+                <DropDown full :model-value="d.db_type" :options="DS_TYPES.map((t: AnyObj) => ({ value: t.value, label: t.label }))"
+                  @update:model-value="(v: any) => { d.db_type = v; d.port = DS_TYPES.find(t => t.value === v)?.port || d.port }" /></div>
               <div class="field"><label>主机（数据库在哪台机器）</label><input class="mono" v-model="d.host" placeholder="如 127.0.0.1">
                 <PickChips :options="['127.0.0.1', 'localhost']" @pick="(v: any) => d.host = v" /></div>
               <div class="field"><label>端口</label><input type="number" v-model.number="d.port"></div>
@@ -5699,9 +5832,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="form" v-if="d.shard_enabled" style="margin-top:10px">
               <div class="field"><label>逻辑表名</label><input class="mono" v-model="d.logical_name" placeholder="orders"></div>
               <div class="field"><label>分片方式</label>
-                <select v-model="d.shard_strategy">
-                  <option value="mod">按字段取模</option><option value="range">按范围分段</option>
-                  <option value="hash">哈希取模</option></select></div>
+                <DropDown full v-model="d.shard_strategy" :options="[{ value: 'mod', label: '按字段取模' }, { value: 'range', label: '按范围分段' }, { value: 'hash', label: '哈希取模' }]" /></div>
               <div class="field"><label>分片字段</label><input class="mono" v-model="d.shard_field" placeholder="user_id"></div>
               <div class="field"><label>分片数</label><input type="number" v-model.number="d.shard_count"></div>
               <div class="field" v-if="d.shard_strategy === 'range'"><label>每段大小</label>
@@ -5785,7 +5916,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td style="white-space:nowrap">
             <button class="chip" :disabled="!canWrite || isBusy('runSuite:' + suite.id)"
               :title="canWrite ? '在本地平台服务上执行套件' : '仅查看账号不能执行'"
-              @click="runSuite(suite)">▶ 执行</button>
+              @click="runSuite(suite)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>执行</button>
             <button class="chip" :disabled="!canWrite" @click="editSuite(suite)">编辑</button>
             <button class="chip" :disabled="!canWrite" @click="deleteSuite(suite)">删除</button></td></tr>
       </table><div class="empty" v-if="!suites.length">当前项目暂无套件（没有预置示例套件），点「新建套件」按模块/场景/勾选建一个
@@ -5797,12 +5928,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="fielderror" data-errkey="suite.name" v-if="fieldError('suite.name')">{{ fieldError('suite.name') }}</div></div>
           <div class="field"><label>说明</label><input v-model="suiteEdit.description"></div>
           <div class="field"><label>类型</label>
-            <select v-model="suiteEdit.kind"><option value="api">接口</option>
-              <option value="ui">UI</option><option value="mixed">混合（接口+UI）</option></select>
+            <DropDown full v-model="suiteEdit.kind" :options="[{ value: 'api', label: '接口' }, { value: 'ui', label: 'UI' }, { value: 'mixed', label: '混合（接口+UI）' }]" />
             <div class="fielderror" data-errkey="suite.kind" v-if="fieldError('suite.kind')">{{ fieldError('suite.kind') }}</div></div>
           <div class="field"><label>环境</label>
-            <select v-model="suiteEdit.env_name">
-              <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
+            <DropDown full v-model="suiteEdit.env_name" :options="envs.map((e: AnyObj) => ({ value: e.name, label: e.name }))" /></div>
           <div class="field"><label>并发数（接口，默认 1 串行）</label>
             <input type="number" min="1" max="16" v-model.number="suiteEdit.concurrency">
             <PickChips :options="[{label:'串行 1',value:1},{label:'并发 2',value:2},{label:'并发 4',value:4},{label:'并发 8',value:8}]"
@@ -5827,12 +5956,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             placeholder="搜索编号 / 标题 / 模块 / 场景">
             <button v-if="suitePick.q" class="searchclear" title="清空搜索" aria-label="清空搜索"
               @click="suitePick.q = ''">×</button></span>
-          <select class="envsel" v-model="suitePick.kind" title="按类型筛选">
-            <option value="all">全部类型</option><option value="api">接口</option>
-            <option value="ui">UI</option></select>
-          <select class="envsel" v-model="suitePick.module" title="按模块筛选">
-            <option value="">全部模块</option>
-            <option v-for="f in allFeatures" :key="f" :value="f">{{ f }}</option></select>
+          <DropDown v-model="suitePick.kind" :options="[{ value: 'all', label: '全部类型' }, { value: 'api', label: '接口' }, { value: 'ui', label: 'UI' }]" />
+          <DropDown v-model="suitePick.module" :options="[{ value: '', label: '全部模块' }, ...allFeatures.map((f: string) => ({ value: f, label: f }))]" />
           <button class="chip" v-if="suitePick.q || suitePick.kind !== 'all' || suitePick.module"
             @click="suitePick = { q: '', kind: 'all', module: '' }">一键清除全部筛选</button>
         </div>
@@ -5906,14 +6031,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="sect" style="margin-top:16px">{{ scheduleForm.id ? '编辑定时任务' : '新建定时任务' }}（点选频率和时间，不用写表达式）</div>
         <div class="form">
           <div class="field"><label>套件 *</label>
-            <select v-model.number="scheduleForm.suite_id">
-              <option :value="null">请选择套件</option>
-              <option v-for="suite in suites" :key="suite.id" :value="suite.id">{{ suite.name }}</option>
-            </select>
+            <DropDown full v-model="scheduleForm.suite_id" :options="[{ value: null, label: '请选择套件' }, ...suites.map((x: AnyObj) => ({ value: x.id, label: x.name }))]" />
             <div class="fielderror" data-errkey="schedule.suite" v-if="fieldError('schedule.suite')">{{ fieldError('schedule.suite') }}</div></div>
           <div class="field"><label>启用（默认启用）</label>
-            <select v-model="scheduleForm.enabled"><option :value="true">启用</option>
-              <option :value="false">停用</option></select></div>
+            <DropDown full v-model="scheduleForm.enabled" :options="[{ value: true, label: '启用' }, { value: false, label: '停用' }]" /></div>
           <div class="field full"><label>执行频率（点选）</label>
             <div class="toolbar" style="margin:0">
               <button v-for="m in CRON_MODES" :key="m.value" class="chip"
@@ -5932,21 +6053,16 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="help" v-if="!cronPick.weekdays.length" style="color:var(--bad)">至少选一天</div>
               <div class="fielderror" data-errkey="schedule.weekdays" v-if="fieldError('schedule.weekdays')">{{ fieldError('schedule.weekdays') }}</div></div>
             <div class="field" v-if="cronPick.mode === 'monthly'"><label>每月几号</label>
-              <select v-model.number="cronPick.monthDay">
-                <option v-for="d in 31" :key="d" :value="d">{{ d }} 号</option></select></div>
+              <DropDown full v-model="cronPick.monthDay" :options="Array.from({ length: 31 }, (_, i) => ({ value: i + 1, label: (i + 1) + ' 号' }))" /></div>
             <div class="field" v-if="cronPick.mode === 'every_hours'"><label>每隔几小时</label>
-              <select v-model.number="cronPick.everyHours">
-                <option v-for="n in [1,2,3,4,6,8,12]" :key="n" :value="n">每隔 {{ n }} 小时</option></select></div>
+              <DropDown full v-model="cronPick.everyHours" :options="[1, 2, 3, 4, 6, 8, 12].map(n => ({ value: n, label: '每隔 ' + n + ' 小时' }))" /></div>
             <div class="field" v-if="cronPick.mode === 'every_minutes'"><label>每隔几分钟</label>
-              <select v-model.number="cronPick.everyMinutes">
-                <option v-for="n in [5,10,15,30]" :key="n" :value="n">每隔 {{ n }} 分钟</option></select></div>
+              <DropDown full v-model="cronPick.everyMinutes" :options="[5, 10, 15, 30].map(n => ({ value: n, label: '每隔 ' + n + ' 分钟' }))" /></div>
             <div class="field" v-if="cronPick.mode !== 'every_minutes'"><label>执行时间（时 : 分）</label>
               <div class="loctpl">
-                <select v-model.number="cronPick.hour" v-if="cronPick.mode !== 'every_hours'">
-                  <option v-for="h in 24" :key="h" :value="h - 1">{{ String(h - 1).padStart(2, '0') }} 时</option></select>
-                <select v-model.number="cronPick.minute">
-                  <option v-for="m in [0,5,10,15,20,30,45]" :key="m" :value="m">
-                    {{ String(m).padStart(2, '0') }} 分</option></select>
+                <DropDown full v-if="cronPick.mode !== 'every_hours'" v-model="cronPick.hour"
+                  :options="Array.from({ length: 24 }, (_, h) => ({ value: h, label: String(h).padStart(2, '0') + ' 时' }))" />
+                <DropDown full v-model="cronPick.minute" :options="[0, 5, 10, 15, 20, 30, 45].map(m => ({ value: m, label: String(m).padStart(2, '0') + ' 分' }))" />
               </div></div>
           </template>
           <div class="field full"><label>执行计划</label>
@@ -6015,14 +6131,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="fielderror" data-errkey="variable.value" v-if="fieldError('variable.value')">{{ fieldError('variable.value') }}</div></div>
           <div class="field"><label>说明</label><input v-model="variableEdit.description"></div>
           <div class="field"><label>作用域（默认全局）</label>
-            <select v-model="variableEdit.scope"><option value="global">全局变量（所有环境能用）</option>
-              <option value="env">环境变量（只在所选环境，盖过同名全局）</option></select></div>
+            <DropDown full v-model="variableEdit.scope" :options="[{ value: 'global', label: '全局变量（所有环境能用）' }, { value: 'env', label: '环境变量（只在所选环境，盖过同名全局）' }]" /></div>
           <div class="field" v-if="variableEdit.scope === 'env'"><label>所属环境</label>
-            <select v-model="variableEdit.env_name">
-              <option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }}</option></select></div>
+            <DropDown full v-model="variableEdit.env_name" :options="envs.map((e: AnyObj) => ({ value: e.name, label: e.name }))" /></div>
           <div class="field"><label>保密（默认否，脱敏显示）</label>
-            <select v-model="variableEdit.is_secret"><option :value="false">否</option>
-              <option :value="true">是</option></select></div>
+            <DropDown full v-model="variableEdit.is_secret" :options="[{ value: false, label: '否' }, { value: true, label: '是' }]" /></div>
         </div>
         <div style="margin-top:14px;display:flex;gap:8px">
           <button class="btn" :disabled="isBusy('saveVariable')" :title="isBusy('saveVariable') ? '保存中…' : '保存变量'"
@@ -6047,9 +6160,29 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'mock'">
       <div class="top"><h1>Mock 规则</h1><span class="sp"></span>
-        <button class="btn ghost" @click="page = 'tools'; toolTab = 'mock'">← 工具</button>
-        <button class="btn" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button>
-        <div class="sub">Mock（模拟服务）是干什么的：真接口还没好、或想测异常返回时，假装成接口按你写的规则返回。请求 /mock/路径 按规则返回（路径里 {参数} 匹配一段，* 通配）。分流靠「方法+路径」：想不同接口返回不同结果，就建不同路径/方法的规则；多条都匹配时按列表顺序第一条生效。同一路径按请求参数内容分流暂不支持。用例选「走模拟服务」并在环境里点「内建」即指向本服务。</div></div>
+        <button class="btn ghost" @click="page = 'tools'; toolTab = 'mock'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.back" /></svg>工具</button>
+        <button class="btn" :disabled="!canWrite" @click="newMockRule"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新建规则</button>
+        <div class="sub">1）用途：真实接口未就绪或需验证异常返回时，用预设响应代替真实接口。</div>
+        <div class="sub">2）启用：用例选择模拟服务，环境模拟服务地址选择内建服务。</div>
+        <div class="sub">3）生效：保存后立即生效；删除条目并保存后，对应规则同步删除。</div></div>
+      <div class="card">
+        <div class="sect">JSON 配置</div>
+        <p class="mut">1）<b>为什么这样写：</b>一条配置对应一个接口。键用于匹配请求，值用于定义返回结果；请求方式和路径都匹配时，才返回该条配置。</p>
+        <p class="mut">2）<b>定义：</b>键格式为「请求方式 路径」；值包含 <span class="mono">status_code</span>（HTTP 状态码）和 <span class="mono">response</span>（响应内容）。</p>
+        <p class="mut">3）<b>字段含义：</b><span class="mono">status_code</span> 决定返回成功或异常状态；<span class="mono">response</span> 是用例实际收到的业务数据，断言和变量提取均以此为准。</p>
+        <p class="mut">4）<b>简单例子：</b>配置键 <span class="mono">"GET basedata/storecenter/query"</span> 后，请求 <span class="mono">GET /mock/basedata/storecenter/query</span>，将返回状态码 <span class="mono">200</span> 及响应 <span class="mono">{"code":200,"id":"2012017849282990080"}</span>。</p>
+        <p class="mut" style="margin-bottom:10px">5）<b>编辑：</b>下方即现有全部配置，可直接修改、新增或删除条目，也可导入、下载 JSON 配置；输入时自动美化并分色显示层级，保存后下方列表同步。</p>
+        <CodeArea v-model="mockJson" :rows="14"
+          placeholder='{"GET basedata/storecenter/query": {"status_code": 200, "response": {"code": 200}}}' />
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn" :disabled="!canWrite || isBusy('saveMockConfig')" @click="saveMockConfig"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.save" /></svg>保存</button>
+          <button class="btn ghost" @click="formatMockJson"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.format" /></svg>美化</button>
+          <button class="btn ghost" @click="downloadMockJson"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" /></svg>下载 JSON 配置</button>
+          <label class="btn ghost" style="cursor:pointer"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.upload" /></svg>导入 JSON 文件
+            <input type="file" accept=".json,application/json" style="display:none"
+              :disabled="!canWrite" @change="importMockJson"></label>
+        </div>
+      </div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>名称</th><th>方法</th><th>路径</th><th>状态码</th><th>延迟</th><th>命中次数</th><th>响应体</th><th>启用</th><th></th></tr>
         <tr v-for="r in mockRules" :key="r.id">
@@ -6060,19 +6193,19 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mono mut" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ r.body }}</td>
           <td><span class="tag" :class="r.enabled ? 'ok' : 'warn'">{{ r.enabled ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap">
-            <button class="chip" :disabled="!canWrite" @click="editMockRule(r)">编辑</button>
-            <button class="chip" :disabled="!canWrite" @click="deleteMockRule(r)">删除</button></td></tr>
+            <button class="chip" :disabled="!canWrite" @click="editMockRule(r)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.edit" /></svg>编辑</button>
+            <button class="chip" :disabled="!canWrite" @click="deleteMockRule(r)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.trash" /></svg>删除</button></td></tr>
       </table><div class="empty" v-if="!mockRules.length">暂无 Mock 规则，点「新建规则」建一条
-        <button class="chip" :disabled="!canWrite" @click="newMockRule">＋ 新建规则</button></div>
-      <p class="mut" style="padding:8px 12px">命中次数按真实请求命中记录统计。</p></div>
+        <button class="chip" :disabled="!canWrite" @click="newMockRule"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新建规则</button></div>
+      <p class="mut" style="padding:8px 12px">列表与上方 JSON 同源：改 JSON 保存后列表同步；单条新建、编辑、删除也同步回 JSON。命中次数按真实请求命中记录统计。</p></div>
       <div class="card" v-if="mockEdit">
         <div class="sect">{{ mockEdit.id ? '编辑规则' : '新建规则' }}</div>
         <div class="form">
           <div class="field"><label>名称（按填写保存，不会偷偷改名）</label><input v-model="mockEdit.name" placeholder="如 登录成功模拟">
             <div class="help">状态码是返回的 HTTP 码（200 成功、500 出错）；延迟是故意等几毫秒再返回，测超时用。</div></div>
           <div class="field"><label>方法（默认 GET）</label>
-            <select v-model="mockEdit.method"><option>GET</option><option>POST</option>
-              <option>PUT</option><option>DELETE</option><option>PATCH</option><option>ANY</option></select></div>
+            <DropDown full v-model="mockEdit.method"
+              :options="['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'ANY'].map(m => ({ value: m, label: m }))" /></div>
           <div class="field"><label>路径 *（如 /user/{id}、/order/*）</label>
             <input class="mono" v-model="mockEdit.path">
             <PickChips :options="['/user/{id}', '/order/*', '/auth/login']" @pick="(v: any) => mockEdit!.path = v" />
@@ -6087,8 +6220,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               @pick="(v: any) => mockEdit!.delay_ms = v" />
             <div class="fielderror" data-errkey="mock.delay" v-if="fieldError('mock.delay')">{{ fieldError('mock.delay') }}</div></div>
           <div class="field"><label>启用（默认启用）</label>
-            <select v-model="mockEdit.enabled"><option :value="true">启用</option>
-              <option :value="false">停用</option></select></div>
+            <DropDown full v-model="mockEdit.enabled"
+              :options="[{ value: true, label: '启用' }, { value: false, label: '停用' }]" /></div>
           <details class="advanced full"><summary>高级：响应头（headers，一般不用改）</summary>
           <div class="field full"><label>响应头（点选模板或填 JSON）</label>
             <textarea class="mono" rows="2" v-model="mockEdit.headers_text"></textarea>
@@ -6104,8 +6237,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <div style="margin-top:14px;display:flex;gap:8px">
           <button class="btn" :disabled="isBusy('saveMock')" :title="isBusy('saveMock') ? '保存中…' : '保存 Mock 规则'"
-            @click="saveMockRule">保存</button>
-          <button class="btn ghost" @click="cancelEdit('mock', mockEdit, () => mockEdit = null)">取消</button></div>
+            @click="saveMockRule"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.save" /></svg>保存</button>
+          <button class="btn ghost" @click="cancelEdit('mock', mockEdit, () => mockEdit = null)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.x" /></svg>取消</button></div>
       </div>
     </section>
 
@@ -6130,9 +6263,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span class="mut">当前筛选共 {{ pagedLogs.total }} 条 · 第 {{ pagedLogs.cur }} / {{ pagedLogs.totalPages }} 页</span>
         <button class="chip" :disabled="pagedLogs.cur <= 1" @click="logPage = pagedLogs.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedLogs.cur >= pagedLogs.totalPages" @click="logPage = pagedLogs.cur + 1">下一页</button>
-        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
-          <option :value="10">10</option><option :value="20">20</option>
-          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
+        <label class="mut">每页 <DropDown v-model="pageSize" :options="[10, 20, 50, 100].map(n => ({ value: n, label: String(n) }))" /> 条</label></div></div>
     </section>
 
     <section v-if="page === 'users'">
@@ -6158,11 +6289,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <p class="mut" v-else>暂无成员记录（全局管理员默认可访问全部项目）。</p>
         <div class="form" style="margin-top:14px" v-if="isGlobalAdmin">
           <div class="field"><label>添加/更新成员</label>
-            <select v-model.number="memberForm.user_id"><option :value="null">请选择用户</option>
-              <option v-for="u in users" :key="u.id" :value="u.id">{{ u.username }}</option></select></div>
+            <DropDown full v-model="memberForm.user_id" :options="[{ value: null, label: '请选择用户' }, ...users.map((u: AnyObj) => ({ value: u.id, label: u.username }))]" /></div>
           <div class="field"><label>项目角色</label>
-            <select v-model="memberForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <DropDown full v-model="memberForm.role" :options="[{ value: 'admin', label: '管理员' }, { value: 'editor', label: '编辑者' }, { value: 'readonly', label: '仅查看' }]" />
             <div class="help">{{ ROLE_HELP[memberForm.role] }}（只对当前项目）</div></div>
         </div>
         <div style="margin-top:12px;display:flex;gap:8px" v-if="isGlobalAdmin">
@@ -6185,9 +6314,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <tr v-for="u in users" :key="u.id">
             <td>{{ u.username }}<span class="mut" v-if="u.is_superuser"> · 超级用户</span></td>
             <td class="mut">{{ u.email || '未填' }}</td>
-            <td><select :key="u.id + ':' + u.role" :value="u.role" :disabled="isBusy('updateUser:' + u.id)" @change="updateUser(u, { role: ($event.target as HTMLSelectElement).value })">
-              <option value="admin">管理员</option><option value="editor">编辑者</option>
-              <option value="readonly">仅查看</option></select></td>
+            <td><DropDown :key="u.id + ':' + u.role" :model-value="u.role" :disabled="isBusy('updateUser:' + u.id)"
+              :options="[{ value: 'admin', label: '管理员' }, { value: 'editor', label: '编辑者' }, { value: 'readonly', label: '仅查看' }]" @update:model-value="(v: any) => updateUser(u, { role: v })" /></td>
             <td><span class="tag" :class="u.is_active ? 'ok' : 'warn'">{{ u.is_active ? '启用' : '停用' }}</span></td>
             <td class="mut">{{ u.date_joined?.slice(0,10) }}</td>
             <td style="white-space:nowrap">
@@ -6204,18 +6332,14 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="help">创建后把用户名和初始密码告诉本人，用它就能登录验证权限；登录后可自行修改。忘了密码管理员可在用户列表重置，重置后旧登录失效。</div>
             <div class="fielderror" data-errkey="user.password" v-if="fieldError('user.password')">{{ fieldError('user.password') }}</div></div>
           <div class="field"><label>全局角色（默认编辑者）</label>
-            <select v-model="userForm.role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <DropDown full v-model="userForm.role" :options="[{ value: 'admin', label: '管理员' }, { value: 'editor', label: '编辑者' }, { value: 'readonly', label: '仅查看' }]" />
             <div class="help">{{ ROLE_HELP[userForm.role] }}</div></div>
           <div class="field"><label>邮箱（可选）</label><input type="email" v-model="userForm.email" placeholder="name@example.com">
             <div class="fielderror" data-errkey="user.email" v-if="fieldError('user.email')">{{ fieldError('user.email') }}</div></div>
           <div class="field"><label>加入项目（可选）</label>
-            <select v-model.number="userForm.project_id">
-              <option :value="null">暂不加入，创建后再加</option>
-              <option v-for="pr in projects" :key="pr.id" :value="pr.id">{{ pr.name }}</option></select></div>
+            <DropDown full v-model="userForm.project_id" :options="[{ value: null, label: '暂不加入，创建后再加' }, ...projects.map((pr: AnyObj) => ({ value: pr.id, label: pr.name }))]" /></div>
           <div class="field" v-if="userForm.project_id"><label>项目角色（默认编辑者）</label>
-            <select v-model="userForm.project_role"><option value="admin">管理员</option>
-              <option value="editor">编辑者</option><option value="readonly">仅查看</option></select>
+            <DropDown full v-model="userForm.project_role" :options="[{ value: 'admin', label: '管理员' }, { value: 'editor', label: '编辑者' }, { value: 'readonly', label: '仅查看' }]" />
             <div class="help">{{ ROLE_HELP[userForm.project_role] }}（只对这个项目）</div></div>
         </div>
         <div style="margin-top:12px"><button class="btn" :disabled="isBusy('createUser')" :title="isBusy('createUser') ? '创建中…' : '创建用户'" @click="createUser">创建用户</button>
@@ -6228,11 +6352,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>工具</h1>
         <div class="sub">按分类分页，一页只干一件事：通知 / Mock / 自定义工具函数 / Redis / 模板下载。</div></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'">通知</button>
-        <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'">Mock</button>
-        <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'">自定义工具函数</button>
-        <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'">Redis</button>
-        <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'">模板下载</button>
+        <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.bell" /></svg>通知</button>
+        <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.mock" /></svg>Mock</button>
+        <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.code" /></svg>自定义工具函数</button>
+        <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.db" /></svg>Redis</button>
+        <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" /></svg>模板下载</button>
       </div>
       <div class="card c2card" v-if="false">
         <div class="c2group">工具配置<span class="c2line"></span></div>
@@ -6295,9 +6419,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field"><label>邮件密码 / 授权码</label><input type="password" v-model="notify.smtp_password">
             <div class="help">去哪获取：邮箱设置里开 SMTP 后生成的授权码（QQ/163 邮箱一般填授权码，不是登录密码）。</div></div>
           <div class="field"><label>加密方式</label>
-            <select v-model="notify.smtp_use_ssl"><option :value="true">SSL（常用 465 端口）</option><option :value="false">非 SSL（可勾 STARTTLS）</option></select></div>
+            <DropDown full v-model="notify.smtp_use_ssl" :options="[{ value: true, label: 'SSL（常用 465 端口）' }, { value: false, label: '非 SSL（可勾 STARTTLS）' }]" /></div>
           <div class="field"><label>加密连接（STARTTLS，非 SSL 时）</label>
-            <select v-model="notify.smtp_use_tls"><option :value="true">启用</option><option :value="false">不启用</option></select></div>
+            <DropDown full v-model="notify.smtp_use_tls" :options="[{ value: true, label: '启用' }, { value: false, label: '不启用' }]" /></div>
           <div class="field"><label>发件人（留空用邮件账号）</label><input v-model="notify.email_from"><div class="fielderror" data-errkey="notify.from" v-if="fieldError('notify.from')">{{ fieldError('notify.from') }}</div></div>
           <div class="field"><label>收件人（多个用逗号分隔）</label><input v-model="notify.email_recipients"><div class="fielderror" data-errkey="notify.recipients" v-if="fieldError('notify.recipients')">{{ fieldError('notify.recipients') }}</div></div>
           <div class="field full"><label>报告链接（通知里附带，可留空）</label><input class="mono" v-model="notify.report_link" placeholder="https://..."><div class="fielderror" data-errkey="notify.report_link" v-if="fieldError('notify.report_link')">{{ fieldError('notify.report_link') }}</div></div>
@@ -6318,15 +6442,17 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       
 
-      <div class="card" v-if="toolTab === 'code'"><div class="sect">自定义工具函数（类型可自定义）</div>
-        <p class="mut" style="margin-bottom:10px">在这里用 Python 写自定义工具函数，统一放一处管，例如接口工具函数、UI 关键字实现、断言/提取扩展、数据预处理、加密解密等，包括但不限于这些。像框架里写函数一样，写好后用例里直接引用，如参数里写 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动算好填进去。通知、Mock、数据库/缓存连接、报告等已在各自页面选填配置，不用写代码，不放这里。</p>
-        <p class="mut" style="margin-bottom:10px">边界说明：平台内置 UI 关键字已全部在平台代码里实现（清单见「数据 - UI 关键字」一览表），不用在这里补；这里的工具函数能在 UI 步骤参数里引用、也能试运行，但不会替换内置关键字实现。</p>
+      <div class="card" v-if="toolTab === 'code'"><div class="sect">自定义工具函数</div>
+        <p class="mut">1）用途：统一管理 Python 工具函数，适用于接口处理、UI 关键字实现、断言与提取扩展、数据预处理、加密解密等场景，类型可自定义。</p>
+        <p class="mut">2）引用：用例参数中写入 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动调用并回填结果。</p>
+        <p class="mut">3）范围：通知、Mock、数据库与缓存连接、报告等功能在各自页面配置，不在此维护。</p>
+        <p class="mut" style="margin-bottom:10px">4）边界：内置 UI 关键字见「数据 - UI 关键字」；本页函数可供 UI 步骤参数引用，不替换内置关键字实现。</p>
         <div class="toolbar">
-          <button class="btn" :disabled="!canWrite" @click="newCodeTool()">＋ 新增工具函数</button>
-          <span class="mut">从示例开始：</span>
-          <button v-for="tpl in CODE_TEMPLATES" :key="tpl.label" class="chip" :disabled="!canWrite" @click="newCodeTool(tpl)">{{ tpl.label }}</button>
+          <button class="btn" :disabled="!canWrite" @click="newCodeTool()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新增工具函数</button>
+          <span class="mut">示例：</span>
+          <button v-for="tpl in CODE_TEMPLATES" :key="tpl.label" class="chip" :disabled="!canWrite" @click="newCodeTool(tpl)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.tool" /></svg>{{ tpl.label }}</button>
         </div>
-        <p class="mut">上面只是预置示例，类型不限于这几个——可以自己新增、改名、删除类型，以后有别的工具函数也能自成一类。编辑时直接输入一个新类型名保存，就会新建这个类型。</p>
+        <p class="mut">类型可新增、改名、删除；编辑时直接输入新类型名保存，即新建该类型。</p>
         <div class="toolbar" style="margin-top:10px">
           <span class="mut">按类型看：</span>
           <button class="chip" :class="{ on: !codeKindFilter }" @click="codeKindFilter = ''">全部 {{ codeTools.length }}</button>
@@ -6334,26 +6460,28 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             @click="codeKindFilter = k.name">{{ k.name }} {{ k.count }}</button>
           <span v-if="canWrite" style="display:inline-flex;gap:6px;align-items:center">
             <input v-model="newKindName" placeholder="输入新类型名" style="border:1px dashed var(--line);border-radius:999px;padding:6px 12px" @keyup.enter="addCodeKind">
-            <button class="chip" @click="addCodeKind">＋ 新增类型</button></span>
+            <button class="chip" @click="addCodeKind"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.plus" /></svg>新增类型</button></span>
         </div>
         <div style="overflow-x:auto"><table>
-          <tr><th>名称</th><th>类型</th><th>用途</th><th>引用处</th><th>引用次数</th><th>启用</th><th></th></tr>
+          <tr><th>函数名</th><th>类型</th><th>用途</th><th>引用写法</th><th>引用处</th><th>引用次数</th><th>启用</th><th></th></tr>
           <tr v-for="t in filteredCodeTools" :key="t.id">
             <td class="mono"><b>{{ t.name }}</b></td>
             <td><span class="tag">{{ t.kind }}</span></td>
             <td class="mut wrapcell" :title="t.description">{{ t.description || '—' }}
               <pre class="codepreview" :title="t.code">{{ t.code }}</pre></td>
+            <td class="mono mut" v-text="'{{ ' + t.name + '() }}'"></td>
             <td class="mono mut">{{ codeUsagePlace(t) }}</td>
             <td class="mut">{{ t.ref_count ?? 0 }} 次</td>
             <td><span class="swrow"><button type="button" class="switch" :class="{ off: !t.enabled }"
               :disabled="!canWrite" :aria-label="(t.enabled ? '停用 ' : '启用 ') + t.name"
               @click="toggleCodeTool(t)"></button><span :class="t.enabled ? 'on-t' : 'off-t'">{{ t.enabled ? '启用' : '停用' }}</span></span></td>
             <td style="white-space:nowrap">
-              <button class="chip" @click="copyText('{{ ' + t.name + '() }}', '引用写法')">复制引用</button>
-              <button class="chip" @click="editCodeTool(t)">{{ canWrite ? '编辑' : '查看' }}</button>
-              <button class="chip" :disabled="!canWrite" @click="deleteCodeTool(t)">删除</button></td></tr>
+              <button class="chip" @click="copyText('{{ ' + t.name + '() }}', '引用写法')"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.copy" /></svg>复制引用</button>
+              <button class="chip" @click="editCodeTool(t)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.edit" /></svg>{{ canWrite ? '编辑' : '查看' }}</button>
+              <button class="chip" :disabled="!canWrite" title="打开编辑区试运行" @click="editCodeTool(t)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>试运行</button>
+              <button class="chip" :disabled="!canWrite" @click="deleteCodeTool(t)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.trash" /></svg>删除</button></td></tr>
         </table></div>
-        <div class="empty" v-if="!filteredCodeTools.length">还没有这类工具函数，点「＋ 新增工具函数」或从上面的示例开始</div>
+        <div class="empty" v-if="!filteredCodeTools.length">还没有这类工具函数，点「新增工具函数」或从上面的示例开始</div>
         <div class="toolbar" style="margin-top:12px">
           <span class="mut">类型管理：</span>
           <span v-for="k in codeKinds" :key="'m'+k.name" class="tag" style="padding:5px 10px">{{ k.name }}（{{ k.count }}）
@@ -6363,10 +6491,10 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div v-if="kindRename" class="toolbar">
           <span class="mut">把类型「{{ kindRename.old }}」改名为：</span>
           <input v-model="kindRename.name" style="border:1px solid var(--line);border-radius:999px;padding:6px 12px" @keyup.enter="renameCodeKind">
-          <button class="btn" @click="renameCodeKind">保存</button>
-          <button class="chip" @click="kindRename = null">取消</button>
+          <button class="btn" @click="renameCodeKind"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.save" /></svg>保存</button>
+          <button class="chip" @click="kindRename = null"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.x" /></svg>取消</button>
         </div>
-        <p class="help">删除类型前会提示有几个代码在用它，删除后代码归入「未分类」，不会删代码；改名后代码自动跟着变。停用后引用它的用例执行会明确报错，不会静默跳过。仅编辑者以上可新增/修改/试运行，仅查看只能看列表。</p>
+        <p class="help">删除类型后，函数归入「未分类」，不删除函数；改名后函数自动跟随。停用后引用它的用例执行会明确报错。仅编辑者以上可新增、修改与试运行。</p>
         <div v-if="codeEdit" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px">
           <div class="sect">{{ codeEdit.id ? '编辑 ' + codeEdit.name : '新增工具函数' }}</div>
           <div class="form">
@@ -6401,9 +6529,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <div class="help">按函数参数顺序填，如两个参数 ["abc", "key"]。</div></div>
           </div>
           <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button class="btn" :disabled="!canWrite || isBusy('saveCodeTool')" @click="saveCodeTool">保存</button>
-            <button class="btn ghost" :disabled="!canWrite" @click="testCodeTool">试运行</button>
-            <button class="chip" @click="cancelEdit('code', codeEdit, () => codeEdit = null)">取消</button>
+            <button class="btn" :disabled="!canWrite || isBusy('saveCodeTool')" @click="saveCodeTool"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.save" /></svg>保存</button>
+            <button class="btn ghost" :disabled="!canWrite" @click="testCodeTool"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.play" /></svg>试运行</button>
+            <button class="chip" @click="cancelEdit('code', codeEdit, () => codeEdit = null)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.x" /></svg>取消</button>
             <span class="mut mono" v-if="codeTestResult">{{ codeTestResult }}</span>
           </div>
         </div>
@@ -6482,9 +6610,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <span class="mut">筛选后共 {{ pagedKeywords.total }} 条（全部 {{ keywords.length }} 条） · 第 {{ pagedKeywords.cur }} / {{ pagedKeywords.totalPages }} 页</span>
         <button class="chip" :disabled="pagedKeywords.cur <= 1" @click="kwPage = pagedKeywords.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedKeywords.cur >= pagedKeywords.totalPages" @click="kwPage = pagedKeywords.cur + 1">下一页</button>
-        <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
-          <option :value="10">10</option><option :value="20">20</option>
-          <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
+        <label class="mut">每页 <DropDown v-model="pageSize" :options="[10, 20, 50, 100].map(n => ({ value: n, label: String(n) }))" /> 条</label></div></div>
       <div class="card" v-if="keywordEdit">
         <div class="sect">{{ keywordEdit.id ? '编辑关键字' : '新增关键字' }}</div>
         <div class="form">
@@ -6492,7 +6618,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="help">改名会提示影响用例，并可同步更新引用{{ keywordEdit.id ? `；当前被 ${keywords.find(k => k.id === keywordEdit?.id)?.ref_case_count ?? 0} 条用例引用` : '' }}</div>
             <div class="fielderror" data-errkey="keyword.name" v-if="fieldError('keyword.name')">{{ fieldError('keyword.name') }}</div></div>
           <div class="field"><label>分类</label>
-            <select v-model="keywordEdit.category"><option>操作</option><option>断言</option><option>业务</option></select></div>
+            <DropDown full v-model="keywordEdit.category" :options="['操作', '断言', '业务'].map(c => ({ value: c, label: c }))" /></div>
           <div class="field full"><label>中文说明（填写用例时下拉显示）</label>
             <input v-model="keywordEdit.description"></div>
         </div>
@@ -6506,7 +6632,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="kvrow assert">
             <div><label>步骤名称</label><input v-model="st.step_name" list="step-name-suggest"></div>
             <div><label>关键字</label>
-              <select v-model="st.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
+              <DropDown full v-model="st.keyword" :options="keywords.map((k: AnyObj) => ({ value: k.name, label: k.name + ' · ' + k.description }))" /></div>
             <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="keywordEdit.steps.splice(i, 1)">×</button>
           </div>
           <div class="form" style="margin-top:8px">
@@ -6515,7 +6641,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <summary>高级：技术定位写法（xpath / CSS，一般不用改）{{ st.by ? ' · 当前 ' + byLabel(st.by) : '' }}</summary>
               <div class="form" style="margin-top:8px">
               <div class="field"><label>定位方式</label>
-                <select v-model="st.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
+                <DropDown full v-model="st.by" :options="[{ value: '', label: '— 请选择 —' }, ...BY_OPTIONS.map((b: string) => ({ value: b, label: byLabel(b) }))]" />
                 <div class="help">{{ locatorGuide(st.by).help }}</div></div>
               <div class="field" v-if="stepNeeds(st.keyword).value">
                 <label>{{ stepLocatorTitle(st.keyword) }}</label>
@@ -6566,8 +6692,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <div class="field full"><label>说明</label><input v-model="caseTemplateEdit.description"></div>
           <template v-if="caseTemplateEdit.kind === 'api'">
             <div class="field"><label>预填请求方式</label>
-              <select v-model="caseTemplateEdit.fields.method"><option>get</option><option>post</option>
-                <option>put</option><option>delete</option><option>patch</option></select></div>
+              <DropDown full v-model="caseTemplateEdit.fields.method" :options="['get', 'post', 'put', 'delete', 'patch'].map(m => ({ value: m, label: m }))" /></div>
             <div class="field"><label>预填接口地址</label><input class="mono" v-model="caseTemplateEdit.fields.path" list="api-path-suggest"></div>
             <div class="field"><label>预填模块</label>
               <ComboBox v-model="caseTemplateEdit.fields.feature" :options="allFeatures" noun="模块" /></div>
@@ -6595,7 +6720,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             <div class="kvrow assert">
               <div><label>步骤名称</label><input v-model="st.fields.step_name" list="step-name-suggest"></div>
               <div><label>关键字</label>
-                <select v-model="st.fields.keyword"><option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select></div>
+                <DropDown full v-model="st.fields.keyword" :options="keywords.map((k: AnyObj) => ({ value: k.name, label: k.name + ' · ' + k.description }))" /></div>
               <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="caseTemplateEdit.steps.splice(i, 1)">×</button>
             </div>
             <div class="form" style="margin-top:8px">
@@ -6604,7 +6729,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                 <summary>高级：技术定位写法（xpath / CSS，一般不用改）{{ st.fields.by ? ' · 当前 ' + byLabel(st.fields.by) : '' }}</summary>
                 <div class="form" style="margin-top:8px">
                 <div class="field"><label>定位方式</label>
-                  <select v-model="st.fields.by"><option value="">— 请选择 —</option><option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
+                  <DropDown full v-model="st.fields.by" :options="[{ value: '', label: '— 请选择 —' }, ...BY_OPTIONS.map((b: string) => ({ value: b, label: byLabel(b) }))]" />
                   <div class="help">{{ locatorGuide(st.fields.by).help }}</div></div>
                 <div class="field" v-if="stepNeeds(st.fields.keyword).value">
                   <label>{{ stepLocatorTitle(st.fields.keyword) }}</label>
@@ -6637,9 +6762,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <p class="mut" style="margin-bottom:12px">导出当前项目 JSON 备份（用例含原始单元格层、环境/变量密钥脱敏、套件/变量/Mock/定时/成员）；恢复可选新建项目或覆盖同名项目（覆盖需管理员）。</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button class="btn ghost" @click="download(`/api/backup/export?project_id=${currentProjectId}`, 'platform_backup.json', '项目备份已下载：platform_backup.json')">导出当前项目备份</button>
-          <select class="envsel" v-model="backupMode">
-            <option value="create_new">恢复为新项目</option>
-            <option value="overwrite">覆盖同名项目（管理员）</option></select>
+          <DropDown v-model="backupMode" :options="[{ value: 'create_new', label: '恢复为新项目' }, { value: 'overwrite', label: '覆盖同名项目（管理员）' }]" />
           <label class="btn ghost" style="cursor:pointer">选择备份文件恢复
             <input type="file" accept=".json" style="display:none" @change="onBackupFile"></label>
         </div>
@@ -6768,11 +6891,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" @click="download('/api/template/ui', 'ui_template.xlsx', 'UI 用例模板已下载：ui_template.xlsx（12 列）')">下载 UI 模板（12 列）</button>
       </div>
       <div class="field" style="margin-top:12px"><label>编号已存在时怎么办（默认报错）</label>
-        <select v-model="importConflict">
-          <option value="error">报错：整批不导入，先改编号再导（默认）</option>
-          <option value="overwrite">覆盖：用文件里的内容替换已有同编号用例</option>
-          <option value="skip">跳过：同编号行不导入，其余正常导入</option>
-        </select>
+        <DropDown full v-model="importConflict" :options="[{ value: 'error', label: '报错：整批不导入，先改编号再导（默认）' }, { value: 'overwrite', label: '覆盖：用文件里的内容替换已有同编号用例' }, { value: 'skip', label: '跳过：同编号行不导入，其余正常导入' }]" />
         <div class="help">{{ importConflict === 'overwrite'
           ? '注意：覆盖后已有用例内容被替换，不能撤销。'
           : importConflict === 'skip' ? '跳过的行数会在结果里报出来。'

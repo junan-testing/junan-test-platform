@@ -110,6 +110,7 @@ urlpatterns = [
     path("api/code-tools/test", views.code_tool_test),
     path("api/code-tools/kinds", views.code_tool_kinds_view),
     path("api/code-tools/<int:tool_id>", views.code_tool_detail),
+    path("api/mock-config", views.mock_config_view),
     path("api/mock-rules", views.mock_rules_view),
     path("api/mock-rules/<int:rule_id>", views.mock_rule_detail),
     path("api/backup/export", views.backup_export),
