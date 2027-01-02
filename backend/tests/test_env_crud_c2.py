@@ -26,7 +26,8 @@ def test_environment_delete_blocked_when_suite_references(client):
     env = client.post("/api/environments", json={
         "name": "refenv", "base_url": "http://127.0.0.1:9000"}).json()
     suite = client.post("/api/suites", json={
-        "name": "引用套件", "kind": "api", "env_name": "refenv"}).json()
+        "name": "引用套件", "kind": "api", "env_name": "refenv",
+        "features": ["登录"]}).json()
     client.post("/api/schedules", json={
         "suite_id": suite["id"], "cron_expr": "0 9 * * *", "enabled": True})
     r = client.delete(f"/api/environments/{env['id']}")

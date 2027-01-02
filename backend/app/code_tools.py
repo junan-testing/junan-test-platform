@@ -24,7 +24,15 @@ def validate_code(name, code):
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
-        return f"代码语法错误：第 {e.lineno} 行 {e.msg}"
+        lines = code.splitlines()
+        line = lines[e.lineno - 1].strip()[:80] \
+            if e.lineno and e.lineno <= len(lines) else ""
+        where = f"第 {e.lineno} 行"
+        if e.offset:
+            where += f"第 {e.offset} 列"
+        hint = f"（该行：{line}）" if line else ""
+        return (f"代码语法错误：{where}附近解析不了，"
+                f"请检查括号、冒号和缩进{hint}")
     funcs = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
     if name not in funcs:
         return f"代码里必须定义函数 {name}（与工具名一致），现在定义的是：{', '.join(funcs) or '无'}"

@@ -25,8 +25,17 @@ def _literal(value):
 def _kv_rows(value):
     parsed = _literal(value)
     if isinstance(parsed, dict):
-        return [{"key": str(k), "value": "" if v is None else str(v)}
-                for k, v in parsed.items()]
+        rows = []
+        for k, v in parsed.items():
+            row = {"key": str(k), "value": "" if v is None else str(v)}
+            # 非字符串值标明类型，编辑回填再组装不漂移（D-6）；
+            # 字符串是默认类型不标，如验证码 "1234" 始终按字符串发送
+            if isinstance(v, bool):
+                row["type"] = "bool"
+            elif isinstance(v, (int, float)):
+                row["type"] = "number"
+            rows.append(row)
+        return rows
     return []
 
 
@@ -34,8 +43,26 @@ def _kv_assemble(rows):
     out = {}
     for r in rows or []:
         key = str((r or {}).get("key") or "").strip()
-        if key:
-            out[key] = (r or {}).get("value", "")
+        if not key:
+            continue
+        value = (r or {}).get("value", "")
+        typ = (r or {}).get("type")
+        if typ == "string":
+            # 显式字符串：数字样子的值（如验证码 1234）也按字符串发送
+            value = "" if value is None else str(value)
+        elif typ == "number" and not isinstance(value, (int, float)):
+            text = str(value).strip()
+            try:
+                value = int(text)
+            except ValueError:
+                try:
+                    value = float(text)
+                except ValueError:
+                    pass  # 非数字由保存校验拦截，这里原样保留不静默改
+        elif typ == "bool" and not isinstance(value, bool):
+            value = str(value).strip().lower() in ("true", "1", "是")
+        # 无 type 时原样保留：字符串 "1234" 不会被组装成数字 1234
+        out[key] = value
     return repr(out) if out else ""
 
 

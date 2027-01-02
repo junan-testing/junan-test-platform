@@ -362,3 +362,38 @@ input.invalid{border-color:var(--bad)!important;outline:1px solid var(--bad)}
 .codeeditor .codelines{margin:0;padding:14px 8px 14px 14px;color:#8e8e93;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;line-height:1.7;text-align:right;user-select:none}
 .codeeditor textarea{flex:1;min-width:0;background:transparent;color:#e8e8ed;border:0;outline:none;padding:14px 16px 14px 8px;font-size:13.5px;line-height:1.7;resize:vertical;white-space:pre;overflow-x:auto}
 @media(max-width:760px){.switch{width:42px;height:24px}.switch::after{width:20px;height:20px}.codeeditor textarea{font-size:12.5px}}
+
+/* 第2轮盲审修复：窄宽截断/溢出/toast/代码预览/保存栏 */
+.wrapcell{white-space:normal;word-break:break-word;overflow-wrap:anywhere;min-width:90px}
+.codepreview{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;max-height:76px;overflow:auto;margin-top:6px;color:var(--mut)}
+.stickybar{position:sticky;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:12px 0 4px;margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;z-index:5}
+.kvrow.typed{grid-template-columns:1fr 1.4fr .75fr auto}
+.kvrow select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px}
+.toasts{top:auto;bottom:22px}
+.toast{max-width:min(92vw,560px);white-space:normal;word-break:break-word;line-height:1.55}
+.btn{white-space:normal;height:auto;min-height:38px;line-height:1.35}
+.iconbtn.wide{white-space:normal}
+.toolbar .chip{max-width:100%;white-space:normal;word-break:break-word;text-align:left}
+select.envsel{max-width:100%}
+.distrow span:first-child{white-space:normal;word-break:break-word}
+.modal .btn{min-width:0}
+.codeeditor textarea{tab-size:4;white-space:pre}
+@media(max-width:760px){
+  .kvrow.typed{grid-template-columns:1fr}
+  .card{overflow-x:auto}
+  .card table{min-width:540px}
+  .card .form table,.card table.listtable{min-width:860px}
+  .top .btn,.top .chip{max-width:100%}
+  .searchwrap{min-width:0;flex:1 1 180px}
+  .envsel{flex:1 1 140px;min-width:0}
+}
+
+/* 第2轮契约：保存警告横幅 / 变量多来源 chip / 字段错误标红 / warn toast */
+.savewarnings{border:1px solid var(--warn);border-left:4px solid var(--warn);background:var(--panel);border-radius:12px;padding:12px 16px;margin-bottom:14px}
+.savewarnings-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.savewarnings-head .chip{margin-left:auto}
+.savewarnings ul{margin:8px 0 0;padding-left:18px;line-height:1.7;font-size:13px}
+.varchip.multi{background:#fff4e0;color:#b25000}
+.dark .varchip.multi{background:#3a2a08;color:#ff9f0a}
+.field:has(> .fielderror) input,.field:has(> .fielderror) select,.field:has(> .fielderror) textarea{border-color:var(--bad)!important;outline:1px solid var(--bad)}
+.toast.warn{border-left:4px solid var(--warn);color:var(--warn)}

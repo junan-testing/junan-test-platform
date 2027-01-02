@@ -100,9 +100,12 @@ def test_suite_crud_and_run_by_feature(client, echo_server):
         "name": "组合改", "kind": "api", "api_case_ids": [goods["id"]]}).json()
     assert upd["name"] == "组合改" and upd["resolved_api_count"] == 1
     assert client.delete(f"/api/suites/{suite2['id']}").json()["ok"]
-    # 空套件如实报错不假执行
-    empty = client.post("/api/suites", json={"name": "空", "kind": "api"}).json()
-    assert client.post(f"/api/suites/{empty['id']}/run", json={}).status_code == 422
+    # 空套件保存拦截（第2轮盲审 D-8）；存量空套件执行如实报错不假执行
+    assert client.post("/api/suites",
+                       json={"name": "空", "kind": "api"}).status_code == 422
+    from core.models import Suite
+    empty = Suite.objects.create(project=client.project, name="空", kind="api")
+    assert client.post(f"/api/suites/{empty.id}/run", json={}).status_code == 422
 
 
 # --- 13 定时任务 -----------------------------------------------------------------
@@ -313,6 +316,7 @@ def test_multi_project_isolation(client, echo_server):
     assert len(client.get(f"/api/environments?project_id={proj['id']}").json()) == 1
     # 套件按项目隔离
     client.post("/api/suites", json={"name": "二套件", "kind": "api",
+                                     "features": ["登录"],
                                      "project_id": proj["id"]})
     assert client.get("/api/suites").json() == []
     assert len(client.get(f"/api/suites?project_id={proj['id']}").json()) == 1

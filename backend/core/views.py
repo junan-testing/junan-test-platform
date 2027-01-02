@@ -50,7 +50,7 @@ from .models import (ROLE_ADMIN, ROLE_EDITOR, ROLE_LEVEL, ROLE_READONLY, ApiCase
                      ApiToken, Environment, GlobalVariable, MockRule, NotifyConfig,
                      OperationLog, PlatformConfig, Project, ProjectMember,
                      ReportShare, Run,
-                     AssertionTemplate, CodeTool, CodeToolKind, Keyword, RunResult, Schedule, Suite,
+                     AssertionTemplate, CaseTemplate, CodeTool, CodeToolKind, Keyword, RunResult, Schedule, Suite,
                      UiCase, UiStep, UserProfile)
 
 User = get_user_model()
@@ -59,8 +59,13 @@ ALLURE_DIR = settings.ALLURE_DIR
 PLATFORM_BASE_URL = settings.PLATFORM_BASE_URL
 
 
-def err(message, status=400):
-    return JsonResponse({"detail": message}, status=status)
+def err(message, status=400, field=None, **extra):
+    """统一错误响应：detail 中文说明；field 指出出错字段（前端可定位标红）。"""
+    payload = {"detail": message}
+    if field:
+        payload["field"] = field
+    payload.update(extra)
+    return JsonResponse(payload, status=status)
 
 
 def body_of(request):
@@ -162,16 +167,16 @@ def _int_value(value):
     return None
 
 
-def _check_port(value, label, lo=1, hi=65535):
+def _check_port(value, label, lo=1, hi=65535, field=None):
     """返回 (int值, error_response)。"""
     port = _int_value(value)
     if port is None or not lo <= port <= hi:
         return None, err(f"{label} 应为 {lo}~{hi} 的整数，实际为 {value!r}，"
-                         "请改成如 3306", 422)
+                         "请改成如 3306", 422, field=field)
     return port, None
 
 
-def _check_http_url(value, label, allow_builtin=False):
+def _check_http_url(value, label, allow_builtin=False, field=None):
     """空放行；非空须 http(s) URL（mock_url 另可 builtin）。返回 error 或 None。"""
     text = "" if value is None else str(value).strip()
     if not text:
@@ -183,37 +188,251 @@ def _check_http_url(value, label, allow_builtin=False):
             or any(ch.isspace() for ch in text):
         hint = "，或填 builtin 使用平台内置 Mock" if allow_builtin else ""
         return err(f"{label} 应填 http(s):// 开头的完整地址{hint}，"
-                   f"实际为 {value!r}，请改成如 https://example.com", 422)
+                   f"实际为 {value!r}，请改成如 https://example.com", 422,
+                   field=field)
     return None
 
 
-def _check_host(value, label):
+def _check_host(value, label, field=None):
     text = "" if value is None else str(value).strip()
     if not text:
         return None
     if "://" in text or not _HOST_RE.fullmatch(text) or ".." in text:
         return err(f"{label} 应填主机名或 IP（不要带 http:// 和端口），"
-                   f"实际为 {value!r}，请改成如 smtp.example.com 或 127.0.0.1", 422)
+                   f"实际为 {value!r}，请改成如 smtp.example.com 或 127.0.0.1",
+                   422, field=field)
     return None
 
 
-def _check_email(value, label):
+def _check_email(value, label, field=None):
     text = "" if value is None else str(value).strip()
     if text and not _EMAIL_RE.fullmatch(text):
         return err(f"{label} 应填邮箱地址，实际为 {value!r}，"
-                   "请改成如 name@example.com", 422)
+                   "请改成如 name@example.com", 422, field=field)
     return None
 
 
-def _check_email_list(value, label):
+def _check_email_list(value, label, field=None):
     text = "" if value is None else str(value).strip()
     if not text:
         return None
     for item in re.split(r"[,;，；\s]+", text):
         if item and not _EMAIL_RE.fullmatch(item):
             return err(f"{label} 里有不合法的邮箱：{item!r}，"
-                       "多个收件人用逗号分隔，如 a@example.com,b@example.com", 422)
+                       "多个收件人用逗号分隔，如 a@example.com,b@example.com",
+                       422, field=field)
     return None
+
+
+# --- 用例保存校验与警告（第2轮盲审 D-1/D-2/D-3/D-5/D-7/D-9、附录 P-2） -------------
+_VAR_REF_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)")
+_FUNC_REF_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _validate_api_case_fields(fields, changed=None):
+    """接口地址/JSON 请求体硬校验。changed 给定时只验改过的字段，
+    存量旧写法（如函数调用单元格）不因改标题被误拦。"""
+    fields = fields or {}
+
+    def want(key):
+        return changed is None or key in changed
+
+    if want("path"):
+        path = fields.get("path")
+        if path not in (None, ""):
+            if not isinstance(path, str) or any(
+                    ch.isspace() or ord(ch) < 32 for ch in path) \
+                    or "\\" in path or "://" in path \
+                    or re.search(r"%(?![0-9A-Fa-f]{2})", path):
+                return err(
+                    f"接口地址（path）格式不对：{path!r}。不能含空格或非法字符，"
+                    "也不要填完整网址（域名在环境 base_url 里配），"
+                    "请只填路径如 /auth/login，引用变量可写 /login/{{tenant}}",
+                    422, field="path")
+    if want("json"):
+        value = fields.get("json")
+        if value not in (None, "") and not isinstance(value, (dict, list)):
+            if not isinstance(value, str):
+                return err("JSON 请求体（json）应填 JSON 文本，"
+                           '如 {"username": "admin"}', 422, field="json")
+            text = value.strip()
+            if text:
+                # 模板占位先换成 0 再解析：{{token}} / {{函数()}} 本身合法
+                candidate = re.sub(r"\{\{.*?\}\}", "0", text, flags=re.S)
+                detail = ""
+                for parser in (json.loads, ast.literal_eval):
+                    try:
+                        parser(candidate)
+                        detail = None
+                        break
+                    except json.JSONDecodeError as exc:
+                        detail = f"第 {exc.lineno} 行第 {exc.colno} 列附近解析失败"
+                    except (ValueError, SyntaxError):
+                        detail = detail or "解析失败"
+                if detail:
+                    return err(
+                        f"JSON 请求体（json）格式不对：{detail}，"
+                        '请检查逗号和引号，如 {"username": "admin"}',
+                        422, field="json")
+    return None
+
+
+def _validate_easy_rows(easy):
+    """傻瓜式行校验：空期望断言不静默丢弃（D-5）；显式数字类型须是数字（D-6）。"""
+    if not isinstance(easy, dict):
+        return None
+    for i, row in enumerate(easy.get("assertions") or []):
+        if not isinstance(row, dict):
+            continue
+        typ = str(row.get("type") or "").strip()
+        field = str(row.get("field") or "").strip()
+        if typ == "sql_contains":
+            if str(row.get("sql") or "").strip() and not str(
+                    row.get("expected") or "").strip():
+                return err(f"第 {i + 1} 条断言（SQL 包含）期望值不能为空，"
+                           "请填期望包含的文字，或删掉这条断言",
+                           422, field="assertions")
+            continue
+        if not typ and not field:
+            continue  # 全空占位行不算断言
+        if typ == "field_equals" and not field:
+            return err(f"第 {i + 1} 条字段断言还没选字段，"
+                       "请选要校验的字段，或删掉这条断言",
+                       422, field="assertions")
+        value = row.get("value")
+        if value is None or str(value).strip() == "":
+            return err(f"第 {i + 1} 条断言期望值不能为空，"
+                       "请填期望值，或删掉这条断言（空期望不会被悄悄忽略）",
+                       422, field="assertions")
+    for i, row in enumerate(easy.get("sql_assertions") or []):
+        if isinstance(row, dict) and str(row.get("sql") or "").strip() \
+                and not str(row.get("expected") or "").strip():
+            return err(f"第 {i + 1} 条 SQL 断言期望值不能为空，"
+                       "请填期望包含的文字，或删掉这条断言",
+                       422, field="sql_assertions")
+    for key, label in (("headers", "请求头"), ("params", "网址参数"),
+                       ("data", "表单参数")):
+        for i, row in enumerate(easy.get(key) or []):
+            if isinstance(row, dict) and row.get("type") == "number":
+                value = row.get("value")
+                try:
+                    float(str(value).strip())
+                except (TypeError, ValueError):
+                    return err(f"{label}第 {i + 1} 行选了数字类型，"
+                               f"值 {value!r} 不是数字；要按文字发送"
+                               "（如验证码）请选字符串类型",
+                               422, field=key)
+    return None
+
+
+def _template_refs(value, variables=None, functions=None):
+    variables = set() if variables is None else variables
+    functions = set() if functions is None else functions
+    if isinstance(value, str):
+        functions.update(_FUNC_REF_RE.findall(value))
+        variables.update(_VAR_REF_RE.findall(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            _template_refs(item, variables, functions)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _template_refs(item, variables, functions)
+    return variables, functions
+
+
+def _source_summary(name, extractors, defined):
+    """变量来源一句话（D-7）：多来源明示覆盖规则，未定义明示原样发出。"""
+    parts = []
+    if extractors:
+        parts.append("由" + "、".join(
+            f"{e.get('case_uid', '')}「{e.get('title', '')}」"
+            for e in extractors) + "提取")
+    if defined:
+        parts.append("变量管理里有" + "、".join(
+            "全局定义" if d.get("scope") != "env"
+            else f"环境「{d.get('env_name', '')}」定义"
+            for d in defined))
+    if not parts:
+        return (f"{name} 未定义：没有用例提取它、变量管理里也没有，"
+                "运行时会原样发出")
+    summary = f"{name} " + "；".join(parts)
+    if len(extractors) > 1 or (extractors and defined):
+        summary += "；多个来源时运行时按执行顺序后提取的覆盖先提取的（并行不保证顺序）"
+    return summary
+
+
+def _case_warnings(project_id, kind, fields, steps=None, exclude_id=None):
+    """保存警告（不阻止保存，响应 warnings 返回 + 操作日志留痕）：
+    未定义变量/函数、停用函数、变量多来源、标题重名。"""
+    fields = fields or {}
+    variables, functions = _template_refs(fields)
+    for step in steps or []:
+        _template_refs((step or {}).get("fields") or step, variables, functions)
+    variables -= functions
+    refs = _variable_references(project_id)
+    defined = {}
+    for v in GlobalVariable.objects.filter(project_id=project_id):
+        defined.setdefault(v.name, []).append(
+            {"scope": v.scope or "global", "env_name": v.env_name or ""})
+    tools = {t.name: t.enabled
+             for t in CodeTool.objects.filter(project_id=project_id)}
+    own_extracts = set()
+    for key in ("jsonExData", "sqlExData", "reExData"):
+        own_extracts.update(_dict_keys_of(fields.get(key)))
+    warnings = []
+    for name in sorted(variables):
+        extractors, seen = [], set()
+        for entry in refs.get(name, []):
+            if entry.get("usage") == "提取目标" \
+                    and entry.get("case_uid") not in seen:
+                seen.add(entry.get("case_uid"))
+                extractors.append(entry)
+        if name in own_extracts and not any(
+                e.get("title") == (fields.get("title") or "")
+                for e in extractors):
+            extractors.append({"kind": kind, "case_uid": fields.get("id") or "",
+                               "title": fields.get("title") or "本用例",
+                               "where": "提取", "usage": "提取目标"})
+        if name not in defined and not extractors:
+            warnings.append({
+                "type": "undefined_variable", "name": name, "field": "variables",
+                "message": _source_summary(name, [], [])})
+        elif len(extractors) > 1 or (extractors and name in defined):
+            warnings.append({
+                "type": "multi_source_variable", "name": name,
+                "field": "variables", "sources": extractors,
+                "defined": defined.get(name, []),
+                "message": _source_summary(name, extractors,
+                                            defined.get(name, []))})
+    for name in sorted(functions):
+        if name not in tools:
+            warnings.append({
+                "type": "undefined_function", "name": name, "field": "variables",
+                "message": f"函数 {name} 未定义：Python 代码里没有这个函数，"
+                           "运行时会失败，请先到工具 → Python 代码里新建或改引用"})
+        elif not tools[name]:
+            warnings.append({
+                "type": "disabled_function", "name": name, "field": "variables",
+                "message": f"函数 {name} 已停用：引用它的用例运行时会失败，"
+                           "请到工具 → Python 代码里启用或改引用"})
+    title = str(fields.get("title") or "").strip()
+    if title:
+        model = ApiCase if kind == "api" else UiCase
+        dup = [c.case_uid for c in model.objects.filter(project_id=project_id)
+               if c.id != exclude_id
+               and str((c.fields or {}).get("title") or "").strip() == title]
+        if dup:
+            warnings.append({
+                "type": "duplicate_title", "name": title, "field": "title",
+                "case_uids": dup,
+                "message": f"标题「{title}」与已有用例 {'、'.join(dup)} 重名，"
+                           "报告和列表里容易分不清，建议改个能区分的标题"})
+    return warnings
+
+
+def _warnings_detail(warnings):
+    return ("保存警告：" + "；".join(w["message"] for w in warnings)
+            if warnings else "")
 
 
 def project_out(p, user=None):
@@ -705,6 +924,32 @@ def dashboard(request):
         ui_assert_steps += hits
         ui_assert_cases += 1 if hits else 0
     templates = AssertionTemplate.objects.filter(project=p)
+    # 计数同源（P-7）：首页/备份/各列表页都从同一批查询数，不写死种子数
+    schedules = Schedule.objects.filter(suite__project=p)
+    keyword_count = Keyword.objects.filter(project=p).count() \
+        or len(KEYWORD_INFO)  # 预置关键字懒初始化前按预置清单计，与关键字页一致
+    refs = _variable_references(p.id)
+    defined = {}
+    for v in GlobalVariable.objects.filter(project=p):
+        defined.setdefault(v.name, []).append(
+            {"scope": v.scope or "global", "env_name": v.env_name or ""})
+    variable_sources = {}
+    for name in sorted(set(refs) | set(defined)):
+        extractors, seen = [], set()
+        for entry in refs.get(name, []):
+            if entry.get("usage") == "提取目标" \
+                    and entry.get("case_uid") not in seen:
+                seen.add(entry.get("case_uid"))
+                extractors.append(entry)
+        variable_sources[name] = {
+            "defined": defined.get(name, []),
+            "extract_sources": extractors,
+            "reference_count": sum(1 for e in refs.get(name, [])
+                                   if e.get("usage") == "引用"),
+            "multi_source": len(extractors) > 1
+            or bool(extractors and defined.get(name)),
+            "source_summary": _source_summary(
+                name, extractors, defined.get(name, []))}
     return JsonResponse({
         "project_id": p.id,
         "api_cases": len(api_cases),
@@ -712,6 +957,15 @@ def dashboard(request):
         "ui_steps": sum(steps_by_case.values()),
         "environments": in_project_qs(Environment, p).count(),
         "variables": in_project_qs(GlobalVariable, p).count(),
+        "suites": Suite.objects.filter(project=p).count(),
+        "schedules": schedules.count(),
+        "schedules_enabled": schedules.filter(enabled=True).count(),
+        "keywords": keyword_count,
+        "assertion_templates": templates.count(),
+        "case_templates": CaseTemplate.objects.filter(project=p).count(),
+        "code_tools": CodeTool.objects.filter(project=p).count(),
+        "mock_rules": MockRule.objects.filter(project=p).count(),
+        "variable_sources": variable_sources,
         "api_module_dist": _dist(api_cases),
         "ui_module_dist": _dist(ui_cases, steps_by_case),
         "assertion_stats": {
@@ -852,7 +1106,13 @@ def create_api_case(request):
     p, denied = resolve_project(request, data.get("project_id"), level=2)
     if denied:
         return denied
+    bad = _validate_easy_rows(data.get("easy"))
+    if bad:
+        return bad
     fields_in = assemble_easy(data.get("fields") or {}, data.get("easy"))
+    bad = _validate_api_case_fields(fields_in)
+    if bad:
+        return bad
     # 编号按模块英文名分配，忽略传入 id
     uid = allocate_case_id(p, fields_in.get("feature"), data.get("module_en"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
@@ -864,9 +1124,10 @@ def create_api_case(request):
         row_order=10000 + ApiCase.objects.filter(project=p).count(),
         fields=fields, raw={"cells": {}, "header_row": []},
         edited=[f for f in API_FIELDS if fields.get(f) is not None])
+    warnings = _case_warnings(p.id, "api", fields, exclude_id=c.id)
     op_log(p.id, "api_case", c.id, fields.get("title") or uid, "create",
-           actor=actor_of(request))
-    return JsonResponse(api_out(c))
+           _warnings_detail(warnings), actor=actor_of(request))
+    return JsonResponse({**api_out(c), "warnings": warnings})
 
 
 @csrf_exempt
@@ -880,9 +1141,18 @@ def update_api_case(request, case_id):
     if denied:
         return denied
     _data = body_of(request)
+    bad = _validate_easy_rows(_data.get("easy"))
+    if bad:
+        return bad
     fields_in = assemble_easy({**(c.fields or {}), **(_data.get("fields") or {})},
                               _data.get("easy"))
     fields_in["id"] = c.case_uid  # 编辑保留原编号
+    changed = {k for k in ("path", "json")
+               if k in (_data.get("fields") or {})
+               and fields_in.get(k) != (c.fields or {}).get(k)}
+    bad = _validate_api_case_fields(fields_in, changed=changed)
+    if bad:
+        return bad
     edited = set(c.edited or [])
     new_fields = dict(c.fields or {})
     for k, v in fields_in.items():
@@ -893,9 +1163,10 @@ def update_api_case(request, case_id):
     c.edited = sorted(edited)
     c.version = (c.version or 1) + 1
     c.save()
+    warnings = _case_warnings(c.project_id, "api", new_fields, exclude_id=c.id)
     op_log(c.project_id, "api_case", c.id, new_fields.get("title") or c.case_uid,
-           "update", actor=actor_of(request))
-    return JsonResponse(api_out(c))
+           "update", _warnings_detail(warnings), actor=actor_of(request))
+    return JsonResponse({**api_out(c), "warnings": warnings})
 
 
 @csrf_exempt
@@ -919,9 +1190,12 @@ def create_ui_case(request):
               ("step_num", "step_name", "keyword", "by", "value", "data", "index")}
         UiStep.objects.create(case=c, row_order=10000 + i, fields=sf,
                               raw={"cells": {}}, edited=list(sf.keys()))
+    warnings = _case_warnings(
+        p.id, "ui", c.fields,
+        steps=[{"fields": s.fields} for s in c.steps.all()], exclude_id=c.id)
     op_log(p.id, "ui_case", c.id, c.fields.get("title") or uid, "create",
-           actor=actor_of(request))
-    return JsonResponse(ui_out(c))
+           _warnings_detail(warnings), actor=actor_of(request))
+    return JsonResponse({**ui_out(c), "warnings": warnings})
 
 
 @csrf_exempt
@@ -973,9 +1247,12 @@ def update_ui_case(request, case_id):
     if fields_in.get("sheet"):
         c.sheet = fields_in["sheet"]
         c.save()
+    warnings = _case_warnings(
+        c.project_id, "ui", new_fields,
+        steps=[{"fields": s.fields} for s in c.steps.all()], exclude_id=c.id)
     op_log(c.project_id, "ui_case", c.id, new_fields.get("title") or c.case_uid,
-           "update", actor=actor_of(request))
-    return JsonResponse(ui_out(c))
+           "update", _warnings_detail(warnings), actor=actor_of(request))
+    return JsonResponse({**ui_out(c), "warnings": warnings})
 
 
 
@@ -1006,7 +1283,7 @@ def sheet_save_cases(request, kind):
     from .assets import known_keywords
     kw_set = known_keywords(p) if kind == "ui" else set()
     model = ApiCase if kind == "api" else UiCase
-    saved, errors = [], []
+    saved, errors, warnings = [], [], []
     for row in data.get("rows") or []:
         c = model.objects.filter(id=row.get("id"), project=p).first()
         if not c:
@@ -1040,6 +1317,20 @@ def sheet_save_cases(request, kind):
                         merged[nf] = int(v)
                     except (TypeError, ValueError):
                         rerr(nf, f"{nf} 必须是大于等于 0 的整数")
+            # 改过的地址/JSON 请求体同向导保存口径拦截（D-1/D-2）
+            changed = {k for k in ("path", "json") if k in fields_in
+                       and fields_in[k] != (c.fields or {}).get(k)}
+            bad = _validate_api_case_fields(merged, changed=changed)
+            if bad:
+                payload = json.loads(bad.content)
+                rerr(payload.get("field") or "path", payload["detail"])
+            # 校验字段填了、期望值空着：不静默当没断言（D-5）
+            check = str(merged.get("check") or "").strip()
+            if check and not check.startswith("{") \
+                    and merged.get("expected") in (None, "") \
+                    and ("check" in fields_in or "expected" in fields_in):
+                rerr("expected", "断言期望值不能为空：已填校验字段，"
+                                 "请填期望值，或清空校验字段")
         steps_in = row.get("steps") or []
         if kind == "ui":
             for st in steps_in:
@@ -1093,16 +1384,60 @@ def sheet_save_cases(request, kind):
                     step.save()
         c.version = (c.version or 1) + 1
         c.save()
-        if changes:
+        row_warnings = _case_warnings(
+            p.id, kind, c.fields,
+            steps=[{"fields": s.fields} for s in c.steps.all()]
+            if kind == "ui" else None,
+            exclude_id=c.id)
+        warnings.extend({"id": c.id, "case_uid": c.case_uid, **w}
+                        for w in row_warnings)
+        if changes or row_warnings:
+            detail = "；".join(changes)
+            if row_warnings:
+                detail = (detail + "；" if detail else "") \
+                    + _warnings_detail(row_warnings)
             op_log(p.id, f"{kind}_case", c.id,
                    c.fields.get("title") or c.case_uid, "sheet_update",
-                   "；".join(changes)[:1000], actor=actor_of(request))
+                   detail[:1000], actor=actor_of(request))
         saved.append(api_out(c) if kind == "api" else ui_out(c))
-    return JsonResponse({"saved": saved, "errors": errors})
+    return JsonResponse({"saved": saved, "errors": errors,
+                         "warnings": warnings})
 
 # --- 批量操作：复制 / 批量删除 / 批量启停 ---------------------------------------------
 def _case_model(kind):
     return ApiCase if kind == "api" else UiCase if kind == "ui" else None
+
+
+def _suites_referencing(kind, case_ids, project_id):
+    """勾选引用了这些用例的套件（D-4 删除前警告/阻止用）。"""
+    key = "api_case_ids" if kind == "api" else "ui_case_ids"
+    wanted = set(case_ids)
+    return [s for s in Suite.objects.filter(project_id=project_id).order_by("id")
+            if wanted & set(getattr(s, key) or [])]
+
+
+def _suite_ref_block(kind, cases):
+    """被套件引用时返回 409（列套件名），未被引用返回 None。"""
+    suites = _suites_referencing(kind, [c.id for c in cases],
+                                 cases[0].project_id)
+    if not suites:
+        return None, []
+    names = "、".join(f"「{s.name}」" for s in suites)
+    titles = "、".join(str((c.fields or {}).get("title") or c.case_uid)
+                       for c in cases[:5])
+    return err(f"用例「{titles}」被套件 {names} 引用，删除后套件会出现"
+               "已不存在的引用。请先到套件里移除勾选，或确认删除"
+               "（确认后会自动从套件里清理引用）",
+               409, field="suite_refs", requires_confirm=True,
+               suites=[{"id": s.id, "name": s.name} for s in suites]), suites
+
+
+def _clean_suite_refs(kind, case_ids, suites):
+    key = "api_case_ids" if kind == "api" else "ui_case_ids"
+    gone = set(case_ids)
+    for s in suites:
+        setattr(s, key, [i for i in (getattr(s, key) or []) if i not in gone])
+        s.save(update_fields=[key, "updated_at"])
 
 
 @csrf_exempt
@@ -1119,7 +1454,10 @@ def copy_case(request, kind, case_id):
     candidate = allocate_case_id(c.project, (c.fields or {}).get("feature"))
     fields = copy.deepcopy(c.fields or {})
     fields["id"] = candidate
-    edited = sorted(set(c.edited or []) | {"id"})
+    title = str(fields.get("title") or "").strip()
+    if title and not title.endswith("（副本）"):
+        fields["title"] = title + "（副本）"  # 副本不与原用例重名（D-9）
+    edited = sorted(set(c.edited or []) | {"id", "title"})
     if kind == "api":
         clone = ApiCase.objects.create(
             project_id=c.project_id, case_uid=candidate, sheet=c.sheet,
@@ -1160,6 +1498,14 @@ def batch_cases(request, kind):
         return denied
     names = "、".join(str((c.fields or {}).get("title") or c.case_uid)
                       for c in cases[:5])
+    suites = []
+    if action == "delete" and not data.get("confirm"):
+        blocked, suites = _suite_ref_block(kind, cases)
+        if blocked:
+            return blocked
+    elif action == "delete":
+        suites = _suites_referencing(kind, [c.id for c in cases],
+                                     cases[0].project_id)
     for c in cases:
         if action == "delete":
             c.delete()
@@ -1169,8 +1515,13 @@ def batch_cases(request, kind):
             c.fields = fields
             c.edited = sorted(set(c.edited or []) | {"is_true"})
             c.save(update_fields=["fields", "edited"])
+    if action == "delete" and suites:
+        _clean_suite_refs(kind, [c.id for c in cases], suites)
+    detail = f"{len(cases)} 条"
+    if suites:
+        detail += "；已从套件清理引用：" + "、".join(s.name for s in suites)
     op_log(cases[0].project_id, f"{kind}_case", "", names, f"batch_{action}",
-           f"{len(cases)} 条", actor=actor_of(request))
+           detail, actor=actor_of(request))
     return JsonResponse({"action": action, "count": len(cases)})
 
 
@@ -1230,9 +1581,20 @@ def delete_case(request, kind, case_id):
     _, denied = resolve_project(request, c.project_id, level=2)
     if denied:
         return denied
+    confirm = body_of(request).get("confirm") \
+        or request.GET.get("confirm") in ("1", "true")
+    suites = _suites_referencing(kind, [c.id], c.project_id)
+    if suites and not confirm:
+        blocked, _ = _suite_ref_block(kind, [c])
+        return blocked
+    detail = ""
+    if suites:
+        detail = "确认删除并已从套件清理引用：" + "、".join(
+            s.name for s in suites)
+        _clean_suite_refs(kind, [c.id], suites)
     op_log(c.project_id, f"{kind}_case", c.id,
            (c.fields or {}).get("title") or c.case_uid, "delete",
-           actor=actor_of(request))
+           detail, actor=actor_of(request))
     c.delete()
     return JsonResponse({"ok": True})
 
@@ -1405,18 +1767,18 @@ def _validate_env(data, existing=None):
     data = dict(data)
     name = data.get("name", getattr(existing, "name", ""))
     if name is not None and not str(name).strip():
-        return None, err("环境名称（name）不能为空", 422)
+        return None, err("环境名称（name）不能为空", 422, field="name")
     for field, label, builtin in (
             ("base_url", "base_url（被测地址）", False),
             ("mock_url", "mock_url（Mock 地址）", True)):
         if field in data:
             bad = _check_http_url(data.get(field), label,
-                                  allow_builtin=builtin)
+                                  allow_builtin=builtin, field=field)
             if bad:
                 return None, bad
             data[field] = str(data.get(field) or "").strip()
     if "db_port" in data and data["db_port"] not in (None, ""):
-        port, bad = _check_port(data["db_port"], "db_port（数据库端口）")
+        port, bad = _check_port(data["db_port"], "db_port（数据库端口）", field="db_port")
         if bad:
             return None, bad
         data["db_port"] = port
@@ -1579,6 +1941,33 @@ def _ds_references(d):
     return refs
 
 
+def _validate_datasource_required(data, existing=None):
+    """空数据源不保存假数据（P-5）：主机必填，MySQL/PostgreSQL 库名必填
+    （分片组可用 db_template 代替固定库名；Redis 不要求库名）。
+    按合并后最终值校验，PUT 只拨默认开关等局部更新不受影响。"""
+    def final(key, default=""):
+        return data.get(key, getattr(existing, key, default))
+
+    name = str(final("name") or "").strip()
+    host = str(final("host") or "").strip()
+    if not host:
+        return err(f"数据源「{name}」的主机（host）不能为空，"
+                   "请填真实主机名或 IP，如 127.0.0.1；"
+                   "留空不会保存成默认地址", 422, field="host")
+    bad = _check_host(host, "host（数据源主机）", field="host")
+    if bad:
+        return bad
+    db_type = final("db_type", "mysql") or "mysql"
+    if db_type in ("mysql", "postgresql") \
+            and not str(final("db_name") or "").strip() \
+            and not (final("shard_enabled")
+                     and str(final("db_template") or "").strip()):
+        return err(f"数据源「{name}」的库名（db_name）不能为空，"
+                   "请填真实库名，如 order_db；留空不会保存成默认库名",
+                   422, field="db_name")
+    return None
+
+
 @csrf_exempt
 def datasources_view(request, env_id):
     e = Environment.objects.filter(id=env_id).first()
@@ -1597,22 +1986,27 @@ def datasources_view(request, env_id):
         data = body_of(request)
         name = str(data.get("name") or "").strip()
         if not name:
-            return err("数据源名称不能为空", 422)
+            return err("数据源名称（name）不能为空，请填如 订单库", 422, field="name")
         if e.datasources.filter(name=name).exists():
             return err(f"数据源「{name}」在环境「{e.name}」已存在", 409)
         if data.get("port") not in (None, ""):
-            _, bad = _check_port(data["port"], "port（数据源端口）")
+            _, bad = _check_port(data["port"], "port（数据源端口）", field="port")
             if bad:
                 return bad
         if data.get("db_type") and data["db_type"] not in (
                 "mysql", "postgresql", "redis"):
             return err(f"db_type（数据库类型）只能填 mysql/postgresql/redis，"
-                       f"实际为 {data['db_type']!r}，不会自动改成 mysql", 422)
+                       f"实际为 {data['db_type']!r}，不会自动改成 mysql",
+                       422, field="db_type")
         if data.get("shard_strategy") and data["shard_strategy"] not in (
                 "mod", "range", "hash"):
             return err("shard_strategy（分片方式）只能填 mod（取模）/"
                        "range（范围）/hash（哈希），"
-                       f"实际为 {data['shard_strategy']!r}", 422)
+                       f"实际为 {data['shard_strategy']!r}",
+                       422, field="shard_strategy")
+        bad = _validate_datasource_required(data)
+        if bad:
+            return bad
         d = DataSource(environment=e, name=name)
         _apply_ds(d, data)
         if not e.datasources.exists():
@@ -1641,18 +2035,23 @@ def datasource_detail(request, ds_id):
         if e.datasources.filter(name=new_name).exclude(id=ds_id).exists():
             return err(f"数据源「{new_name}」在环境「{e.name}」已存在", 409)
         if data.get("port") not in (None, ""):
-            _, bad = _check_port(data["port"], "port（数据源端口）")
+            _, bad = _check_port(data["port"], "port（数据源端口）", field="port")
             if bad:
                 return bad
         if data.get("db_type") and data["db_type"] not in (
                 "mysql", "postgresql", "redis"):
             return err(f"db_type（数据库类型）只能填 mysql/postgresql/redis，"
-                       f"实际为 {data['db_type']!r}，不会自动改成 mysql", 422)
+                       f"实际为 {data['db_type']!r}，不会自动改成 mysql",
+                       422, field="db_type")
         if data.get("shard_strategy") and data["shard_strategy"] not in (
                 "mod", "range", "hash"):
             return err("shard_strategy（分片方式）只能填 mod（取模）/"
                        "range（范围）/hash（哈希），"
-                       f"实际为 {data['shard_strategy']!r}", 422)
+                       f"实际为 {data['shard_strategy']!r}",
+                       422, field="shard_strategy")
+        bad = _validate_datasource_required(data, existing=d)
+        if bad:
+            return bad
         refs = _ds_references(d) if new_name != d.name else []
         _apply_ds(d, data)
         d.save()
@@ -1820,38 +2219,43 @@ def _validate_notify(data, config):
         value = final(key)
         if value and MASK in str(value):
             continue
-        bad = _check_http_url(value, label)
+        bad = _check_http_url(value, label, field=key)
         if bad:
             return bad
     for key, enabled_key, label in (
             ("dingtalk_webhook", "dingtalk_enabled", "钉钉 Webhook 地址"),
             ("wechat_webhook", "wechat_enabled", "企业微信 Webhook 地址")):
         if final(enabled_key) and not str(final(key) or "").strip():
-            return err(f"已启用通知但{label}为空，请先填写{label}再保存", 422)
-    bad = _check_host(final("smtp_host"), "smtp_host（邮件服务器）")
+            return err(f"已启用通知但{label}为空，请先填写{label}再保存",
+                       422, field=key)
+    bad = _check_host(final("smtp_host"), "smtp_host（邮件服务器）",
+                      field="smtp_host")
     if bad:
         return bad
     if "smtp_port" in data and data["smtp_port"] not in (None, ""):
-        port, bad = _check_port(data["smtp_port"], "smtp_port（邮件服务器端口）")
+        port, bad = _check_port(data["smtp_port"], "smtp_port（邮件服务器端口）",
+                                field="smtp_port")
         if bad:
             return bad
         data["smtp_port"] = port
     elif "smtp_port" in data:
         data.pop("smtp_port")
-    bad = _check_email(final("email_from"), "email_from（发件邮箱）")
+    bad = _check_email(final("email_from"), "email_from（发件邮箱）",
+                       field="email_from")
     if bad:
         return bad
     bad = _check_email_list(final("email_recipients"),
-                            "email_recipients（收件邮箱）")
+                            "email_recipients（收件邮箱）",
+                            field="email_recipients")
     if bad:
         return bad
     if final("email_enabled"):
         if not str(final("smtp_host") or "").strip():
             return err("已启用邮件通知但 smtp_host（邮件服务器）为空，"
-                       "请先填写如 smtp.example.com", 422)
+                       "请先填写如 smtp.example.com", 422, field="smtp_host")
         if not str(final("email_recipients") or "").strip():
             return err("已启用邮件通知但 email_recipients（收件邮箱）为空，"
-                       "请先填写收件邮箱", 422)
+                       "请先填写收件邮箱", 422, field="email_recipients")
     return None
 
 
@@ -1878,6 +2282,8 @@ def notify_config_view(request):
                 continue
             setattr(config, key, value)
         config.save()
+        op_log(None, "notify_config", config.id, "通知配置", "update",
+               actor=actor_of(request))
         return JsonResponse(notify_out(config))
     return err("方法不允许", 405)
 
@@ -2291,6 +2697,8 @@ def runs_view(request):
                          ui_ids=ids if kind == "ui" else [],
                          env_name=data.get("env_name") or "test",
                          concurrency=concurrency)
+        op_log(p.id, "run", run.id, f"执行 #{run.id}", "create",
+               f"{kind} 环境 {run.env_name}", actor=actor_of(request))
         return JsonResponse(run_out(run))
     return err("方法不允许", 405)
 
@@ -2508,6 +2916,9 @@ def report_shares(request, run_id):
         run=run, created_by=request.user,
         token_hash=hashlib.sha256(token.encode()).hexdigest(),
         expires_at=dj_timezone.now() + timedelta(days=days) if days else None)
+    op_log(run.project_id, "report_share", share.id, f"报告 #{run.id}",
+           "create", f"分享链接有效期 {days} 天" if days else "分享链接永不过期",
+           actor=actor_of(request))
     return JsonResponse({**_share_out(share),
                          "url": request.build_absolute_uri(f"/share/report/{token}"),
                          "note": "链接只显示这一次；任何拿到链接的人可免登录看这一份脱敏报告"})
@@ -2529,6 +2940,8 @@ def report_share_revoke(request, run_id, share_id):
     if not share.revoked_at:
         share.revoked_at = dj_timezone.now()
         share.save(update_fields=["revoked_at"])
+        op_log(run.project_id, "report_share", share.id, f"报告 #{run.id}",
+               "revoke", actor=actor_of(request))
     return JsonResponse(_share_out(share))
 
 
@@ -2592,6 +3005,24 @@ def resolve_suite_cases(suite):
 
 def suite_out(suite):
     api_ids, ui_ids = resolve_suite_cases(suite)
+    # 悬空引用如实列出（存量数据），计数与解析结果同源（P-7）
+    missing_api = [i for i in (suite.api_case_ids or [])
+                   if not ApiCase.objects.filter(
+                       id=i, project_id=suite.project_id).exists()]
+    missing_ui = [i for i in (suite.ui_case_ids or [])
+                  if not UiCase.objects.filter(
+                      id=i, project_id=suite.project_id).exists()]
+    warnings = []
+    if not api_ids and not ui_ids:
+        warnings.append({
+            "type": "empty_suite", "field": "api_case_ids",
+            "message": f"套件「{suite.name}」当前解析到 0 条用例，"
+                       "请勾选用例或检查模块/场景选择，空套件执行没有意义"})
+    if missing_api or missing_ui:
+        warnings.append({
+            "type": "missing_cases", "field": "api_case_ids",
+            "message": "套件里有已不存在的用例引用（接口 "
+                       f"{missing_api}、UI {missing_ui}），请重新勾选保存清理"})
     return {"id": suite.id, "project_id": suite.project_id, "name": suite.name,
             "description": suite.description or "", "kind": suite.kind,
             "env_name": suite.env_name, "concurrency": suite.concurrency or 1,
@@ -2599,17 +3030,36 @@ def suite_out(suite):
             "api_case_ids": suite.api_case_ids or [],
             "ui_case_ids": suite.ui_case_ids or [],
             "resolved_api_count": len(api_ids), "resolved_ui_count": len(ui_ids),
+            "case_count": len(api_ids) + len(ui_ids),
+            "missing_api_case_ids": missing_api,
+            "missing_ui_case_ids": missing_ui,
+            "warnings": warnings,
             "created_at": suite.created_at.isoformat() if suite.created_at else None,
             "updated_at": suite.updated_at.isoformat() if suite.updated_at else None}
 
 
 def _validate_suite(data, project_id):
     if not str(data.get("name") or "").strip():
-        return err("套件名不能为空", 422)
-    if (data.get("kind") or "api") not in ("api", "ui", "mixed"):
-        return err("kind 只能是 api/ui/mixed", 422)
+        return err("套件名不能为空", 422, field="name")
+    kind = data.get("kind") or "api"
+    if kind not in ("api", "ui", "mixed"):
+        return err("kind 只能是 api/ui/mixed", 422, field="kind")
     if not 1 <= (data.get("concurrency") or 1) <= 16:
-        return err("并发数 concurrency 应在 1~16 之间", 422)
+        return err("并发数 concurrency 应在 1~16 之间", 422,
+                   field="concurrency")
+    # 空套件拦截（D-8）：没勾用例也没按模块/场景选，不保存
+    picked = []
+    if kind in ("api", "mixed"):
+        picked += list(data.get("api_case_ids") or [])
+    if kind in ("ui", "mixed"):
+        picked += list(data.get("ui_case_ids") or [])
+    selected = picked or [f for f in data.get("features") or []
+                          if str(f).strip()] \
+        or [s for s in data.get("stories") or [] if str(s).strip()]
+    if not selected:
+        return err("套件还没有勾选任何用例，也没有按模块/场景选，"
+                   "请至少选一条用例再保存（空套件执行没有意义）",
+                   422, field="api_case_ids")
     for model, ids, label in ((ApiCase, data.get("api_case_ids") or [], "接口"),
                               (UiCase, data.get("ui_case_ids") or [], "UI")):
         if ids:
@@ -2718,6 +3168,8 @@ def suite_run(request, suite_id):
     run, failed = _run_suite(suite, data.get("env_name") or "", concurrency)
     if failed:
         return failed
+    op_log(suite.project_id, "run", run.id, f"执行 #{run.id}", "create",
+           f"套件「{suite.name}」", actor=actor_of(request))
     return JsonResponse(run_out(run))
 
 
@@ -2885,7 +3337,6 @@ def start_scheduler():
 
 
 # --- 全局变量 ---------------------------------------------------------------------------
-_VAR_REF_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _dict_keys_of(value):
@@ -2955,11 +3406,26 @@ def _variable_references(project_id):
 def variable_out(v, refs=None):
     if refs is None:
         refs = _variable_references(v.project_id).get(v.name, [])
+    extractors, seen = [], set()
+    for entry in refs:
+        if entry.get("usage") == "提取目标" \
+                and entry.get("case_uid") not in seen:
+            seen.add(entry.get("case_uid"))
+            extractors.append(entry)
+    defined = [{"scope": x.scope or "global", "env_name": x.env_name or ""}
+               for x in GlobalVariable.objects.filter(
+                   project_id=v.project_id, name=v.name)]
     return {"id": v.id, "project_id": v.project_id, "name": v.name,
             "value": MASK if (v.is_secret and v.value) else (v.value or ""),
             "description": v.description or "", "is_secret": bool(v.is_secret),
             "scope": v.scope or "global", "env_name": v.env_name or "",
-            "reference_count": len(refs), "references": refs}
+            "reference_count": len(refs), "references": refs,
+            # 多来源提示数据（D-7）：谁提取、是否与变量管理定义并存
+            "extract_sources": extractors,
+            "defined": defined,
+            "multi_source": len(extractors) > 1
+            or bool(extractors and defined),
+            "source_summary": _source_summary(v.name, extractors, defined)}
 
 
 @csrf_exempt
@@ -3160,16 +3626,51 @@ def _ensure_code_kinds(project):
         if name:
             CodeToolKind.objects.get_or_create(project=project, name=name)
 
+def _code_tool_references(project_id, name):
+    """{{ name(...) }} 模板引用清单（附录 P-1）：只数模板引用，
+    普通文字里的 name( 不算；接口/UI 用例字段与步骤、模板都扫。"""
+    pat = re.compile(r"\{\{\s*" + re.escape(name) + r"\s*\(")
+    refs = []
+
+    def scan(value, base, where):
+        count = len(pat.findall(json.dumps(value or {}, ensure_ascii=False))) \
+            if not isinstance(value, str) else len(pat.findall(value))
+        if count:
+            refs.append({**base, "where": where, "count": count})
+
+    for case in ApiCase.objects.filter(project_id=project_id):
+        fields = case.fields or {}
+        base = {"kind": "api", "case_id": case.id, "case_uid": case.case_uid,
+                "title": fields.get("title") or case.case_uid}
+        for field, value in fields.items():
+            scan(value, base, field)
+    for case in UiCase.objects.filter(
+            project_id=project_id).prefetch_related("steps"):
+        fields = case.fields or {}
+        base = {"kind": "ui", "case_id": case.id, "case_uid": case.case_uid,
+                "title": fields.get("title") or case.case_uid}
+        for field, value in fields.items():
+            scan(value, base, field)
+        for i, step in enumerate(case.steps.all()):
+            step_fields = step.fields or {}
+            where = f"步骤{step_fields.get('step_num') or i + 1}"
+            for field, value in step_fields.items():
+                scan(value, base, f"{where}.{field}")
+    for tpl in CaseTemplate.objects.filter(project_id=project_id):
+        base = {"kind": "case_template", "case_id": tpl.id,
+                "case_uid": "", "title": tpl.name}
+        scan(tpl.fields, base, "fields")
+        scan(tpl.steps, base, "steps")
+    for tpl in AssertionTemplate.objects.filter(project_id=project_id):
+        base = {"kind": "assertion_template", "case_id": tpl.id,
+                "case_uid": "", "title": tpl.name}
+        scan(tpl.assertions, base, "assertions")
+        scan(tpl.sql_assertions, base, "sql_assertions")
+    return refs
+
+
 def _code_tool_ref_count(project_id, name):
-    """用例中 {{ name(...) }} 出现次数（接口字段 + UI 字段/步骤）。"""
-    pat = re.compile(r"\b" + re.escape(name) + r"\s*\(")
-    total = 0
-    for model in (ApiCase, UiCase):
-        for fields in model.objects.filter(project_id=project_id).values_list("fields", flat=True):
-            total += len(pat.findall(json.dumps(fields or {}, ensure_ascii=False)))
-    for fields in UiStep.objects.filter(case__project_id=project_id).values_list("fields", flat=True):
-        total += len(pat.findall(json.dumps(fields or {}, ensure_ascii=False)))
-    return total
+    return sum(r["count"] for r in _code_tool_references(project_id, name))
 
 def _code_tool_vars(project_id):
     out = {}
@@ -3182,10 +3683,14 @@ def _code_tool_vars(project_id):
             out[t.name] = _disabled
     return out
 
-def _code_tool_out(t, ref_count=None):
+def _code_tool_out(t, ref_count=None, warnings=None):
+    references = _code_tool_references(t.project_id, t.name)
     return {"id": t.id, "name": t.name, "description": t.description,
             "kind": t.kind, "code": t.code, "enabled": t.enabled,
-            "ref_count": _code_tool_ref_count(t.project_id, t.name) if ref_count is None else ref_count,
+            "ref_count": sum(r["count"] for r in references)
+            if ref_count is None else ref_count,
+            "references": references,
+            "warnings": warnings or [],
             "usage": "{{ " + t.name + "(参数) }}"}
 
 def _clean_kind(data):
@@ -3195,14 +3700,16 @@ def _clean_kind(data):
 def _validate_code_tool(data, project, exclude_id=None):
     name = str(data.get("name") or "").strip()
     if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name):
-        return err("函数名：字母或下划线开头，只含字母数字下划线，如 md5_sign", 422)
+        return err("函数名（name）：字母或下划线开头，只含字母数字下划线，"
+                   "如 md5_sign", 422, field="name")
     if CodeTool.objects.filter(project=project, name=name).exclude(id=exclude_id).exists():
-        return err(f"函数名 {name} 已存在，换一个", 422)
+        return err(f"函数名 {name} 已存在，请换一个函数名", 422, field="name")
     if _clean_kind(data) is None:
-        return err("类型名太长（最多 80 字），改短一点", 422)
+        return err("类型名（kind）太长（最多 80 字），改短一点",
+                   422, field="kind")
     bad = validate_code(name, str(data.get("code") or ""))
     if bad:
-        return err(bad, 422)
+        return err(bad, 422, field="code")
     return None
 
 @csrf_exempt
@@ -3247,12 +3754,25 @@ def code_tool_detail(request, tool_id):
         if set(data) <= {"enabled"}:
             t.enabled = bool(data.get("enabled"))
             t.save(update_fields=["enabled", "updated_at"])
+            warnings = []
+            refs = _code_tool_references(t.project_id, t.name)
+            if not t.enabled and refs:
+                warnings.append({
+                    "type": "disabled_referenced", "name": t.name,
+                    "references": refs,
+                    "message": f"函数 {t.name} 已停用，但仍被 "
+                               + "、".join(f"「{r['title']}」" for r in refs[:5])
+                               + " 引用，这些用例运行时会失败"})
             op_log(t.project_id, "code_tool", t.id, t.name,
-                   "enable" if t.enabled else "disable", actor=actor_of(request))
-            return JsonResponse(_code_tool_out(t))
+                   "enable" if t.enabled else "disable",
+                   _warnings_detail(warnings), actor=actor_of(request))
+            return JsonResponse(_code_tool_out(t, warnings=warnings))
         invalid = _validate_code_tool(data, t.project, exclude_id=t.id)
         if invalid:
             return invalid
+        old_name = t.name
+        old_refs = _code_tool_references(t.project_id, old_name) \
+            if str(data["name"]).strip() != old_name else []
         t.name = str(data["name"]).strip()
         t.description = str(data.get("description") or "")[:500]
         t.kind = _clean_kind(data)
@@ -3260,10 +3780,41 @@ def code_tool_detail(request, tool_id):
         t.code = str(data.get("code") or "")
         t.enabled = bool(data.get("enabled", True))
         t.save()
-        op_log(t.project_id, "code_tool", t.id, t.name, "update", actor=actor_of(request))
-        return JsonResponse(_code_tool_out(t))
+        warnings = []
+        if old_refs:
+            warnings.append({
+                "type": "renamed_referenced", "name": old_name,
+                "references": old_refs,
+                "message": f"函数已从 {old_name} 改名为 {t.name}，但仍有 "
+                           + "、".join(f"「{r['title']}」" for r in old_refs[:5])
+                           + f" 引用旧名 {{{{{old_name}(...)}}}}，请同步改引用"})
+        if not t.enabled:
+            refs = _code_tool_references(t.project_id, t.name)
+            if refs:
+                warnings.append({
+                    "type": "disabled_referenced", "name": t.name,
+                    "references": refs,
+                    "message": f"函数 {t.name} 已停用，但仍被 "
+                               + "、".join(f"「{r['title']}」" for r in refs[:5])
+                               + " 引用，这些用例运行时会失败"})
+        op_log(t.project_id, "code_tool", t.id, t.name, "update",
+               _warnings_detail(warnings), actor=actor_of(request))
+        return JsonResponse(_code_tool_out(t, warnings=warnings))
     if request.method == "DELETE":
-        op_log(t.project_id, "code_tool", t.id, t.name, "delete", actor=actor_of(request))
+        refs = _code_tool_references(t.project_id, t.name)
+        confirm = body_of(request).get("confirm") \
+            or request.GET.get("confirm") in ("1", "true")
+        if refs and not confirm:
+            return err(f"函数 {t.name} 仍被 "
+                       + "、".join(f"「{r['title']}」" for r in refs[:5])
+                       + " 引用，删除后这些用例运行时会失败。"
+                       "请先改引用，或确认删除",
+                       409, field="references", requires_confirm=True,
+                       references=refs)
+        detail = ("确认删除，仍有引用：" + "、".join(
+            r["title"] for r in refs[:5])) if refs else ""
+        op_log(t.project_id, "code_tool", t.id, t.name, "delete",
+               detail, actor=actor_of(request))
         t.delete()
         return JsonResponse({"ok": True})
     return err("方法不允许", 405)
@@ -3292,6 +3843,9 @@ def code_tool_kinds_view(request):
         if not name or len(name) > 80:
             return err("类型名必填，最多 80 字", 422)
         _, created = CodeToolKind.objects.get_or_create(project=p, name=name)
+        if created:
+            op_log(p.id, "code_tool_kind", None, name, "create",
+                   actor=actor_of(request))
         return JsonResponse({"name": name, "count": CodeTool.objects.filter(project=p, kind=name).count(),
                              "created": created})
     if request.method == "PUT":  # 改名
@@ -3472,21 +4026,33 @@ def mock_default_project(request, path):
 # --- 平台数据备份/恢复 ---------------------------------------------------------------------
 def _backup_project(p):
     suite_qs = Suite.objects.filter(project=p)
+    api_cases = [{"case_uid": c.case_uid, "sheet": c.sheet,
+                  "row_order": c.row_order, "fields": c.fields,
+                  "raw": c.raw, "edited": c.edited}
+                 for c in ApiCase.objects.filter(project=p)]
+    ui_cases = [{"case_uid": c.case_uid, "sheet": c.sheet,
+                 "row_order": c.row_order, "fields": c.fields,
+                 "raw": c.raw, "edited": c.edited,
+                 "steps": [{"row_order": st.row_order, "fields": st.fields,
+                            "raw": st.raw, "edited": st.edited}
+                           for st in c.steps.all()]}
+                for c in UiCase.objects.filter(project=p)]
+    environments = [env_out(e) for e in Environment.objects.filter(project=p)]
+    variables = [{"name": v.name,
+                  "value": MASK if (v.is_secret and v.value) else (v.value or ""),
+                  "description": v.description or "",
+                  "is_secret": bool(v.is_secret)}
+                 for v in GlobalVariable.objects.filter(project=p)]
     return {
         "name": p.name, "description": p.description or "",
         "sheet_order": p.sheet_order or [], "extra_sheets": p.extra_sheets or [],
-        "api_cases": [{"case_uid": c.case_uid, "sheet": c.sheet,
-                       "row_order": c.row_order, "fields": c.fields,
-                       "raw": c.raw, "edited": c.edited}
-                      for c in ApiCase.objects.filter(project=p)],
-        "ui_cases": [{"case_uid": c.case_uid, "sheet": c.sheet,
-                      "row_order": c.row_order, "fields": c.fields,
-                      "raw": c.raw, "edited": c.edited,
-                      "steps": [{"row_order": st.row_order, "fields": st.fields,
-                                 "raw": st.raw, "edited": st.edited}
-                                for st in c.steps.all()]}
-                     for c in UiCase.objects.filter(project=p)],
-        "environments": [env_out(e) for e in Environment.objects.filter(project=p)],
+        "counts": {"api_cases": len(api_cases), "ui_cases": len(ui_cases),
+                   "ui_steps": sum(len(c["steps"]) for c in ui_cases),
+                   "environments": len(environments),
+                   "suites": suite_qs.count(), "variables": len(variables)},
+        "api_cases": api_cases,
+        "ui_cases": ui_cases,
+        "environments": environments,
         "suites": [{"name": s.name, "description": s.description or "",
                     "kind": s.kind, "env_name": s.env_name,
                     "concurrency": s.concurrency or 1,
@@ -3496,11 +4062,7 @@ def _backup_project(p):
                     "ui_case_uids": list(UiCase.objects.filter(
                         id__in=s.ui_case_ids or []).values_list("case_uid", flat=True))}
                    for s in suite_qs],
-        "variables": [{"name": v.name,
-                       "value": MASK if (v.is_secret and v.value) else (v.value or ""),
-                       "description": v.description or "",
-                       "is_secret": bool(v.is_secret)}
-                      for v in GlobalVariable.objects.filter(project=p)],
+        "variables": variables,
         "mock_rules": [mock_rule_out(r) for r in MockRule.objects.filter(project=p)],
         "schedules": [{"suite_name": sch.suite.name, "cron_expr": sch.cron_expr,
                        "enabled": bool(sch.enabled)}
@@ -3694,19 +4256,22 @@ def redis_config_view(request):
         if denied:
             return denied
         data = body_of(request)
-        bad = _check_host(data.get("redis_host"), "redis_host（Redis 主机）")
+        bad = _check_host(data.get("redis_host"), "redis_host（Redis 主机）",
+                          field="redis_host")
         if bad:
             return bad
         port = 6379
         if data.get("redis_port") not in (None, ""):
             port, bad = _check_port(data["redis_port"],
-                                    "redis_port（Redis 端口）")
+                                    "redis_port（Redis 端口）",
+                                    field="redis_port")
             if bad:
                 return bad
         db = _int_value(data.get("redis_db", 0))
         if db is None or not 0 <= db <= 15:
             return err("redis_db（Redis 库号）应为 0~15 的整数，"
-                       f"实际为 {data.get('redis_db')!r}", 422)
+                       f"实际为 {data.get('redis_db')!r}", 422,
+                       field="redis_db")
         config.redis_host = str(data.get("redis_host") or "").strip()
         config.redis_port = port
         config.redis_db = db
@@ -3714,6 +4279,8 @@ def redis_config_view(request):
         if data.get("redis_password") != MASK:
             config.redis_password = data.get("redis_password") or ""
         config.save()
+        op_log(None, "redis_config", config.id, "Redis 配置", "update",
+               actor=actor_of(request))
         return JsonResponse(redis_config_out(config))
     return err("方法不允许", 405)
 
@@ -3802,10 +4369,21 @@ def operation_logs(request):
     p, denied = resolve_project(request, int_param(request, "project_id"), level=1)
     if denied:
         return denied
-    query = OperationLog.objects.filter(project_id=p.id)
+    if global_role(request.user) == ROLE_ADMIN:
+        # 全局操作（用户/通知/Redis 配置）project 为空，管理员在日志页也要看得到
+        query = OperationLog.objects.filter(
+            Q(project_id=p.id) | Q(project_id__isnull=True))
+    else:
+        query = OperationLog.objects.filter(project_id=p.id)
     entity_type = request.GET.get("entity_type", "")
     if entity_type:
         query = query.filter(entity_type=entity_type)
+    q = request.GET.get("q", "").strip()
+    if q:
+        query = query.filter(Q(entity_name__icontains=q)
+                             | Q(detail__icontains=q)
+                             | Q(entity_type__icontains=q)
+                             | Q(action__icontains=q))
     limit = max(1, min(int(request.GET.get("limit") or 100), 500))
     rows = query.order_by("-id")[:limit]
     return JsonResponse([{"id": r.id, "project_id": r.project_id,
