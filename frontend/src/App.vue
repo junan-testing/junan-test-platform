@@ -311,30 +311,6 @@ async function copyText(text: string, label = '示例') {
   try { await navigator.clipboard.writeText(text); toast(`${label}已复制：${text.length > 40 ? text.slice(0, 40) + '…' : text}`) }
   catch { toast(`复制失败，请手动选中${label}复制`, 'error') }
 }
-// 字段帮助：? 图标点开说明+示例，内容来自后端 /api/tools/field-guide 单一数据源
-const FieldHelp = defineComponent({
-  props: { entry: { type: Object, default: null } },
-  setup(props) {
-    const open = ref(false)
-    return () => {
-      if (!props.entry) return null
-      const e: AnyObj = props.entry
-      return h('span', { class: 'fieldhelp' }, [
-        h('button', { class: 'helpbtn', type: 'button', title: '填写说明',
-          onClick: (ev: Event) => { ev.preventDefault(); open.value = !open.value } }, '?'),
-        open.value ? h('span', { class: 'helpbox' }, [
-          h('b', e.title),
-          e.status ? h('span', { class: 'tag warn', style: 'margin-left:6px' }, e.status) : null,
-          h('span', { class: 'helpdesc' }, e.description),
-          e.example ? h('code', { class: 'helpex mono' }, e.example) : null,
-          e.example ? h('button', { class: 'chip', type: 'button',
-            onClick: (ev: Event) => { ev.preventDefault(); copyText(e.example) } }, '复制示例') : null,
-        ]) : null,
-      ])
-    }
-  },
-})
-
 // 模块/场景搜索输入框：输入时搜索已有名称，点击选择；输入新名称即新建。界面只留输入框和结果列表。
 const ComboBox = defineComponent({
   props: { modelValue: { type: String, default: '' }, options: { type: Array, default: () => [] },
@@ -606,8 +582,8 @@ async function loadAll() {
   ;[dash.value, apiCases.value, uiCases.value, envs.value, runs.value, notify.value,
     fieldGuide.value, suites.value, schedules.value, variables.value,
     latestExtracted.value, mockRules.value, opLogs.value, redisCfg.value, codeTools.value, codeKinds.value] = await Promise.all([
-    api(`/api/dashboard${pid}`), api(`/api/cases/api${pid}`), api(`/api/cases/ui${pid}`),
-    api(`/api/environments${pid}`), api(`/api/runs${pid}`),
+    api(`/api/dashboard${pid}${pid ? '&' : '?'}env_name=${encodeURIComponent(envName.value)}`), api(`/api/cases/api${pid}`), api(`/api/cases/ui${pid}`),
+    api(`/api/environments${pid}`), api(`/api/runs${pid}${pid ? '&' : '?'}env_name=${encodeURIComponent(envName.value)}`),
     api('/api/tools/notify-config'), api('/api/tools/field-guide'),
     api(`/api/suites${pid}`), api(`/api/schedules${pid}`), api(`/api/variables${pid}`),
     api(`/api/variables/latest-extracted${pid}`), api(`/api/mock-rules${pid}`),
@@ -636,11 +612,11 @@ async function loadAll() {
 async function refreshParts(parts: string[]) {
   const pid = currentProjectId.value ? `?project_id=${currentProjectId.value}` : ''
   const jobs: AnyObj = {
-    dash: async () => { dash.value = await api(`/api/dashboard${pid}`) },
+    dash: async () => { dash.value = await api(`/api/dashboard${pid}${pid ? '&' : '?'}env_name=${encodeURIComponent(envName.value)}`) },
     api: async () => { apiCases.value = await api(`/api/cases/api${pid}`); selectedApi.value = [] },
     ui: async () => { uiCases.value = await api(`/api/cases/ui${pid}`); selectedUi.value = [] },
     env: async () => { envs.value = await api(`/api/environments${pid}`) },
-    runs: async () => { runs.value = await api(`/api/runs${pid}`) },
+    runs: async () => { runs.value = await api(`/api/runs${pid}${pid ? '&' : '?'}env_name=${encodeURIComponent(envName.value)}`) },
     notify: async () => { notify.value = await api('/api/tools/notify-config') },
     suites: async () => { suites.value = await api(`/api/suites${pid}`) },
     schedules: async () => { schedules.value = await api(`/api/schedules${pid}`) },
@@ -1579,9 +1555,9 @@ const byOptions = (cur: any) => pickOptions(BY_OPTIONS, cur)
 const kwPickOptions = (cur: any) => pickOptions(kwOptions.value, cur)
 const methodPickOptions = (cur: any) => pickOptions(METHODS, cur)
 const ASSERT_TIPS: AnyObj = {
-  assert_url: '期望 URL 包含的文字填输入数据 data，不用定位。例 data: /warehouse/list',
-  assert_title: '期望标题包含的文字填输入数据 data，不用定位。例 data: 仓库管理',
-  assert_text: '定位方式/定位值指到要检查的元素，期望包含的文字填输入数据 data。例 data: 新增成功',
+  assert_url: '期望 URL 包含的文字填输入数据 data，不用定位。',
+  assert_title: '期望标题包含的文字填输入数据 data，不用定位。',
+  assert_text: '定位方式/定位值指到要检查的元素，期望包含的文字填输入数据 data。',
   assert_alert_text: '期望弹窗包含的文字填输入数据 data，不用定位。',
   assert_element_exist: '定位方式/定位值指到期望存在的元素，输入数据 data 不用填。',
 }
@@ -1590,7 +1566,7 @@ const FIELD_TIPS: AnyObj = {
   api: {
     order: ['填数字，越小越先执行。', ''],
     method: ['下拉选择：get / post / put / patch / delete / head / options / trace / connect。', ''],
-    path: ['与环境 base_url 拼接；可用 {{变量名}} 引用前面提取的变量。', '/auth/login'],
+    path: ['与环境 base_url 拼接；可用 {{变量名}} 引用前面提取的变量。', ''],
     headers: ['字典写法。', '{"Content-Type": "application/json"}'],
     params: ['字典写法，拼到网址后面。', '{"pageIndex":1,"pageSize":20,"available":"true"}'],
     data: ['字典写法，表单发送；与 json参数 按接口要求二选一。', '{"password":"your-password","username":"your-username"}'],
@@ -1605,7 +1581,7 @@ const FIELD_TIPS: AnyObj = {
     keyword: ['34 个内置关键字，下拉选择。断言类 5 个：assert_url / assert_title / assert_text / assert_alert_text / assert_element_exist，期望值填输入数据 data；其余为操作/业务类。一览见「数据 → UI 关键字」。', ''],
     by: ['共 8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text。', ''],
     value: ['按定位方式填；可用 {{变量名}}。', "//span[text()='仓库库区']"],
-    data: ['输入/断言/提取时填；多值逗号分开，可用 {{变量名}}。', 'your-username,your-password'],
+    data: ['输入/断言/提取时填；多值逗号分开，可用 {{变量名}}。', ''],
     index: ['定位到一组时取第几个，从 0 开始；单个留空。', ''],
   },
 }
@@ -4547,8 +4523,16 @@ const pagedApi = computed(() => paged(filteredApi.value, apiPage.value))
 const pagedUi = computed(() => paged(filteredUi.value, uiPage.value))
 const pagedKeywords = computed(() => paged(filteredKeywords.value, kwPage.value))
 const reportKind = ref('all')  // 报告列表：全部/接口/UI 分开看
-const filteredRuns = computed(() => reportKind.value === 'all' ? runs.value
-  : runs.value.filter((r: AnyObj) => r.kind === reportKind.value))
++const filteredRuns = computed(() => runs.value.filter((r: AnyObj) =>
+  r.env_name === envName.value &&
+  (reportKind.value === 'all' || r.kind === reportKind.value )))
+// 切环境立即更新工作台与报告数据（最近执行/通过率/趋势/报告列表按当前环境）
+watch(envName, async (v, old) => {
+  if (!v || v === old || !currentProjectId.value) return
+  runPage.value = 1
+  if (currentRun.value && currentRun.value.env_name !== v) currentRun.value = null
+  await refreshParts(['dash', 'runs']).catch(() => {})
+})
 const pagedRuns = computed(() => paged(filteredRuns.value, runPage.value))
 const pagedLogs = computed(() => paged(opLogs.value, logPage.value))
 watch([query, featureFilter], () => { apiPage.value = 1 })
@@ -5411,6 +5395,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'run'">
       <div class="top"><h1>测试报告</h1><span class="sp"></span>
+        <DropDown v-model="envName" :options="envOptions" placeholder="选择环境" />
         <button class="btn" :disabled="!canWrite || runBusyHere('api')"
           :title="!canWrite ? '仅查看账号不能执行' : runBusyHere('api') ? envName + ' 环境接口用例正在执行中' : '在当前环境执行接口用例'"
           @click="runApi()"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="runBusyHere('api') ? ICONS.clock : ICONS.play" /></svg>{{ runBusyHere('api') ? '执行中' : '执行接口用例' }}</button>
@@ -6347,39 +6332,6 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.code" /></svg>自定义工具函数</button>
         <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.db" /></svg>Redis</button>
         <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path :d="ICONS.download" /></svg>模板下载</button>
-      </div>
-      <div class="card c2card" v-if="false">
-        <div class="c2group">工具配置<span class="c2line"></span></div>
-        <div class="c2item">
-          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.bell" /></svg></div>
-          <div class="c2grow"><span class="c2name">通知 · 钉钉/企微/邮件</span>
-            <div class="c2meta">webhook 脱敏 · 执行完自动发送</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolTab === 'notify' ? '' : 'notify'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
-        <div class="c2item">
-          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.cube" /></svg></div>
-          <div class="c2grow"><span class="c2name">Mock 规则</span>
-            <div class="c2meta">内置 /mock/{path} · 规则增删改（{{ mockRules.length }} 条）</div></div>
-          <button class="c2icon edit" title="编辑" @click="page = 'mock'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="page = 'mock'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
-        <div class="c2item">
-          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.bolt" /></svg></div>
-          <div class="c2grow"><span class="c2name">Redis 工具</span>
-            <div class="c2meta">连接配置 · 测试连接 · key 查看</div></div>
-          <button class="c2icon edit" title="编辑" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.edit" /></svg></button>
-          <button class="c2icon chev" @click="toolOpen = toolTab === 'redis' ? '' : 'redis'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
-        <div class="c2item">
-          <div class="c2tile"><svg viewBox="0 0 24 24"><path :d="ICONS.code" /></svg></div>
-          <div class="c2grow"><span class="c2name">UI 关键字 · {{ keywords.length }}</span>
-            <div class="c2meta">操作/断言/业务分组 · Excel 模板下载</div></div>
-          <button class="c2icon chev" @click="toolOpen = toolTab === 'templates' ? '' : 'keywords'">
-            <svg viewBox="0 0 24 24"><path :d="ICONS.chev" /></svg></button></div>
       </div>
       <div class="card" v-if="notify && toolTab === 'notify'"><div class="sect">通知管理（执行完成后自动发送汇总）</div>
         <p class="mut" style="margin-bottom:12px">执行完把结果发到群里或邮箱。机器人地址（webhook）就是群机器人给的一串网址，平台往这个网址发消息，群里就能收到。密钥只存平台配置，接口返回脱敏（****** 表示不修改，清空表示删除）；发送失败会记录在执行详情的通知记录里。飞书暂无入口，不要把飞书地址填到钉钉/企微里。</p>

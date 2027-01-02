@@ -892,6 +892,9 @@ def dashboard(request):
     if denied:
         return denied
     runs_qs = in_project_qs(Run, p)
+    env_name = request.GET.get("env_name", "")
+    if env_name:
+        runs_qs = runs_qs.filter(env_name=env_name)
     runs = list(runs_qs.order_by("-id")[:7])
     slow = (RunResult.objects.filter(run__in=runs_qs, duration_ms__gt=0)
             .order_by("-duration_ms")[:10])
@@ -2688,9 +2691,11 @@ def runs_view(request):
                                     level=1)
         if denied:
             return denied
-        return JsonResponse([run_out(r) for r in
-                             in_project_qs(Run, p).order_by("-id")[:50]],
-                            safe=False)
+        qs = in_project_qs(Run, p).order_by("-id")
+        env_name = request.GET.get("env_name", "")
+        if env_name:
+            qs = qs.filter(env_name=env_name)
+        return JsonResponse([run_out(r) for r in qs[:50]], safe=False)
     if request.method == "POST":
         data = body_of(request)
         kind = data.get("kind") or "api"
@@ -2756,8 +2761,11 @@ def reports_view(request):
     if kind and kind not in ("api", "ui"):
         return err("kind 只能是 api/ui", 422)
     qs = in_project_qs(Run, p).order_by("-id")
+    env_name = request.GET.get("env_name", "")
+    if env_name:
+        qs = qs.filter(env_name=env_name)
     if kind:
-        qs = qs.filter(kind=kind)
++        qs = qs.filter(kind=kind)
     return JsonResponse([report_summary(r) for r in qs[:100]], safe=False)
 
 
