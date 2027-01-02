@@ -419,13 +419,13 @@ def _case_warnings(project_id, kind, fields, steps=None, exclude_id=None):
         if name not in tools:
             warnings.append({
                 "type": "undefined_function", "name": name, "field": "variables",
-                "message": f"函数 {name} 未定义：Python 代码里没有这个函数，"
-                           "运行时会失败，请先到工具 → Python 代码里新建或改引用"})
+                "message": f"函数 {name} 未定义：自定义工具函数里没有这个函数，"
+                           "运行时会失败，请先到工具 → 自定义工具函数里新建或改引用"})
         elif not tools[name]:
             warnings.append({
                 "type": "disabled_function", "name": name, "field": "variables",
                 "message": f"函数 {name} 已停用：引用它的用例运行时会失败，"
-                           "请到工具 → Python 代码里启用或改引用"})
+                           "请到工具 → 自定义工具函数里启用或改引用"})
     title = str(fields.get("title") or "").strip()
     if title:
         model = ApiCase if kind == "api" else UiCase
@@ -3628,7 +3628,7 @@ def _validate_mock_rule(data):
 
 
 
-# --- Python 代码管理 ---------------------------------------------------------
+# --- 自定义工具函数 ---------------------------------------------------------
 # 范围开放：例如接口工具函数/UI 关键字实现/断言提取扩展/数据预处理/加密解密等，
 # 包括但不限于这些；类型是自由文本，可自定义。UI 关键字实现类代码目前只作
 # 参数引用与试运行，不替换 UI 执行引擎内置关键字实现（界面明说此边界）。
@@ -3696,7 +3696,7 @@ def _code_tool_vars(project_id):
             out[t.name] = make_callable(t)
         else:
             def _disabled(*a, _n=t.name, **k):
-                raise ValueError(f"代码工具 {_n} 已停用：到工具 → Python 代码里启用后再执行，或改用例引用")
+                raise ValueError(f"自定义工具函数 {_n} 已停用：到工具 → 自定义工具函数里启用后再执行，或改用例引用")
             out[t.name] = _disabled
     return out
 

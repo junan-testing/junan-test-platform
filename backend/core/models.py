@@ -440,7 +440,7 @@ class CaseIdCounter(models.Model):
 
 
 class CodeTool(models.Model):
-    """Python 代码工具：例如接口工具/UI关键字实现/断言扩展/预处理/加密等，包括但不限于这些。用例 {{ name(args) }} 引用。"""
+    """自定义工具函数：例如接口工具/UI关键字实现/断言扩展/预处理/加密等，包括但不限于这些。用例 {{ name(args) }} 引用。"""
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name="code_tools")
     name = models.CharField(max_length=80)  # 函数名，项目内唯一
     description = models.CharField(max_length=500, default="", blank=True)

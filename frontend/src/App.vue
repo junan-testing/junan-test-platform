@@ -1071,7 +1071,7 @@ async function deleteVariable(v: AnyObj) {
   })
 }
 
-// Python 代码管理：类型可自定义，示例只是示例
+// 自定义工具函数：类型可自定义，示例只是示例
 const codeEdit = ref<AnyObj | null>(null)
 const codeKindFilter = ref('')
 const newKindName = ref('')
@@ -1293,7 +1293,7 @@ const LOG_ENTITY: AnyObj = { api_case: '接口用例', ui_case: 'UI 用例', env
   suite: '套件', schedule: '定时', variable: '变量', keyword: '关键字',
   assertion_method: '断言方式', assertion_template: '检查点组合（断言组合）',
   case_template: '用例模板', mock_rule: 'Mock 规则', project: '项目',
-  project_member: '成员', datasource: '数据源', code_tool: 'Python 代码',
+  project_member: '成员', datasource: '数据源', code_tool: '自定义工具函数',
   user: '用户', notify: '通知', redis: 'Redis', backup: '备份' }
 const LOG_ACTION: AnyObj = { create: '新建', update: '修改', delete: '删除', copy: '复制',
   import: '导入', sheet_update: '表格修改', reorder: '排序', schedule: '定时触发' }
@@ -4587,8 +4587,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="btn" :disabled="!canWrite || isBusy('runApi')"
           :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
           @click="runApi()">▶ 接口全部执行</button>
+        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
+          :title="canWrite ? '在本地平台服务上用本机 Chrome 真实执行' : '仅查看账号不能执行'"
+          @click="runUi()">▶ UI 全部执行</button>
         <button class="chip" v-if="!showGuide" @click="showGuide = true">新手引导</button>
-        <div class="sub">接口 {{ dash.api_cases ?? apiCases.length }} 条 · UI {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 定时 {{ dash.schedules ?? schedules.length }} 个（启用 {{ dash.schedules_enabled ?? schedules.filter(x => x.enabled).length }}）· 关键字 {{ dash.keywords ?? keywordTotal }} 个 · Python 函数 {{ dash.code_tools ?? codeTools.length }} 个 · Mock {{ dash.mock_rules ?? mockRules.length }} 条 · 检查点组合 {{ dash.assertion_templates ?? assertionTemplates.length }} 个 · 用例模板 {{ dash.case_templates ?? caseTemplates.length }} 个 · 数字读工作台统计，与各列表同源</div>
+        <div class="sub">接口 {{ dash.api_cases ?? apiCases.length }} 条 · UI {{ dash.ui_cases ?? uiCases.length }} 条（{{ dash.ui_steps ?? uiCases.reduce((n: number, c: AnyObj) => n + (c.steps?.length || 0), 0) }} 步）· 套件 {{ dash.suites ?? suites.length }} 个 · 定时 {{ dash.schedules ?? schedules.length }} 个（启用 {{ dash.schedules_enabled ?? schedules.filter(x => x.enabled).length }}）· 关键字 {{ dash.keywords ?? keywordTotal }} 个 · 自定义工具函数 {{ dash.code_tools ?? codeTools.length }} 个 · Mock {{ dash.mock_rules ?? mockRules.length }} 条 · 检查点组合 {{ dash.assertion_templates ?? assertionTemplates.length }} 个 · 用例模板 {{ dash.case_templates ?? caseTemplates.length }} 个 · 数字读工作台统计，与各列表同源</div>
       </div>
       <div class="card guidecard" v-if="showGuide">
         <div class="sect">新手三步 <button class="chip" style="float:right" @click="hideGuide">知道了，收起</button></div>
@@ -5276,6 +5279,9 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <button class="btn" :disabled="!canWrite || isBusy('runApi')"
           :title="canWrite ? '在本地平台服务上发真实请求执行' : '仅查看账号不能执行'"
           @click="runApi()">▶ 接口全部执行</button>
+        <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
+          :title="canWrite ? '在本地平台服务上用本机 Chrome 真实执行' : '仅查看账号不能执行'"
+          @click="runUi()">▶ UI 全部执行</button>
         <div class="sub">这里只显示本地真实执行生成的报告，没有示例报告；还没跑过时列表为空。接口/UI 分开看，点开看通过率、明细、断言、失败原因、截图与耗时。</div></div>
       <div style="display:flex;gap:8px;margin-bottom:12px">
         <button class="chip" :class="{ on: reportKind === 'all' }" @click="reportKind = 'all'; runPage = 1">全部报告</button>
@@ -6108,7 +6114,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         <div class="sub">当前项目内用例/环境/套件等增删改记录（含操作人），最近 100 条。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: !logFilter }" @click="logFilter = ''; loadLogs()">全部</button>
-        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['keyword','关键字'],['assertion_method','断言方式'],['assertion_template','检查点组合（断言组合）'],['case_template','用例模板'],['mock_rule','Mock'],['project','项目'],['project_member','成员'],['datasource','数据源'],['code_tool','Python 代码'],['user','用户']]"
+        <button class="chip" v-for="t in [['api_case','接口用例'],['ui_case','UI用例'],['environment','环境'],['suite','套件'],['schedule','定时'],['variable','变量'],['keyword','关键字'],['assertion_method','断言方式'],['assertion_template','检查点组合（断言组合）'],['case_template','用例模板'],['mock_rule','Mock'],['project','项目'],['project_member','成员'],['datasource','数据源'],['code_tool','自定义工具函数'],['user','用户']]"
           :key="t[0]" :class="{ on: logFilter === t[0] }"
           @click="logFilter = t[0]; loadLogs()">{{ t[1] }}</button></div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
@@ -6220,11 +6226,11 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
     <section v-if="page === 'tools'">
       <div class="top"><h1>工具</h1>
-        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / Python 代码 / Redis / 模板下载。</div></div>
+        <div class="sub">按分类分页，一页只干一件事：通知 / Mock / 自定义工具函数 / Redis / 模板下载。</div></div>
       <div class="toolbar">
         <button class="chip" :class="{ on: toolTab === 'notify' }" @click="toolTab = 'notify'">通知</button>
         <button class="chip" :class="{ on: toolTab === 'mock' }" @click="page = 'mock'">Mock</button>
-        <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'">Python 代码</button>
+        <button class="chip" :class="{ on: toolTab === 'code' }" @click="toolTab = 'code'">自定义工具函数</button>
         <button class="chip" :class="{ on: toolTab === 'redis' }" @click="toolTab = 'redis'">Redis</button>
         <button class="chip" :class="{ on: toolTab === 'templates' }" @click="toolTab = 'templates'">模板下载</button>
       </div>
@@ -6312,15 +6318,15 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
       
 
-      <div class="card" v-if="toolTab === 'code'"><div class="sect">Python 代码管理（类型可自定义）</div>
-        <p class="mut" style="margin-bottom:10px">需要用代码扩展的地方都放一处管，例如接口工具函数、UI 关键字实现、断言/提取扩展、数据预处理、加密解密等，包括但不限于这些。像框架里写函数一样，写好后用例里直接引用，如参数里写 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动算好填进去。通知、Mock、数据库/缓存连接、报告等已在各自页面选填配置，不用写代码，不放这里。</p>
-        <p class="mut" style="margin-bottom:10px">边界说明：平台内置 UI 关键字已全部在平台代码里实现（清单见「数据 - UI 关键字」一览表），不用在这里补；这里的代码能在 UI 步骤参数里引用、也能试运行，但不会替换内置关键字实现。</p>
+      <div class="card" v-if="toolTab === 'code'"><div class="sect">自定义工具函数（类型可自定义）</div>
+        <p class="mut" style="margin-bottom:10px">在这里用 Python 写自定义工具函数，统一放一处管，例如接口工具函数、UI 关键字实现、断言/提取扩展、数据预处理、加密解密等，包括但不限于这些。像框架里写函数一样，写好后用例里直接引用，如参数里写 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动算好填进去。通知、Mock、数据库/缓存连接、报告等已在各自页面选填配置，不用写代码，不放这里。</p>
+        <p class="mut" style="margin-bottom:10px">边界说明：平台内置 UI 关键字已全部在平台代码里实现（清单见「数据 - UI 关键字」一览表），不用在这里补；这里的工具函数能在 UI 步骤参数里引用、也能试运行，但不会替换内置关键字实现。</p>
         <div class="toolbar">
-          <button class="btn" :disabled="!canWrite" @click="newCodeTool()">＋ 新增代码</button>
+          <button class="btn" :disabled="!canWrite" @click="newCodeTool()">＋ 新增工具函数</button>
           <span class="mut">从示例开始：</span>
           <button v-for="tpl in CODE_TEMPLATES" :key="tpl.label" class="chip" :disabled="!canWrite" @click="newCodeTool(tpl)">{{ tpl.label }}</button>
         </div>
-        <p class="mut">上面只是预置示例，类型不限于这几个——可以自己新增、改名、删除类型，以后有别的代码也能自成一类。编辑时直接输入一个新类型名保存，就会新建这个类型。</p>
+        <p class="mut">上面只是预置示例，类型不限于这几个——可以自己新增、改名、删除类型，以后有别的工具函数也能自成一类。编辑时直接输入一个新类型名保存，就会新建这个类型。</p>
         <div class="toolbar" style="margin-top:10px">
           <span class="mut">按类型看：</span>
           <button class="chip" :class="{ on: !codeKindFilter }" @click="codeKindFilter = ''">全部 {{ codeTools.length }}</button>
@@ -6347,7 +6353,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
               <button class="chip" @click="editCodeTool(t)">{{ canWrite ? '编辑' : '查看' }}</button>
               <button class="chip" :disabled="!canWrite" @click="deleteCodeTool(t)">删除</button></td></tr>
         </table></div>
-        <div class="empty" v-if="!filteredCodeTools.length">还没有这类代码，点「＋ 新增代码」或从上面的示例开始</div>
+        <div class="empty" v-if="!filteredCodeTools.length">还没有这类工具函数，点「＋ 新增工具函数」或从上面的示例开始</div>
         <div class="toolbar" style="margin-top:12px">
           <span class="mut">类型管理：</span>
           <span v-for="k in codeKinds" :key="'m'+k.name" class="tag" style="padding:5px 10px">{{ k.name }}（{{ k.count }}）
@@ -6362,7 +6368,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
         </div>
         <p class="help">删除类型前会提示有几个代码在用它，删除后代码归入「未分类」，不会删代码；改名后代码自动跟着变。停用后引用它的用例执行会明确报错，不会静默跳过。仅编辑者以上可新增/修改/试运行，仅查看只能看列表。</p>
         <div v-if="codeEdit" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px">
-          <div class="sect">{{ codeEdit.id ? '编辑 ' + codeEdit.name : '新增代码' }}</div>
+          <div class="sect">{{ codeEdit.id ? '编辑 ' + codeEdit.name : '新增工具函数' }}</div>
           <div class="form">
             <div class="field"><label>函数名（用例里引用的名字）</label>
               <input class="mono" v-model="codeEdit.name" :disabled="!canWrite" placeholder="如 md5_sign">
@@ -6381,7 +6387,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
                   :aria-label="codeEdit.enabled ? '停用' : '启用'" @click="toggleCodeEdit"></button>
                 <span :class="codeEdit.enabled ? 'on-t' : 'off-t'">{{ codeEdit.enabled ? '已启用' : '已停用' }}</span>
                 <span class="mut">{{ codeEdit.id ? '点开关立即保存，列表里也能直接拨' : '保存后生效' }}</span></div></div>
-            <div class="field full"><label>Python 代码</label>
+            <div class="field full"><label>函数代码（Python）</label>
               <div class="codeeditor">
                 <pre class="codelines">{{ codeEdit.code.split('\n').map((_: any, i: number) => i + 1).join('\n') }}</pre>
                 <textarea class="mono" v-model="codeEdit.code" :disabled="!canWrite" spellcheck="false"
@@ -6440,7 +6446,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       <div class="top"><h1>UI 关键字</h1><span class="sp"></span>
         <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
         <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
-        <div class="sub">平台内置 {{ builtinKeywords.length }} 个 UI 关键字全部在平台代码里实现（不用去 Python 代码页补），一览表与执行引擎同源；下面可增删改查的是本项目关键字行与自定义组合，删除/改名前查引用并提示影响用例。</div></div>
+        <div class="sub">平台内置 {{ builtinKeywords.length }} 个 UI 关键字全部在平台代码里实现（不用去自定义工具函数页补），一览表与执行引擎同源；下面可增删改查的是本项目关键字行与自定义组合，删除/改名前查引用并提示影响用例。</div></div>
       <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('kw')">×</button></span>
         <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
         <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"

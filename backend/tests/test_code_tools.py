@@ -1,4 +1,4 @@
-"""Python 代码工具：校验拦截/沙箱执行/权限/用例引用。"""
+"""自定义工具函数：校验拦截/沙箱执行/权限/用例引用。"""
 from app.code_tools import run_code_tool, validate_code
 from core.models import CodeTool
 
