@@ -33,12 +33,14 @@ const message = ref('')
 // 操作优化：toast 反馈 + 写操作防重复点击
 const toasts = ref<AnyObj[]>([])
 let toastSeq = 0
-function toast(text: string, kind = '') {
+function toast(text: string, kind = '', opts: AnyObj = {}) {
   if (!text) return
   const bad = kind === 'error' || (kind !== 'warn' && /失败|错误|失效|⚠|不可|拒绝|异常/.test(text))
   const id = ++toastSeq
-  toasts.value.push({ id, text, kind: bad ? 'error' : kind === 'warn' ? 'warn' : 'ok' })
-  setTimeout(() => { toasts.value = toasts.value.filter(t => t.id !== id) }, bad || kind === 'warn' ? 8000 : 3500)
+  toasts.value.push({ id, text, kind: bad ? 'error' : kind === 'warn' ? 'warn' : 'ok',
+    actionLabel: opts.actionLabel || '', onAction: opts.onAction || null })
+  setTimeout(() => { toasts.value = toasts.value.filter(t => t.id !== id) },
+    opts.ms || (bad || kind === 'warn' ? 8000 : 3500))
 }
 watch(message, v => { if (v) { toast(v); nextTick(() => { message.value = '' }) } })
 // 统一确认弹窗（替代浏览器原生 confirm，与提示卡同一套白卡样式）
@@ -194,7 +196,7 @@ async function cancelEdit(kind: string, obj: any, close: () => void) {
   close()
 }
 function anyEditDirty(): boolean {
-  return editDirty('api', editingApi.value && { f: editingApi.value, e: easy.value }) ||
+  return editDirty('api', editingApi.value) ||
     editDirty('ui', editingUi.value) || editDirty('suite', suiteEdit.value) ||
     editDirty('variable', variableEdit.value) || editDirty('code', codeEdit.value) ||
     editDirty('mock', mockEdit.value) || editDirty('env', envEdit.value) ||
@@ -614,7 +616,7 @@ async function loadAll() {
     api(`/api/case-templates${pid}`), api(`/api/assertion-methods${pid}`)])
   assertionMethods.value = am.methods || []
   keywordGroups.value = kw.groups; keywordTotal.value = kw.total
-  keywords.value = kw.keywords || []
+  keywords.value = kw.keywords || []; builtinKeywords.value = kw.builtin_keywords || []
   assertionTemplates.value = at; caseTemplates.value = ct
   if (envs.value.length && !envs.value.find(e => e.name === envName.value)) {
     envName.value = envs.value[0].name
@@ -645,7 +647,7 @@ async function refreshParts(parts: string[]) {
     logs: async () => { opLogs.value = await api(`/api/operation-logs${pid}`) },
     redis: async () => { redisCfg.value = await api('/api/tools/redis-config') },
     keywords: async () => { const kw = await api(`/api/keywords${pid}`);
-      keywordGroups.value = kw.groups; keywordTotal.value = kw.total; keywords.value = kw.keywords || [] },
+      keywordGroups.value = kw.groups; keywordTotal.value = kw.total; keywords.value = kw.keywords || []; builtinKeywords.value = kw.builtin_keywords || [] },
     templates: async () => { assertionTemplates.value = await api(`/api/assertion-templates${pid}`);
       caseTemplates.value = await api(`/api/case-templates${pid}`);
       assertionMethods.value = (await api(`/api/assertion-methods${pid}`)).methods || [] },
@@ -741,22 +743,16 @@ function suitesReferencing(kind: string, c: AnyObj): string[] {
     (su.stories || []).includes(c.fields.story)).map((su: AnyObj) => su.name)
 }
 async function deleteCase(kind: string, c: AnyObj) {
-  await refreshParts(['suites']).catch(() => {})
-  const refs = suitesReferencing(kind, c)
-  const warn = refs.length
-    ? `\n⚠ 它被 ${refs.length} 个套件引用：${refs.join('、')}。后端会再确认一次，确认删除后自动从套件清理引用。`
-    : '\n没有套件引用它。'
-  if (!await askConfirm(`删除用例「${c.case_uid} ${c.fields.title || ''}」？${warn}\n删除后不可恢复，编号不复用。`)) return
-  await guard(async () => {
-    await withConfirmRetry(confirm => api(`/api/cases/${kind}/${c.id}`,
-      confirm ? { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: true }) } : { method: 'DELETE' }))
-    await refreshCurrent(); message.value = `已删除用例「${c.case_uid} ${c.fields.title || ''}」`
-  })
+  await scheduleDelete(kind, [c])
 }
 async function batchCases(kind: string, action: string) {
   const ids = kind === 'api' ? selectedApi.value : selectedUi.value
   if (!ids.length) return
+  if (action === 'delete') {
+    const pool = kind === 'api' ? apiCases.value : uiCases.value
+    await scheduleDelete(kind, pool.filter(c => ids.includes(c.id)))
+    return
+  }
   if (action === 'delete') {
     const pool = kind === 'api' ? apiCases.value : uiCases.value
     const names = pool.filter(c => ids.includes(c.id))
@@ -1500,116 +1496,909 @@ onMounted(initAuth)
 
 const features = computed(() => [...new Set(apiCases.value.map(c => c.fields.feature).filter(Boolean))])
 const sheets = computed(() => [...new Set(uiCases.value.map(c => c.sheet))])
+// --- Excel 对齐框架（原型 excel-align-mockup，Leo 多轮确认）---------------------
+// 22/12 列全列横滑、原值直编、Excel 快捷键、分页缓存、花括号/SQL 分色美化。
+const API_COLS: any[][] = [
+  ['id', '编号'], ['feature', '模块'], ['story', '场景'], ['order', '执行顺序', 1],
+  ['title', '标题'], ['method', '请求方式', 1], ['path', '路径', 1],
+  ['headers', '请求头', 1], ['params', 'url参数', 1], ['data', 'data参数', 1],
+  ['json', 'json参数', 1], ['files', '文件参数', 1], ['check', '校验字段', 1],
+  ['expected', '预期结果'], ['sql_check', '数据库校验内容', 1],
+  ['sql_expected', '数据库预期结果', 1], ['jsonExData', 'json提取', 1],
+  ['sqlExData', 'sql提取', 1], ['reExData', '正则提取', 1],
+  ['reruns', '重试次数', 1], ['is_mock', '是否是mock接口'], ['is_true', '是否执行']]
+const UI_COLS: any[][] = [
+  ['id', '编号'], ['feature', '模块'], ['story', '场景'], ['title', '标题'],
+  ['step_num', '步骤序号'], ['step_name', '步骤名称'], ['keyword', '关键动作', 1],
+  ['by', '定位方式', 1], ['value', '定位值', 1], ['data', '输入数据', 1],
+  ['index', '组元素索引', 1], ['is_true', '是否执行']]
+const SHEET_COLS: AnyObj = { api: API_COLS, ui: UI_COLS }
+const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace', 'connect']
+const KW_FALLBACK = ['open', 'click', 'input', 'clear', 'wait', 'shot', 'refresh', 'forward',
+  'back', 'switch_to_window', 'select_by_text', 'select_by_value', 'accept_alert',
+  'dismiss_alert', 'scroll_to', 'execute_js', 'double_click', 'right_click',
+  'move_to_element', 'drag_and_drop', 'enter', 'upload', 'switch_to_frame',
+  'switch_to_default_content', 'find', 'locate', 'assert_url', 'assert_title',
+  'assert_text', 'assert_alert_text', 'assert_element_exist', 'login',
+  'get_attribute', 'extract_text']
+const kwOptions = computed(() => {
+  const names = (builtinKeywords.value || []).map((k: AnyObj) => k.name).filter(Boolean)
+  return names.length ? names : KW_FALLBACK
+})
+const ASSERT_TIPS: AnyObj = {
+  assert_url: '期望 URL 包含的文字填输入数据 data，不用定位。例 data: /warehouse/list',
+  assert_title: '期望标题包含的文字填输入数据 data，不用定位。例 data: 仓库管理',
+  assert_text: '定位方式/定位值指到要检查的元素，期望包含的文字填输入数据 data。例 data: 新增成功',
+  assert_alert_text: '期望弹窗包含的文字填输入数据 data，不用定位。',
+  assert_element_exist: '定位方式/定位值指到期望存在的元素，输入数据 data 不用填。',
+}
+// 表头 ? 与表单 ? 同套说明（复杂列才有，简单字段不加）
+const FIELD_TIPS: AnyObj = {
+  api: {
+    order: ['填数字，越小越先执行。', ''],
+    method: ['下拉选择：get / post / put / patch / delete / head / options / trace / connect。', ''],
+    path: ['与环境 base_url 拼接；可用 {{变量名}} 引用前面提取的变量。', '/auth/login'],
+    headers: ['字典写法。', '{"Content-Type": "application/json"}'],
+    params: ['字典写法，拼到网址后面。', '{"pageIndex":1,"pageSize":20,"available":"true"}'],
+    data: ['字典写法，表单发送；与 json参数 按接口要求二选一。', '{"password":"your-password","username":"your-username"}'],
+    json: ['字典写法，JSON 发送；与 data参数 按接口要求二选一。', '{"name": "测试仓库"}'],
+    files: ['字典写法，值填文件路径。', '{"file": "data/a.xlsx"}'],
+    jsonExData: ['{"变量名":"响应字段"}，后面用 {{变量名}} 引用。', '{"token":"token"}'],
+    sqlExData: ['从数据库查出存为变量。', '{"变量名":"select ..."}'],
+    reExData: ['从响应文本按正则提取。', '{"ck_id": "正则表达式"}'],
+    reruns: ['填非负整数，0 表示不重试。', ''],
+  },
+  ui: {
+    keyword: ['34 个内置关键字，下拉选或直接输入。断言类 5 个：assert_url / assert_title / assert_text / assert_alert_text / assert_element_exist，期望值填输入数据 data；其余为操作/业务类。一览见「数据 → UI 关键字」。', ''],
+    by: ['共 8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text。', ''],
+    value: ['按定位方式填；可用 {{变量名}}。', "//span[text()='仓库库区']"],
+    data: ['输入/断言/提取时填；多值逗号分开，可用 {{变量名}}。', 'your-username,your-password'],
+    index: ['定位到一组时取第几个，从 0 开始；单个留空。', ''],
+  },
+}
+const MULTI_ASSERTS: any[][] = [
+  ['状态码', '{"status_code": 200}'],
+  ['状态码+code码', '{"status_code": 200, "code": 200}'],
+  ['状态码+响应时间', '{"status_code": 200, "time": 100}'],
+  ['状态码+字符串', '{"status_code": 200, "str": ("小米", "success")}'],
+  ['状态码+类型', '{"status_code": 200, "type": ({"check_name": "available", "check_type": bool, "index": "all"},)}'],
+  ['综合', '{"status_code": 200,\n "code": 200,\n "time": 100,\n "str": ("小米", "success"),\n "type": ({"check_name": "available", "check_type": bool, "index": "all"},\n          {"check_name": "pageSize", "check_type": int, "index": 0})}'],
+]
+// --- 花括号美化 + 分色（移植原型纯函数，复制/粘贴/撤销取原文）---------------
+function escHtml(s: string) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+const SQL_KW: AnyObj = {}
+;('select from where and or not in is null like between exists join left right inner ' +
+  'outer full cross on group by order having limit offset insert into values update set ' +
+  'delete create table as distinct union all case when then else end asc desc')
+  .split(' ').forEach(w => { SQL_KW[w] = 1 })
+const SQL_FN: AnyObj = {}
+'count sum avg max min now coalesce ifnull'.split(' ').forEach(w => { SQL_FN[w] = 1 })
+function isSql(src: any) {
+  return /^\s*(select|insert|update|delete|with|replace)\b/i.test(String(src || ''))
+}
+function highlightSql(src: string): string {
+  let out = '', i = 0
+  const span = (cls: string, txt: string) => `<span class="${cls}">${escHtml(txt)}</span>`
+  while (i < src.length) {
+    const ch = src[i], rest = src.slice(i)
+    let mm: RegExpMatchArray | null
+    if (/\s/.test(ch)) {
+      let j = i; while (j < src.length && /\s/.test(src[j])) j++
+      out += escHtml(src.slice(i, j)); i = j; continue
+    }
+    if ((mm = rest.match(/^\{\{[^{}]*\}\}/))) { out += span('tok-kw', mm[0]); i += mm[0].length; continue }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let k = i + 1
+      while (k < src.length) {
+        if (src[k] === '\\') { k += 2; continue }
+        if (src[k] === ch) { if (src[k + 1] === ch) { k += 2; continue } k++; break }
+        k++
+      }
+      out += span(ch === '`' ? 'tok-id' : 'tok-str', src.slice(i, k)); i = k; continue
+    }
+    if ((mm = rest.match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/))) {
+      out += span('tok-num', mm[0]); i += mm[0].length; continue
+    }
+    if ((mm = rest.match(/^[A-Za-z_][A-Za-z0-9_$]*/))) {
+      const w = mm[0], lw = w.toLowerCase()
+      out += SQL_KW[lw] ? span('tok-sqlkw', w) : (SQL_FN[lw] ? span('tok-sqlfn', w) : escHtml(w))
+      i += w.length; continue
+    }
+    if ('=<>!+-*/%'.indexOf(ch) > -1) { out += span('tok-sqlop', ch); i++; continue }
+    out += span('tok-p', ch); i++
+  }
+  return out
+}
+function highlightCode(src: string): string {
+  src = String(src ?? '')
+  if (isSql(src)) return highlightSql(src)
+  const lab = src.match(/^(\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*)(?=(?:select|insert|update|delete|with|replace)\b)/i)
+  if (lab) return `<span class="tok-key">${escHtml(lab[1])}</span>` + highlightSql(src.slice(lab[1].length))
+  let out = '', i = 0, depth = 0, prev = ''
+  const span = (cls: string, txt: string) => `<span class="${cls}">${escHtml(txt)}</span>`
+  while (i < src.length) {
+    const ch = src[i]
+    if (/\s/.test(ch)) {
+      let j = i; while (j < src.length && /\s/.test(src[j])) j++
+      out += escHtml(src.slice(i, j)); i = j; continue
+    }
+    const strStart = (ch === '"' || ch === "'") ? i
+      : ((ch === 'r' || ch === 'R') && (src[i + 1] === '"' || src[i + 1] === "'") ? i : -1)
+    if (strStart > -1) {
+      const q = src[strStart === i && src[i] !== '"' && src[i] !== "'" ? i + 1 : i]
+      let k = (q === src[i] ? i : i + 1) + 1
+      while (k < src.length) {
+        if (src[k] === '\\') { k += 2; continue }
+        if (src[k] === q) { k++; break }
+        k++
+      }
+      const raw = src.slice(i, k)
+      let m = k; while (m < src.length && /\s/.test(src[m])) m++
+      const isKey = src[m] === ':' && (prev === '{' || prev === ',')
+      const qpos = raw.indexOf(q)
+      const inner = raw.slice(qpos + 1,
+        raw.length > qpos + 1 && raw[raw.length - 1] === q ? raw.length - 1 : raw.length)
+      if (!isKey && isSql(inner)) {
+        out += span('tok-str', raw.slice(0, qpos + 1)) + highlightSql(inner) +
+          (raw[raw.length - 1] === q ? span('tok-str', q) : '')
+      } else out += span(isKey ? 'tok-key' : 'tok-str', raw)
+      prev = 'str'; i = k; continue
+    }
+    const rest = src.slice(i)
+    let mm: RegExpMatchArray | null
+    if ((mm = rest.match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/))) {
+      out += span('tok-num', mm[0]); prev = 'num'; i += mm[0].length; continue
+    }
+    if ((mm = rest.match(/^[A-Za-z_][A-Za-z0-9_]*/))) {
+      const w = mm[0]
+      const cls = /^(True|False|None|true|false|null)$/.test(w) ? 'tok-kw'
+        : (/^(bool|int|str|float|list|dict|tuple)$/.test(w) ? 'tok-type' : 'tok-id')
+      out += span(cls, w); prev = 'id'; i += w.length; continue
+    }
+    if ('{[('.indexOf(ch) > -1) { out += span('tok-b' + (depth % 5), ch); depth++; prev = ch; i++; continue }
+    if ('}])'.indexOf(ch) > -1) {
+      depth = Math.max(0, depth - 1); out += span('tok-b' + (depth % 5), ch); prev = ch; i++; continue
+    }
+    out += span('tok-p', ch); prev = ch; i++
+  }
+  return out
+}
+function parseLiteral(src: string): AnyObj {
+  let i = 0
+  const ws = () => { while (i < src.length && /\s/.test(src[i])) i++ }
+  function parseString(): AnyObj {
+    const start = i
+    if (src[i] === 'r' || src[i] === 'R') i++
+    const q = src[i]
+    if (q !== '"' && q !== "'") throw 0
+    i++
+    while (i < src.length) {
+      if (src[i] === '\\') { i += 2; continue }
+      if (src[i] === q) { i++; return { t: 'atom', raw: src.slice(start, i) } }
+      i++
+    }
+    throw 0
+  }
+  function parseValue(): AnyObj {
+    ws()
+    const ch = src[i]
+    if (ch === '{' || ch === '[' || ch === '(') {
+      const open = ch, close = ch === '{' ? '}' : (ch === '[' ? ']' : ')')
+      i++; ws()
+      const items: any[] = []
+      let isDict = false, trailing = false
+      if (src[i] === close) {
+        i++; return { t: open === '{' ? 'dict' : 'seq', open, close, items, trailing: false }
+      }
+      for (;;) {
+        const first = parseValue(); ws()
+        if (open === '{' && src[i] === ':') {
+          isDict = true; i++; items.push([first, parseValue()])
+        } else items.push(first)
+        ws(); trailing = false
+        if (src[i] === ',') {
+          i++; ws(); trailing = true
+          if (src[i] === close) { i++; break }
+          continue
+        }
+        if (src[i] === close) { i++; break }
+        throw 0
+      }
+      return { t: isDict ? 'dict' : 'seq', open, close, items, trailing }
+    }
+    if (ch === '"' || ch === "'" ||
+        ((ch === 'r' || ch === 'R') && (src[i + 1] === '"' || src[i + 1] === "'"))) return parseString()
+    const m = src.slice(i).match(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|^[A-Za-z_][A-Za-z0-9_]*/)
+    if (!m) throw 0
+    i += m[0].length
+    return { t: 'atom', raw: m[0] }
+  }
+  const node = parseValue(); ws()
+  if (i !== src.length) throw 0
+  return node
+}
+function fmtNode(node: AnyObj, indent: number, compact: boolean): string {
+  if (node.t === 'atom') return node.raw
+  const pad = '  '.repeat(indent), pad2 = '  '.repeat(indent + 1)
+  if (node.t === 'dict') {
+    if (!node.items.length) return '{}'
+    if (compact) return '{' + node.items.map((it: any[]) =>
+      fmtNode(it[0], 0, true) + ': ' + fmtNode(it[1], 0, true)).join(', ') + '}'
+    return '{\n' + node.items.map((it: any[]) =>
+      pad2 + fmtNode(it[0], indent + 1, false) + ': ' + fmtNode(it[1], indent + 1, false))
+      .join(',\n') + '\n' + pad + '}'
+  }
+  const inline = node.items.map((it: AnyObj) => fmtNode(it, 0, true)).join(', ') +
+    (node.items.length === 1 && node.trailing && node.open === '(' ? ',' : '')
+  if (compact || (node.items.every((it: AnyObj) => it.t === 'atom') && inline.length <= 42)) {
+    return node.open + inline + node.close
+  }
+  return node.open + '\n' + node.items.map((it: AnyObj) =>
+    pad2 + fmtNode(it, indent + 1, false)).join(',\n') +
+    (node.items.length === 1 && node.trailing ? ',' : '') + '\n' + pad + node.close
+}
+function tryFormat(src: any, compact = false): string | null {
+  const v = String(src || '').trim()
+  if (!v || '{[('.indexOf(v[0]) < 0) return null
+  try { return fmtNode(parseLiteral(v), 0, compact) } catch { return null }
+}
+function mapCursor(oldV: string, newV: string, pos: number): number {
+  if (pos >= oldV.length) return newV.length
+  let n = 0
+  for (let i = 0; i < pos; i++) if (!/\s/.test(oldV[i])) n++
+  if (!n) return 0
+  let c = 0
+  for (let j = 0; j < newV.length; j++) {
+    if (!/\s/.test(newV[j])) { c++; if (c === n) return j + 1 }
+  }
+  return newV.length
+}
+// 表单多行框：完整花括号立即美化缩进 + Postman 式分色；不完整只分色不改内容
+const CodeArea = defineComponent({
+  props: { modelValue: { type: String, default: '' },
+    placeholder: { type: String, default: '' }, rows: { type: Number, default: 3 } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    const ta = ref<HTMLTextAreaElement | null>(null)
+    const pre = ref<HTMLElement | null>(null)
+    let formatting = false
+    const syncScroll = () => {
+      if (ta.value && pre.value) {
+        pre.value.scrollTop = ta.value.scrollTop
+        pre.value.scrollLeft = ta.value.scrollLeft
+      }
+    }
+    const formatNow = () => {
+      const el = ta.value
+      if (!el) return
+      const f = tryFormat(props.modelValue, false)
+      if (!f || f === props.modelValue) return
+      const pos = el.selectionStart || 0
+      const np = mapCursor(props.modelValue, f, pos)
+      formatting = true
+      emit('update:modelValue', f)
+      nextTick(() => {
+        formatting = false
+        try { el.setSelectionRange(np, np) } catch { /* 忽略 */ }
+        syncScroll()
+      })
+    }
+    const onInput = (e: Event) => {
+      const v = (e.target as HTMLTextAreaElement).value
+      emit('update:modelValue', v)
+      if (!formatting && /[}\])]\s*$/.test(v)) nextTick(formatNow)
+    }
+    return () => h('div', { class: 'codewrap' }, [
+      h('pre', { class: 'codehl', ref: pre, 'aria-hidden': 'true' },
+        [h('code', { innerHTML: highlightCode(props.modelValue || '') + '\n' })]),
+      h('textarea', { ref: ta, class: 'mono codearea', rows: props.rows,
+        value: props.modelValue, placeholder: props.placeholder, spellcheck: false,
+        onInput, onBlur: formatNow, onScroll: syncScroll,
+        onPaste: () => setTimeout(formatNow, 0),
+        onKeydown: (e: KeyboardEvent) => {
+          if (e.key === 'Tab') {
+            e.preventDefault()
+            const el = e.target as HTMLTextAreaElement
+            el.setRangeText('  ', el.selectionStart, el.selectionEnd, 'end')
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+        } }),
+    ])
+  },
+})
+// 开关：左 False 右 True，默认开
+const SwitchBool = defineComponent({
+  props: { modelValue: { type: Boolean, default: true },
+    small: { type: Boolean, default: false } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    return () => h('span', {
+      class: ['sw', { closed: !props.modelValue, sm: props.small }],
+      role: 'switch', 'aria-checked': props.modelValue, tabindex: 0,
+      onClick: (e: Event) => { e.stopPropagation(); emit('update:modelValue', !props.modelValue) },
+      onKeydown: (e: KeyboardEvent) => {
+        if (e.key === ' ' || e.key === 'Enter') {
+          e.preventDefault(); emit('update:modelValue', !props.modelValue)
+        }
+      },
+    }, [h('span', { class: 'off' }, 'False'), h('span', { class: 'track' }),
+        h('span', { class: 'onv' }, 'True')])
+  },
+})
+// ? 说明浮层：悬浮/点击出，移走消失；限高滚动不挡视野
+const FieldQ = defineComponent({
+  props: { kind: { type: String, default: 'api' }, field: { type: String, default: '' } },
+  setup(props) {
+    const open = ref(false)
+    const btnEl = ref<HTMLElement | null>(null)
+    const popStyle = ref<AnyObj>({})
+    const place = () => {
+      const el = btnEl.value
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      const wide = props.kind === 'api' && ['check', 'sql_check'].includes(props.field)
+      const w = Math.min(wide ? 520 : 300, window.innerWidth * 0.88)
+      const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))
+      const top = r.bottom + 6
+      popStyle.value = { position: 'fixed', left: left + 'px', top: top + 'px',
+        width: w + 'px', maxHeight: Math.min(window.innerHeight - top - 12, 560) + 'px' }
+    }
+    const show = () => { open.value = true; nextTick(place) }
+    const copyBtn = (text: string) => h('button', { class: 'copybtn', type: 'button',
+      onClick: (e: Event) => { e.preventDefault(); e.stopPropagation(); copyText(text, '模版') } }, '复制')
+    const body = () => {
+      if (props.kind === 'api' && props.field === 'check') {
+        return h('span', { class: 'pop wide', style: popStyle.value }, [
+          h('b', '单断言'),
+          h('span', '：check 只填字段名，不带花括号、不带引号；期望值填下方「预期结果」。'),
+          h('table', [h('tr', [h('td', '状态码'), h('td', { class: 'mono' }, 'check 填 status_code，预期结果填 200')]),
+                      h('tr', [h('td', 'code码'), h('td', { class: 'mono' }, 'check 填 code，预期结果填 200')])]),
+          h('b', '多重断言'),
+          h('span', '：check 填花括号字典，期望值都写在花括号里，下方「预期结果」不用填（会自动隐藏并清空）。'),
+          h('table', MULTI_ASSERTS.map(([name, text]) => h('tr', [
+            h('td', [h('span', name + ' '),
+                     h('span', { class: 'mono codefmt', innerHTML: highlightCode(text) })]),
+            h('td', { style: 'width:52px' }, [copyBtn(text)]),
+          ]))),
+        ])
+      }
+      if (props.kind === 'api' && props.field === 'sql_check') {
+        const single = "select name from base_data_store_center where code='test_ck_05';"
+        const multi = '("select name from base_data_store_center where code=\'test_ck_04\';",\n' +
+          ' "select create_by from op_logs where extra=\'{\\"code\\":\\"test_ck_04\\",\\"name\\":\\"测试仓库4\\"}\';")'
+        return h('span', { class: 'pop wide', style: popStyle.value }, [
+          h('b', '单条'), h('span', '：sql_check 写一条 SQL，sql_expected 写一个预期值。'),
+          h('table', [h('tr', [h('td', 'sql_check'),
+                                h('td', { class: 'mono', innerHTML: highlightCode(single) }),
+                                h('td', { style: 'width:52px' }, [copyBtn(single)])]),
+                      h('tr', [h('td', 'sql_expected'), h('td', { class: 'mono' }, '测试仓库5')])]),
+          h('b', '多条'),
+          h('span', '：两列都写元组，顺序一一对应，条数须相等；第 1 条 SQL 对第 1 个预期，第 2 条对第 2 个。'),
+          h('table', [h('tr', [h('td', 'sql_check'),
+                                h('td', { class: 'mono codefmt', innerHTML: highlightCode(multi) }),
+                                h('td', { style: 'width:52px' }, [copyBtn(multi)])]),
+                      h('tr', [h('td', 'sql_expected'),
+                                h('td', { class: 'mono', innerHTML: highlightCode('("测试仓库4", "系统管理员")') })])]),
+          h('span', '两列同填同空；只填一列或条数不等会报错。'),
+        ])
+      }
+      if (props.kind === 'api' && props.field === 'sql_expected') {
+        return h('span', { class: 'pop', style: popStyle.value }, [
+          h('span', '单条写一个值；多条写元组，条数与数据库校验内容相等。'),
+          h('code', { innerHTML: highlightCode('("测试仓库4", "系统管理员")') }),
+        ])
+      }
+      const tip = (FIELD_TIPS[props.kind] || {})[props.field]
+      if (!tip) return null
+      return h('span', { class: 'pop', style: popStyle.value }, [
+        h('span', tip[0]),
+        tip[1] ? h('code', { innerHTML: highlightCode(tip[1]) }) : null,
+      ])
+    }
+    return () => h('span', {
+      class: ['qwrap', { open: open.value }],
+      onMouseenter: show,
+      onMouseleave: () => { open.value = false },
+    }, [
+      h('button', { class: 'qbtn', type: 'button', 'aria-label': '说明', ref: btnEl,
+        onClick: (e: Event) => { e.preventDefault(); e.stopPropagation()
+          if (open.value) open.value = false; else show() } }, '?'),
+      open.value ? body() : null,
+    ])
+  },
+})
+// 自定义下拉（无单选按钮，纯文字，选中蓝底白字）
+const DropMenu = defineComponent({
+  props: { modelValue: { type: [String, Number], default: '' },
+    options: { type: Array, default: () => [] }, label: { type: String, default: '' },
+    suffix: { type: String, default: '' } },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    const open = ref(false)
+    const cur = computed(() => (props.options as any[])
+      .find(o => String(o.value ?? o) === String(props.modelValue)))
+    const curLabel = computed(() => {
+      const o = cur.value
+      return (o ? (o.label ?? o) : props.modelValue) + props.suffix
+    })
+    return () => h('span', { class: 'fmtwrap' }, [
+      h('button', { type: 'button', class: 'fmtbtn', 'aria-label': props.label,
+        'aria-haspopup': 'listbox', 'aria-expanded': open.value,
+        onClick: (e: Event) => { e.stopPropagation(); open.value = !open.value },
+        onBlur: () => setTimeout(() => { open.value = false }, 150) },
+        [h('span', curLabel.value), h('span', { class: 'fmtcaret', 'aria-hidden': 'true' }, '⌄')]),
+      open.value ? h('span', { class: 'fmtmenu open', role: 'listbox' },
+        (props.options as any[]).map(o => {
+          const v = o.value ?? o
+          return h('button', { type: 'button', role: 'option',
+            class: ['fmtopt', { on: String(v) === String(props.modelValue) }],
+            onMousedown: (e: Event) => {
+              e.preventDefault(); open.value = false; emit('update:modelValue', v)
+            } }, (o.label ?? o) + props.suffix)
+        })) : null,
+    ])
+  },
+})
+// --- 查询（模糊多词空格、输入立即结果）--------------------------------------
+const pendingDel = ref<AnyObj>({ api: [] as number[], ui: [] as number[] })
+function matchQuery(q: string, text: string) {
+  const words = String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!words.length) return true
+  const hay = text.toLowerCase()
+  return words.every(w => hay.includes(w))
+}
 const filteredApi = computed(() => apiCases.value.filter(c =>
-  (!featureFilter.value || c.fields.feature === featureFilter.value) &&
-  (!query.value || `${c.fields.title}${c.fields.path}${c.fields.feature}`.includes(query.value))))
+  !pendingDel.value.api.includes(c.id) &&
+  matchQuery(query.value,
+    `${c.fields.id || c.case_uid} ${c.fields.feature || ''} ${c.fields.story || ''} ` +
+    `${c.fields.title || ''} ${c.fields.path || ''}`)))
 const uiFeatures = computed(() => [...new Set(uiCases.value.map(c => c.fields.feature).filter(Boolean))])
 const uiStories = computed(() => [...new Set(uiCases.value
-  .filter(c => !uiFeatureFilter.value || c.fields.feature === uiFeatureFilter.value)
   .map(c => c.fields.story).filter(Boolean))])
 const filteredUi = computed(() => uiCases.value.filter(c =>
+  !pendingDel.value.ui.includes(c.id) &&
   (!sheetFilter.value || c.sheet === sheetFilter.value) &&
-  (!uiFeatureFilter.value || c.fields.feature === uiFeatureFilter.value) &&
-  (!uiStoryFilter.value || c.fields.story === uiStoryFilter.value) &&
-  (!uiQuery.value || `${c.fields.id}${c.fields.title}${c.fields.feature}${c.fields.story}`.includes(uiQuery.value))))
-// --- Excel 表格视图（轻量自研网格）-------------------------------------------
-// 简单字段双击编辑改黄保存；复杂字段只展示摘要，双击跳用例第③步。
-const SHEET_COLS: AnyObj = {
-  api: [
-    ['id', '编号', 0], ['feature', '模块', 1], ['story', '场景', 1],
-    ['order', '执行顺序', 1], ['title', '标题', 1], ['method', '请求方式', 1],
-    ['path', '路径', 1], ['headers', '请求头', 0], ['params', '网址参数', 0],
-    ['data', '表单参数', 0], ['json', 'JSON 参数', 0], ['files', '文件参数', 0],
-    ['check', '断言', 0], ['expected', '预期', 0], ['sql_check', '数据库校验', 0],
-    ['sql_expected', '数据库预期', 0], ['jsonExData', 'JSON 提取', 0],
-    ['sqlExData', 'SQL 提取', 0], ['reExData', '正则提取', 0],
-    ['reruns', '重试次数', 1], ['is_mock', '走模拟服务', 1], ['is_true', '是否执行', 1]],
-  ui: [
-    ['id', '编号', 0], ['feature', '模块', 1], ['story', '场景', 1],
-    ['title', '标题', 1], ['step_num', '步骤序号', 0], ['step_name', '步骤名称', 1],
-    ['keyword', '关键动作', 1], ['by', '定位方式', 1], ['value', '元素信息', 1],
-    ['data', '数据', 1], ['index', '组元素索引', 1], ['is_true', '是否执行', 1]],
-}
-const SHEET_DEFAULT: AnyObj = {
-  api: ['id', 'feature', 'story', 'order', 'title', 'method', 'path', 'check', 'is_true'],
-  ui: ['id', 'feature', 'story', 'title', 'step_num', 'step_name', 'keyword', 'data', 'is_true'],
-}
-function sheetColsInit(kind: string) {
-  try {
-    const saved = JSON.parse(localStorage.getItem(`tp_sheet_cols_${kind}`) || '[]')
-    if (Array.isArray(saved) && saved.length) return saved
-  } catch { /* 忽略损坏的本地选择 */ }
-  return [...SHEET_DEFAULT[kind]]
-}
+  matchQuery(uiQuery.value,
+    `${c.fields.id || c.case_uid} ${c.fields.feature || ''} ${c.fields.story || ''} ` +
+    `${c.fields.title || ''} ` +
+    (c.steps || []).map((s: AnyObj) => Object.values(s.fields || {}).join(' ')).join(' '))))
 const caseView = ref<AnyObj>({
   api: localStorage.getItem('tp_case_view_api') || 'sheet',
   ui: localStorage.getItem('tp_case_view_ui') || 'sheet' })
-const sheetCols = ref<AnyObj>({ api: sheetColsInit('api'), ui: sheetColsInit('ui') })
-const sheetEdits = ref<AnyObj>({})      // key -> 新值（改黄）
-const sheetErrors = ref<AnyObj>({})     // key -> 错误信息（标红）
-const sheetDeletedSteps = ref<AnyObj>({})  // caseId -> [stepId]
-const sheetCollapsed = ref<AnyObj>({})
-const sheetCell = ref<AnyObj | null>(null)  // 当前选中格
-const sheetHintCell = ref<AnyObj | null>(null)  // 提示弹窗对应的格（悬浮或固定）
-const sheetHintOpen = ref(false)
-const sheetHintPinned = ref(false)  // 点提示图标固定展开，再点收起；未固定时移出单元格自动消失
-const sheetHintPos = ref<AnyObj>({ top: 44, left: 12 })
-let sheetHintTimer: any = null
-function makeSheetCell(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
-  const cur = sheetVal(kind, c, col[0], step)
-  return { kind, caseId: c.id, caseUid: c.case_uid, field: col[0],
-    header: col[1], simple: !!col[2], stepId: step?.id, stepIdx,
-    value: cur === null || cur === undefined ? '' : (typeof cur === 'object' ? JSON.stringify(cur) : String(cur)) }
+// --- 分页：默认 10/页可切 20/50/100，页码与条数分别缓存，查询临时回第 1 页 ---
+function pagerInit(kind: string) {
+  try {
+    const c = JSON.parse(localStorage.getItem(`tp_pager_${kind}`) || 'null')
+    if (c && [10, 20, 50, 100].includes(c.size) && parseInt(c.page) >= 1) {
+      return { page: parseInt(c.page), size: c.size, cached: parseInt(c.page) }
+    }
+  } catch { /* 损坏则默认 */ }
+  return { page: 1, size: 10, cached: 1 }
 }
-function sameSheetCell(a: AnyObj | null, b: AnyObj | null) {
-  return !!a && !!b && a.kind === b.kind && a.caseId === b.caseId &&
-    a.field === b.field && a.stepId === b.stepId
+const sheetPager = ref<AnyObj>({ api: pagerInit('api'), ui: pagerInit('ui') })
+function pagerSave(kind: string) {
+  const p = sheetPager.value[kind]
+  p.cached = p.page
+  localStorage.setItem(`tp_pager_${kind}`, JSON.stringify({ page: p.page, size: p.size }))
 }
-// Excel 角标式：弹窗紧挨单元格右上角，优先贴在格右侧（表格内覆盖），放不下贴左侧
-function placeSheetHint(td: HTMLElement | null) {
-  if (!td) return
-  const r = td.getBoundingClientRect()
-  const w = 264, h = Math.min(420, window.innerHeight * 0.7)
-  let left = r.right + 6
-  if (left + w > window.innerWidth - 8) left = r.left - w - 6
-  if (left < 8) left = Math.max(8, window.innerWidth - w - 8)
-  let top = r.top
-  if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - h - 8)
-  sheetHintPos.value = { top, left }
+function pagerPages(kind: string): AnyObj[][] {
+  const size = sheetPager.value[kind].size
+  const list = kind === 'api' ? filteredApi.value : filteredUi.value
+  const pages: AnyObj[][] = []
+  let cur: AnyObj[] = [], n = 0
+  for (const c of list) {
+    const rows = kind === 'ui' ? Math.max(1, uiSheetSteps(c).length) : 1
+    if (cur.length && n + rows > size) { pages.push(cur); cur = []; n = 0 }
+    cur.push(c); n += rows
+  }
+  if (cur.length || !pages.length) pages.push(cur)
+  return pages
 }
-function sheetHover(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
-  if (sheetHintPinned.value) return
-  clearTimeout(sheetHintTimer)
-  sheetHintCell.value = makeSheetCell(kind, c, col, step, stepIdx)
-  sheetHintOpen.value = true
-  placeSheetHint((ev?.currentTarget as HTMLElement) || null)
+function pagerInfo(kind: string) {
+  const pages = pagerPages(kind)
+  const p = sheetPager.value[kind]
+  const cur = Math.max(1, Math.min(p.page, pages.length))
+  const rows = kind === 'ui'
+    ? (kind === 'ui' ? filteredUi.value : []).reduce(
+        (n: number, c: AnyObj) => n + Math.max(1, uiSheetSteps(c).length), 0)
+    : filteredApi.value.length
+  return { rows: pages[cur - 1] || [], total: rows, totalPages: pages.length, cur }
 }
-function sheetLeave() {
-  if (sheetHintPinned.value) return
-  // 留一点时间让鼠标能移到弹窗上，移出单元格且不进弹窗则自动消失
-  clearTimeout(sheetHintTimer)
-  sheetHintTimer = setTimeout(() => { if (!sheetHintPinned.value) sheetHintOpen.value = false }, 160)
+const sheetApiPage = computed(() => pagerInfo('api'))
+const sheetUiPage = computed(() => pagerInfo('ui'))
+function pagerGo(kind: string, page: number) {
+  const p = sheetPager.value[kind]
+  p.page = page
+  clearChecks(kind)
+  const querying = !!(kind === 'api' ? query.value : uiQuery.value)
+  if (!querying) pagerSave(kind)
 }
-function sheetHintEnter() { clearTimeout(sheetHintTimer) }
-function sheetHintLeave() { if (!sheetHintPinned.value) sheetHintOpen.value = false }
-function sheetHintClose() {
-  sheetHintPinned.value = false
-  sheetHintOpen.value = false
+function pagerSize(kind: string, size: number) {
+  const p = sheetPager.value[kind]
+  p.size = size; p.page = 1
+  clearChecks(kind)
+  pagerSave(kind)
 }
-// 点悬浮提示图标：展开并固定 / 再点收起
-function sheetCornerToggle(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
-  const cell = makeSheetCell(kind, c, col, step, stepIdx)
-  if (sheetHintPinned.value && sameSheetCell(sheetHintCell.value, cell)) { sheetHintClose(); return }
-  clearTimeout(sheetHintTimer)
-  sheetCell.value = cell
-  sheetHintCell.value = cell
-  sheetHintPinned.value = true
-  sheetHintOpen.value = true
-  placeSheetHint(((ev?.currentTarget as HTMLElement)?.closest('td') as HTMLElement) || null)
+function pagerNums(kind: string): number[] {
+  const info = kind === 'api' ? sheetApiPage.value : sheetUiPage.value
+  const total = info.totalPages, cur = info.cur
+  if (total <= 9) return Array.from({ length: total }, (_, i) => i + 1)
+  const set = new Set([1, 2, cur - 1, cur, cur + 1, total - 1, total]
+    .filter(n => n >= 1 && n <= total))
+  return [...set].sort((a, b) => a - b)
 }
-// 表格内新增草稿行：选模块即预览编号（不占号），保存走原创建接口同口径分配
+function clearChecks(kind: string) {
+  if (kind === 'api') selectedApi.value = []
+  else selectedUi.value = []
+}
+watch(query, v => {
+  const p = sheetPager.value.api
+  p.page = v ? 1 : Math.min(p.cached, pagerPages('api').length)
+  clearChecks('api')
+})
+watch(uiQuery, v => {
+  const p = sheetPager.value.ui
+  p.page = v ? 1 : Math.min(p.cached, pagerPages('ui').length)
+  clearChecks('ui')
+})
+watch(sheetFilter, () => { sheetPager.value.ui.page = 1; clearChecks('ui') })
+// 单行/换行切换（默认单行省略）
+const sheetWrapMode = ref<AnyObj>({ api: 'single', ui: 'single' })
+const sheetSavedAt = ref<AnyObj>({ api: '', ui: '' })
+// --- 表格编辑状态 -------------------------------------------------------------
+const sheetEdits = ref<AnyObj>({})
+const sheetErrors = ref<AnyObj>({})
+const sheetDeletedSteps = ref<AnyObj>({})
+const sheetUndo = ref<AnyObj | null>(null)
+const sheetEditing = ref<string>('')
+const sheetEditValue = ref<any>('')
+const sheetSel = ref<AnyObj | null>(null)   // {kind, anchor:{r,c}, focus:{r,c}}
+const sheetHistory = ref<string[]>([])
+function sheetKey(kind: string, caseId: number, field: string, stepId?: number) {
+  return stepId ? `${kind}:${caseId}:s${stepId}:${field}` : `${kind}:${caseId}:${field}`
+}
+function uiSheetSteps(c: AnyObj) {
+  const gone = new Set(sheetDeletedSteps.value[c.id] || [])
+  const steps = (c.steps || []).filter((s: AnyObj) => !gone.has(s.id))
+  return steps.length ? steps : [{ id: 0, fields: { step_num: 1 } }]
+}
+function isCaseField(kind: string, field: string) {
+  return kind === 'api' || ['id', 'feature', 'story', 'title', 'is_true'].includes(field)
+}
+function sheetVal(kind: string, c: AnyObj, field: string, step?: AnyObj) {
+  const key = sheetKey(kind, c.id, field, isCaseField(kind, field) ? undefined : step?.id)
+  if (key in sheetEdits.value) return sheetEdits.value[key]
+  if (kind === 'ui' && step && !isCaseField(kind, field)) return step.fields?.[field]
+  return c.fields[field]
+}
+function rawText(v: any): string {
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'boolean') return v ? 'True' : 'False'
+  if (typeof v === 'object') return JSON.stringify(v)
+  return String(v)
+}
+function sheetRaw(kind: string, c: AnyObj, field: string, step?: AnyObj, stepIdx?: number) {
+  if (kind === 'ui' && field === 'step_num') return String((stepIdx ?? 0) + 1)
+  return rawText(sheetVal(kind, c, field, step))
+}
+function isCodeField(field: string) {
+  return ['headers', 'params', 'data', 'json', 'files', 'check', 'sql_check',
+    'sql_expected', 'jsonExData', 'sqlExData', 'reExData', 'value'].includes(field)
+}
+function cellHtml(kind: string, c: AnyObj, field: string, step?: AnyObj, stepIdx?: number) {
+  const raw = sheetRaw(kind, c, field, step, stepIdx)
+  if (!raw) return ''
+  const wrap = sheetWrapMode.value[kind] === 'wrap'
+  if (isSql(raw)) {
+    return highlightSql(wrap ? raw : raw.replace(/\s*\n\s*/g, ' '))
+  }
+  if (/[{(]/.test(raw) && (isCodeField(field) || /^[{[(]/.test(raw.trim()))) {
+    const display = wrap ? (tryFormat(raw, false) || raw)
+      : (tryFormat(raw, true) || raw.replace(/\s*\n\s*/g, ' '))
+    return highlightCode(display)
+  }
+  return escHtml(raw)
+}
+function pushHistory() {
+  sheetHistory.value.push(JSON.stringify({
+    edits: sheetEdits.value, deleted: sheetDeletedSteps.value,
+    draft: sheetDraft.value }))
+  if (sheetHistory.value.length > 40) sheetHistory.value.shift()
+}
+function undoLocal() {
+  const j = sheetHistory.value.pop()
+  if (!j) { message.value = '没有可撤销的修改'; return }
+  const s = JSON.parse(j)
+  sheetEdits.value = s.edits; sheetDeletedSteps.value = s.deleted
+  sheetDraft.value = s.draft
+  message.value = '已撤销'
+}
+function coerceVal(field: string, v: any) {
+  if (['is_true', 'is_mock'].includes(field)) {
+    return v === true || ['true', 'True', '是', '1'].includes(String(v).trim())
+  }
+  if (['order', 'reruns', 'index'].includes(field)) {
+    const t = String(v ?? '').trim()
+    return t === '' ? '' : (Number.isNaN(Number(t)) ? v : Number(t))
+  }
+  return typeof v === 'string' ? v : rawText(v)
+}
+function setSheetVal(kind: string, c: AnyObj, field: string, step: AnyObj | undefined, v: any) {
+  if (field === 'id') return
+  const key = sheetKey(kind, c.id, field, isCaseField(kind, field) ? undefined : step?.id)
+  sheetEdits.value = { ...sheetEdits.value, [key]: coerceVal(field, v) }
+  const errs = { ...sheetErrors.value }; delete errs[key]; sheetErrors.value = errs
+  if (kind === 'api' && field === 'check' && /[{}]/.test(String(v || ''))) {
+    sheetEdits.value = { ...sheetEdits.value, [sheetKey(kind, c.id, 'expected')]: '' }
+  }
+  if (field === 'feature' && isNewModule(String(v || ''))) {
+    sheetNewModule.value = { kind, caseUid: c.case_uid, feature: String(v).trim(),
+      module_en: knownModuleEn(String(v).trim()) || suggestModuleEn(String(v).trim()) }
+  }
+}
+// 扁平格坐标：行 = 当前页接口行 / UI 步骤行（+草稿行），列 = 全部列
+function flatRows(kind: string): AnyObj[] {
+  const rows: AnyObj[] = []
+  const pageCases = kind === 'api' ? sheetApiPage.value.rows : sheetUiPage.value.rows
+  for (const c of pageCases) {
+    if (kind === 'api') rows.push({ c })
+    else {
+      const steps = uiSheetSteps(c)
+      const news = sheetNewSteps.value[c.id] || []
+      const span = steps.length + news.length
+      steps.forEach((step: AnyObj, si: number) =>
+        rows.push({ c, step, si, first: si === 0, span }))
+      news.forEach((f: AnyObj, ni: number) =>
+        rows.push({ c, step: { id: 0, fields: f }, si: steps.length + ni,
+                    first: false, span, newIdx: ni }))
+    }
+  }
+  if (sheetDraft.value[kind]) rows.push({ draft: true, c: null })
+  return rows
+}
+function cellKeyOf(kind: string, row: AnyObj, field: string) {
+  if (row.draft) return `${kind}:draft:${field}`
+  return sheetKey(kind, row.c.id, field,
+    isCaseField(kind, field) ? undefined : row.step?.id) + ':' + (row.si ?? 0)
+}
+function draftRaw(kind: string, field: string): string {
+  const d = sheetDraft.value[kind]
+  if (!d) return ''
+  if (field === 'id') return d.preview || ''
+  if (kind === 'ui' && field === 'step_num') return '1'
+  if (kind === 'ui' && !isCaseField(kind, field)) return rawText(d.step?.[field])
+  return rawText(d.fields[field])
+}
+function rowRaw(kind: string, row: AnyObj, field: string): string {
+  return row.draft ? draftRaw(kind, field)
+    : sheetRaw(kind, row.c, field, row.step, row.si)
+}
+function setRowVal(kind: string, row: AnyObj, field: string, v: any) {
+  if (field === 'id') return
+  if (row.draft) {
+    const d = sheetDraft.value[kind]
+    if (kind === 'ui' && !isCaseField(kind, field)) d.step[field] = coerceVal(field, v)
+    else d.fields[field] = coerceVal(field, v)
+    if (kind === 'api' && field === 'check' && /[{}]/.test(String(v || ''))) {
+      d.fields.expected = ''
+    }
+    if (field === 'feature') onDraftFeature(kind)
+    return
+  }
+  if (row.newIdx !== undefined && !isCaseField(kind, field)) {
+    sheetNewSteps.value[row.c.id][row.newIdx][field] = coerceVal(field, v)
+    sheetNewSteps.value = { ...sheetNewSteps.value }
+    return
+  }
+  setSheetVal(kind, row.c, field, row.step, v)
+}
+function selectCell(kind: string, r: number, cIdx: number, extend = false) {
+  const rows = flatRows(kind)
+  const cols = SHEET_COLS[kind]
+  r = Math.max(0, Math.min(r, rows.length - 1))
+  cIdx = Math.max(0, Math.min(cIdx, cols.length - 1))
+  if (!rows.length) return
+  const anchor = extend && sheetSel.value?.kind === kind
+    ? sheetSel.value.anchor : { r, c: cIdx }
+  sheetSel.value = { kind, anchor, focus: { r, c: cIdx } }
+  nextTick(() => {
+    const el = document.querySelector(
+      `[data-cell="${kind}:${r}:${cIdx}"]`) as HTMLElement | null
+    el?.focus({ preventScroll: true })
+    el?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
+}
+function selRange(kind: string) {
+  const s = sheetSel.value
+  if (!s || s.kind !== kind) return null
+  return { r1: Math.min(s.anchor.r, s.focus.r), r2: Math.max(s.anchor.r, s.focus.r),
+           c1: Math.min(s.anchor.c, s.focus.c), c2: Math.max(s.anchor.c, s.focus.c) }
+}
+function cellClass(kind: string, r: number, cIdx: number) {
+  const s = sheetSel.value
+  if (!s || s.kind !== kind) return {}
+  const range = selRange(kind)!
+  return {
+    'cell-sel': s.focus.r === r && s.focus.c === cIdx,
+    'cell-range': r >= range.r1 && r <= range.r2 && cIdx >= range.c1 && cIdx <= range.c2,
+  }
+}
+function startEdit(kind: string, r: number, cIdx: number, initial?: string) {
+  if (!canWrite.value) { message.value = '当前账号只能查看，不能改表格'; return }
+  const rows = flatRows(kind)
+  const row = rows[r]
+  const field = SHEET_COLS[kind][cIdx][0]
+  if (!row || field === 'id') return
+  if (['is_true', 'is_mock'].includes(field)) return
+  sheetEditing.value = `${kind}:${r}:${cIdx}`
+  sheetEditValue.value = initial !== undefined ? initial : rowRaw(kind, row, field)
+  nextTick(() => {
+    const el = document.querySelector('.celledit') as HTMLInputElement | null
+    el?.focus()
+    if (initial === undefined) el?.select?.()
+  })
+}
+async function commitEdit(kind: string, moveDown = false) {
+  const m = sheetEditing.value.match(/^(\w+):(\d+):(\d+)$/)
+  if (!m) return
+  const r = Number(m[2]), cIdx = Number(m[3])
+  const rows = flatRows(kind)
+  const row = rows[r]
+  const field = SHEET_COLS[kind][cIdx][0]
+  sheetEditing.value = ''
+  if (!row) return
+  const old = rowRaw(kind, row, field)
+  let v = String(sheetEditValue.value ?? '')
+  if (field === 'check' || isCodeField(field)) v = tryFormat(v, false) || v
+  if (v !== old) {
+    pushHistory()
+    setRowVal(kind, row, field, v)
+    if (kind === 'ui' && field === 'step_num' && !row.draft) {
+      await reorderUiStep(row.c, row.si, parseInt(v, 10))
+    }
+  }
+  selectCell(kind, moveDown ? r + 1 : r, cIdx)
+}
+function cancelEditCell(kind: string) {
+  const m = sheetEditing.value.match(/^(\w+):(\d+):(\d+)$/)
+  sheetEditing.value = ''
+  if (m) selectCell(kind, Number(m[2]), Number(m[3]))
+}
+async function sheetKeydown(kind: string, e: KeyboardEvent) {
+  const target = e.target as HTMLElement
+  const editing = !!sheetEditing.value &&
+    target.closest('.celledit-wrap, .celledit')
+  const mod = e.ctrlKey || e.metaKey
+  if (mod && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    await saveSheet(kind)
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'z' && !editing) {
+    e.preventDefault(); undoLocal(); return
+  }
+  if (editing) return
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
+  const s = sheetSel.value
+  if (!s || s.kind !== kind) return
+  const { r, c } = s.focus
+  const rows = flatRows(kind)
+  const cols = SHEET_COLS[kind]
+  if (mod && e.key.toLowerCase() === 'c') {
+    const range = selRange(kind)!
+    const lines: string[] = []
+    for (let rr = range.r1; rr <= range.r2; rr++) {
+      const vals: string[] = []
+      for (let cc = range.c1; cc <= range.c2; cc++) {
+        vals.push(rows[rr] ? rowRaw(kind, rows[rr], cols[cc][0]) : '')
+      }
+      lines.push(vals.join('\t'))
+    }
+    try { await navigator.clipboard.writeText(lines.join('\n')) } catch { /* 忽略 */ }
+    message.value = `已复制 ${(range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1)} 格`
+    return
+  }
+  if (mod && e.key.toLowerCase() === 'd') {
+    e.preventDefault()
+    const range = selRange(kind)!
+    pushHistory()
+    if (range.r2 > range.r1) {
+      for (let cc = range.c1; cc <= range.c2; cc++) {
+        const src = rowRaw(kind, rows[range.r1], cols[cc][0])
+        for (let rr = range.r1 + 1; rr <= range.r2; rr++) {
+          if (rows[rr]) setRowVal(kind, rows[rr], cols[cc][0], src)
+        }
+      }
+    } else if (rows[r + 1]) {
+      setRowVal(kind, rows[r + 1], cols[c][0], rowRaw(kind, rows[r], cols[c][0]))
+      selectCell(kind, r + 1, c)
+    }
+    message.value = '已填充，未保存'
+    return
+  }
+  let nr = r, nc = c
+  if (e.key === 'ArrowUp') nr--
+  else if (e.key === 'ArrowDown') nr++
+  else if (e.key === 'ArrowLeft') nc--
+  else if (e.key === 'ArrowRight') nc++
+  else if (e.key === 'Tab') nc += e.shiftKey ? -1 : 1
+  else if (e.key === 'Enter') nr++
+  else if (e.key === 'Delete' || e.key === 'Backspace') {
+    e.preventDefault()
+    const range = selRange(kind)!
+    pushHistory()
+    for (let rr = range.r1; rr <= range.r2; rr++) {
+      for (let cc = range.c1; cc <= range.c2; cc++) {
+        if (rows[rr] && cols[cc][0] !== 'id') setRowVal(kind, rows[rr], cols[cc][0], '')
+      }
+    }
+    message.value = '已清空，未保存'
+    return
+  } else if (e.key === 'F2' || (e.key.length === 1 && !mod)) {
+    e.preventDefault()
+    startEdit(kind, r, c, e.key === 'F2' ? undefined : e.key)
+    return
+  } else return
+  e.preventDefault()
+  selectCell(kind, nr, nc, e.shiftKey && e.key.startsWith('Arrow'))
+}
+async function sheetPaste(kind: string, ev: ClipboardEvent) {
+  const s = sheetSel.value
+  if (!s || s.kind !== kind) return
+  const text = ev.clipboardData?.getData('text') || ''
+  if (!text) return
+  const target = ev.target as HTMLElement
+  if (target.closest('.celledit-wrap') && !text.includes('\t') && !text.includes('\n')) return
+  ev.preventDefault()
+  const rows = flatRows(kind)
+  const cols = SHEET_COLS[kind]
+  pushHistory()
+  let n = 0
+  text.replace(/\r/g, '').split('\n').forEach((line, dr) => {
+    if (line === '' && dr > 0) return
+    line.split('\t').forEach((v, dc) => {
+      const row = rows[s.focus.r + dr]
+      const col = cols[s.focus.c + dc]
+      if (row && col && col[0] !== 'id') { setRowVal(kind, row, col[0], v); n++ }
+    })
+  })
+  message.value = `已粘贴 ${n} 格，未保存`
+}
+// 拖右下角小方块向下填充
+function fillDragStart(kind: string, e: PointerEvent) {
+  e.preventDefault(); e.stopPropagation()
+  const s = sheetSel.value
+  if (!s || s.kind !== kind) return
+  const rows = flatRows(kind)
+  const cols = SHEET_COLS[kind]
+  const src = rowRaw(kind, rows[s.focus.r], cols[s.focus.c][0])
+  const startR = s.focus.r, col = s.focus.c
+  pushHistory()
+  const move = (ev: PointerEvent) => {
+    const td = (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement)
+      ?.closest('[data-cell]') as HTMLElement | null
+    if (!td) return
+    const parts = (td.dataset.cell || '').split(':')
+    if (parts[0] !== kind) return
+    const endR = Number(parts[1])
+    for (let rr = startR + 1; rr <= endR; rr++) {
+      if (rows[rr]) setRowVal(kind, rows[rr], cols[col][0], src)
+    }
+    if (endR > startR) selectCell(kind, endR, col, true)
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    message.value = '已填充，未保存'
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+// --- 添加行草稿（与表格同体最后一行上方；选模块立即显示编号）------------------
 const sheetDraft = ref<AnyObj>({ api: null, ui: null })
-const sheetNewModule = ref<AnyObj | null>(null)  // 改模块为新名当场提示
+const sheetNewModule = ref<AnyObj | null>(null)
 function moduleEnMap(): AnyObj {
   try { return JSON.parse(localStorage.getItem('tp_module_en') || '{}') } catch { return {} }
 }
@@ -1627,15 +2416,30 @@ function isNewModule(feature: string) {
   return !!f && !allFeatures.value.includes(f)
 }
 let draftPreviewTimer: any = null
+function blankApiFields(): AnyObj {
+  return { id: '', feature: '', story: '', order: '', title: '', method: '', path: '',
+    headers: '', params: '', data: '', json: '', files: '', check: '', expected: '',
+    sql_check: '', sql_expected: '', jsonExData: '', sqlExData: '', reExData: '',
+    reruns: '', is_mock: true, is_true: true }
+}
 function sheetNewDraft(kind: string) {
   if (!canWrite.value) { message.value = '当前账号只能查看，不能新增'; return }
+  if (sheetDraft.value[kind]) {
+    const rows = flatRows(kind)
+    selectCell(kind, rows.length - 1, 1)
+    return
+  }
+  pushHistory()
   sheetDraft.value[kind] = kind === 'api'
-    ? { preview: '', module_en: '', fields: { feature: featureFilter.value || '', story: '', order: '', title: '',
-        method: 'get', path: '', reruns: 0, is_mock: false, is_true: true } }
-    : { preview: '', module_en: '', fields: { feature: uiFeatureFilter.value || '', story: uiStoryFilter.value || '',
-        title: '', is_true: true },
-        step: { step_name: '', keyword: 'open', by: '', value: '', data: '', index: '' } }
-  refreshDraftPreview(kind)
+    ? { preview: '', module_en: '', fields: blankApiFields() }
+    : { preview: '', module_en: '',
+        fields: { id: '', feature: '', story: '', title: '', is_true: true },
+        step: { step_num: 1, step_name: '', keyword: '', by: '', value: '', data: '', index: '' } }
+  nextTick(() => {
+    const rows = flatRows(kind)
+    selectCell(kind, rows.length - 1, 1)
+    startEdit(kind, rows.length - 1, 1)
+  })
 }
 async function refreshDraftPreview(kind: string) {
   const d = sheetDraft.value[kind]
@@ -1649,9 +2453,11 @@ async function refreshDraftPreview(kind: string) {
 }
 function onDraftFeature(kind: string) {
   const d = sheetDraft.value[kind]
-  if (d && !d.module_en) d.module_en = knownModuleEn(d.fields.feature) || suggestModuleEn(d.fields.feature)
+  if (d && !d.module_en) {
+    d.module_en = knownModuleEn(d.fields.feature) || suggestModuleEn(d.fields.feature)
+  }
   clearTimeout(draftPreviewTimer)
-  draftPreviewTimer = setTimeout(() => refreshDraftPreview(kind), 250)
+  draftPreviewTimer = setTimeout(() => refreshDraftPreview(kind), 200)
 }
 async function cancelSheetDraft(kind: string) {
   const d = sheetDraft.value[kind]
@@ -1659,31 +2465,56 @@ async function cancelSheetDraft(kind: string) {
   if (filled && !await askConfirm('这条新用例还没保存，取消后填写内容会丢弃。确定取消？')) return
   sheetDraft.value[kind] = null
 }
-async function saveSheetDraft(kind: string) {
+async function saveSheetDraft(kind: string): Promise<boolean> {
   const d = sheetDraft.value[kind]
-  if (!d) return
-  if (!String(d.fields.feature || '').trim()) { message.value = '先选模块（或输入新模块名新建），编号会自动生成'; return }
-  if (!String(d.fields.title || '').trim()) { message.value = '标题必填'; return }
+  if (!d) return true
+  if (!String(d.fields.feature || '').trim()) {
+    message.value = '先选模块（或输入新模块名新建），编号会自动生成'; return false
+  }
+  if (!String(d.fields.title || '').trim()) { message.value = '标题必填'; return false }
+  if (kind === 'api' && !String(d.fields.method || '').trim()) {
+    message.value = '请求方式必填'; return false
+  }
+  if (kind === 'api' && !String(d.fields.path || '').trim()) {
+    message.value = '路径必填，如 /auth/login'; return false
+  }
+  if (kind === 'ui' && !String(d.step.keyword || '').trim()) {
+    message.value = '关键动作必填'; return false
+  }
   const module_en = String(d.module_en || knownModuleEn(d.fields.feature) ||
     suggestModuleEn(d.fields.feature) || '').trim()
   if (isNewModule(d.fields.feature) && !/^[a-z][a-z0-9_]*$/.test(module_en)) {
-    message.value = '新模块需要英文名作编号前缀，如 order（小写字母开头）'; return }
+    message.value = '新模块需要英文名作编号前缀，如 order（小写字母开头）'; return false
+  }
+  let ok = false
   await runBusy('saveDraft:' + kind, () => guard(async () => {
     const fields = kind === 'api' ? { ...d.fields }
-      : { ...d.fields, sheet: sheetFilter.value || 'Sheet1', steps: [{ fields: { step_num: 1, ...d.step } }] }
+      : { ...d.fields, sheet: sheetFilter.value || 'Sheet1',
+          steps: [{ fields: { step_num: 1, ...d.step } }] }
     const saved = await api(`/api/cases/${kind}`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ fields, module_en })) })
     rememberModuleEn(d.fields.feature, module_en)
-    const nw = showWarnings(saved.warnings)
-    message.value = `已新增 ${saved.case_uid}（与预览一致）${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
+    showWarnings(saved.warnings)
+    message.value = `已新增 ${saved.case_uid}`
     sheetDraft.value[kind] = null
+    ok = true
     await refreshCurrent()
   }))
+  return ok
 }
-const sheetEditing = ref<string>('')
-const sheetEditValue = ref<any>('')
-const sheetUndo = ref<AnyObj | null>(null)
+function confirmSheetNewModule() {
+  const m = sheetNewModule.value
+  if (!m) return
+  if (m.module_en && !/^[a-z][a-z0-9_]*$/.test(m.module_en)) {
+    message.value = '模块英文名用小写字母开头，只含小写字母、数字、下划线'; return
+  }
+  rememberModuleEn(m.feature, m.module_en)
+  message.value = m.module_en
+    ? `已记住新模块「${m.feature}」英文名 ${m.module_en}，以后在该模块新建用例编号以它为前缀`
+    : `新模块「${m.feature}」还没填英文名，以后新建用例时再填`
+  sheetNewModule.value = null
+}
 async function setCaseView(kind: string, v: string) {
   if (caseView.value[kind] === v) return
   const dirty = sheetDirtyCount(kind)
@@ -1700,131 +2531,10 @@ async function confirmLeaveSheet(): Promise<boolean> {
   return askConfirm(`表格里有 ${dirty} 处未保存修改${drafts ? `和 ${drafts} 条未保存的新用例` : ''}。\n` +
     '离开后修改会保留，回来点「保存」提交；确定离开？')
 }
-function toggleSheetCol(kind: string, field: string, on: boolean) {
-  const list = sheetCols.value[kind]
-  sheetCols.value[kind] = on ? [...list, field] : list.filter((f: string) => f !== field)
-  localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
-}
-function showSheetCols(kind: string, all: boolean) {
-  sheetCols.value[kind] = all ? SHEET_COLS[kind].map((c: any[]) => c[0]) : [...SHEET_DEFAULT[kind]]
-  localStorage.setItem(`tp_sheet_cols_${kind}`, JSON.stringify(sheetCols.value[kind]))
-}
-function visibleCols(kind: string) {
-  return SHEET_COLS[kind].filter((c: any[]) => c[0] === 'id' || sheetCols.value[kind].includes(c[0]))
-}
-function sheetKey(kind: string, caseId: number, field: string, stepId?: number) {
-  return stepId ? `${kind}:${caseId}:s${stepId}:${field}` : `${kind}:${caseId}:${field}`
-}
-function sheetVal(kind: string, c: AnyObj, field: string, step?: AnyObj) {
-  const key = sheetKey(kind, c.id, field, step?.id)
-  if (key in sheetEdits.value) return sheetEdits.value[key]
-  if (kind === 'ui' && step && !['id', 'feature', 'story', 'title', 'is_true'].includes(field)) {
-    return step.fields[field]
-  }
-  return c.fields[field]
-}
-function sheetDisplay(kind: string, c: AnyObj, field: string, step?: AnyObj, stepIdx?: number) {
-  if (kind === 'ui' && step && field === 'step_num') return (stepIdx ?? 0) + 1
-  if (kind === 'ui' && step && stepIdx !== undefined && stepIdx > 0 &&
-      ['id', 'feature', 'story', 'title', 'is_true'].includes(field)) return ''
-  const v = sheetVal(kind, c, field, step)
-  if (v === null || v === undefined || v === '') return ''
-  if (typeof v === 'boolean') return v ? '是' : '否'
-  const text = typeof v === 'object' ? JSON.stringify(v) : String(v)
-  return text.length > 42 ? text.slice(0, 42) + '…' : text
-}
-function sheetSelect(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
-  const cur = sheetVal(kind, c, col[0], step)
-  sheetCell.value = makeSheetCell(kind, c, col, step, stepIdx)
-  sheetHintCell.value = sheetCell.value
-  // 点已有单元格直接编辑：简单字段进编辑态，复杂字段在贴格提示里填
-  if (col[2] && canWrite.value) {
-    const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
-    sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
-    sheetEditValue.value = cur ?? ''
-  }
-  // 复杂字段点格后固定提示，方便在弹窗里填；简单字段悬浮提示，移出自动消失
-  sheetHintPinned.value = !col[2]
-  sheetHintOpen.value = true
-  placeSheetHint((ev?.currentTarget as HTMLElement) || null)
-}
-async function sheetDblClick(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number, ev?: MouseEvent) {
-  sheetSelect(kind, c, col, step, stepIdx, ev)
-  if (!col[2]) return  // 复杂字段在贴格提示里填，编号不可改
-  if (!canWrite.value) { message.value = '当前账号只能查看，不能改表格'; return }
-  const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
-  sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
-  sheetEditValue.value = sheetVal(kind, c, col[0], step) ?? ''
-}
-function sheetCommit(kind: string, c: AnyObj, col: any[], step?: AnyObj) {
-  const caseLevel = kind === 'ui' && ['feature', 'story', 'title', 'is_true'].includes(col[0])
-  const key = sheetKey(kind, c.id, col[0], caseLevel ? undefined : step?.id)
-  let v: any = sheetEditValue.value
-  if (['is_true', 'is_mock'].includes(col[0])) v = v === true || v === 'true' || v === '是'
-  if (['order', 'reruns', 'index'].includes(col[0]) && v !== '') v = Number(v)
-  sheetEdits.value = { ...sheetEdits.value, [key]: v }
-  const errs = { ...sheetErrors.value }; delete errs[key]; sheetErrors.value = errs
-  sheetEditing.value = ''
-  if (col[0] === 'feature' && isNewModule(String(v || ''))) {
-    sheetNewModule.value = { kind, caseUid: c.case_uid, feature: String(v).trim(),
-      module_en: knownModuleEn(String(v).trim()) || suggestModuleEn(String(v).trim()) }
-  }
-}
-function confirmSheetNewModule() {
-  const m = sheetNewModule.value
-  if (!m) return
-  if (m.module_en && !/^[a-z][a-z0-9_]*$/.test(m.module_en)) {
-    message.value = '模块英文名用小写字母开头，只含小写字母、数字、下划线'; return }
-  rememberModuleEn(m.feature, m.module_en)
-  message.value = m.module_en
-    ? `已记住新模块「${m.feature}」英文名 ${m.module_en}，以后在该模块新建用例编号以它为前缀`
-    : `新模块「${m.feature}」还没填英文名，以后新建用例时再填`
-  sheetNewModule.value = null
-}
-async function sheetPaste(kind: string, ev: ClipboardEvent) {
-  const cell = sheetCell.value
-  if (!cell || cell.kind !== kind) return
-  const text = ev.clipboardData?.getData('text') || ''
-  if (!text.includes('\t') && !text.includes('\n')) return
-  ev.preventDefault()
-  const pool = kind === 'api' ? filteredApi.value : filteredUi.value
-  const startRow = pool.findIndex((c: AnyObj) => c.id === cell.caseId)
-  const cols = visibleCols(kind)
-  const startCol = cols.findIndex((c: any[]) => c[0] === cell.field)
-  if (startRow < 0 || startCol < 0) return
-  const lines = text.replace(/\r/g, '').split('\n').filter(Boolean)
-  const edits = { ...sheetEdits.value }; let pasted = 0; const overflow: AnyObj[] = []
-  lines.forEach((line, ri) => {
-    const target = pool[startRow + ri]; const vals = line.split('\t')
-    if (!target) { // 超出现有行：接口按可见列组装新用例（编号列忽略，自动生成）
-      if (kind === 'api') { const fields: AnyObj = { method: 'get', is_true: true, reruns: 0 }
-        vals.forEach((val, ci) => { const col = cols[startCol + ci]
-          if (col && col[0] !== 'id') fields[col[0]] = val })
-        if (fields.feature && fields.title) overflow.push(fields) }
-      return }
-    vals.forEach((val, ci) => { const col = cols[startCol + ci]
-      if (col && col[0] !== 'id') { edits[sheetKey(kind, target.id, col[0])] = val; pasted++ } })
-  })
-  sheetEdits.value = edits
-  let created = 0
-  const pasteWarnings: AnyObj[] = []
-  for (const fields of overflow) {
-    try { const saved = await api('/api/cases/api', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(pidBody({ fields,
-        module_en: knownModuleEn(fields.feature) || suggestModuleEn(fields.feature) })) })
-      created++; pasteWarnings.push(...(saved.warnings || [])) }
-    catch { /* 单行失败不阻断其余，计数如实报 */ } }
-  showWarnings(pasteWarnings)
-  if (created) await refreshParts(['api', 'dash'])
-  message.value = `已粘贴 ${pasted} 格（黄色待保存）` +
-    (created ? `，新建 ${created} 条` : '') +
-    (overflow.length > created ? `，${overflow.length - created} 行新建失败（查模块/标题）` : '') +
-    (kind === 'ui' && lines.length > pool.length - startRow ? '；UI 超出行未新建，请用新增' : '')
-}
 function sheetDirtyCount(kind: string) {
   return Object.keys(sheetEdits.value).filter(k => k.startsWith(kind + ':')).length +
-    Object.keys(sheetDeletedSteps.value).length
+    (kind === 'ui' ? Object.keys(sheetDeletedSteps.value).length +
+      Object.values(sheetNewSteps.value).reduce((n: number, v: any) => n + v.length, 0) : 0)
 }
 function buildSheetRows(kind: string) {
   const pool = kind === 'api' ? apiCases.value : uiCases.value
@@ -1843,11 +2553,17 @@ function buildSheetRows(kind: string) {
       const row = byCase[cid] ||= { id: Number(cid), fields: {}, steps: {} }
       row.deleted_step_ids = sids
     }
+    for (const [cid, steps] of Object.entries(sheetNewSteps.value)) {
+      if (!(steps as any[]).length) continue
+      const row = byCase[cid] ||= { id: Number(cid), fields: {}, steps: {} }
+      row.new_steps = steps
+    }
   }
   return Object.values(byCase).map((row: AnyObj) => {
     const c = pool.find((x: AnyObj) => x.id === row.id)
     return { id: row.id, version: c?.version ?? 1, fields: row.fields,
-             steps: Object.values(row.steps),
+             steps: [...Object.values(row.steps),
+                     ...(row.new_steps || []).map((f: AnyObj) => ({ fields: f }))],
              deleted_step_ids: row.deleted_step_ids || [] }
   })
 }
@@ -1858,7 +2574,7 @@ function snapshotSheet(kind: string, rows: AnyObj[]) {
     return { id: row.id,
       fields: Object.fromEntries(Object.keys(row.fields)
         .map(f => [f, c?.fields[f] ?? null])),
-      steps: (row.steps || []).map((st: AnyObj) => {
+      steps: (row.steps || []).filter((st: AnyObj) => st.id).map((st: AnyObj) => {
         const old = c?.steps?.find((s: AnyObj) => s.id === st.id)
         return { id: st.id, fields: Object.fromEntries(
           Object.keys(st.fields).map(f => [f, old?.fields[f] ?? null])) }
@@ -1870,19 +2586,31 @@ function snapshotSheet(kind: string, rows: AnyObj[]) {
   })
 }
 async function saveSheet(kind: string) {
+  if (sheetEditing.value.startsWith(kind + ':')) await commitEdit(kind)
+  if (sheetDraft.value[kind]) {
+    const d = sheetDraft.value[kind]
+    if (String(d.fields.feature || '').trim() || String(d.fields.title || '').trim()) {
+      if (!await saveSheetDraft(kind)) return
+    } else sheetDraft.value[kind] = null
+  }
   const rows = buildSheetRows(kind)
-  if (!rows.length) { message.value = '表格没有待保存的修改'; return }
+  if (!rows.length) {
+    sheetSavedAt.value[kind] = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    message.value = '表格没有待保存的修改'
+    return
+  }
   const before = snapshotSheet(kind, rows)
   await runBusy('saveSheet:' + kind, () => guard(async () => {
     const r = await api(`/api/cases/${kind}/sheet-save`, { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ rows })) })
     const errs: AnyObj = {}
-    for (const e of r.errors || []) {
-      errs[sheetKey(kind, e.id, e.field)] = e.message
-    }
+    for (const e of r.errors || []) errs[sheetKey(kind, e.id, e.field)] = e.message
     sheetErrors.value = errs
-    if ((r.errors || []).length) nextTick(() => document.querySelector('.sheetgrid td.bad')?.scrollIntoView({ block: 'center', inline: 'center' }))
+    if ((r.errors || []).length) {
+      nextTick(() => document.querySelector('.sheetgrid td.bad')
+        ?.scrollIntoView({ block: 'center', inline: 'center' }))
+    }
     const savedIds = new Set((r.saved || []).map((c: AnyObj) => c.id))
     const edits = { ...sheetEdits.value }
     for (const key of Object.keys(edits)) {
@@ -1891,15 +2619,18 @@ async function saveSheet(kind: string) {
     sheetEdits.value = edits
     if (kind === 'ui') {
       const del = { ...sheetDeletedSteps.value }
-      for (const id of savedIds) delete del[id as number]
+      const ns = { ...sheetNewSteps.value }
+      for (const id of savedIds) { delete del[id as number]; delete ns[id as number] }
       sheetDeletedSteps.value = del
+      sheetNewSteps.value = ns
     }
     sheetUndo.value = { kind, before: before.filter((b: AnyObj) => savedIds.has(b.id)),
       versions: Object.fromEntries((r.saved || []).map((c: AnyObj) => [c.id, c.version])) }
     const nw = showWarnings(r.warnings)
+    sheetSavedAt.value[kind] = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     message.value = r.errors?.length
-      ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存（点红格看原因，改好再保存）${nw ? `，另有 ${nw} 条保存警告见上方` : ''}`
-      : `表格已保存 ${r.saved.length} 条${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
+      ? `已保存 ${r.saved.length} 条，${r.errors.length} 处有误标红未保存（改好再保存）${nw ? `，另有 ${nw} 条保存警告见上方` : ''}`
+      : `已保存 ${sheetSavedAt.value[kind]}${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
     await refreshCurrent()
   }))
 }
@@ -1920,100 +2651,294 @@ async function undoSheet() {
     await refreshCurrent()
   }))
 }
+// UI 表格内加一步（草稿步，保存时后端新建步骤）
+const sheetNewSteps = ref<AnyObj>({})
+function sheetAddStep(c: AnyObj) {
+  if (!canWrite.value) { message.value = '当前账号只能查看，不能新增'; return }
+  pushHistory()
+  const list = sheetNewSteps.value[c.id] || []
+  sheetNewSteps.value = { ...sheetNewSteps.value,
+    [c.id]: [...list, { step_name: '', keyword: '', by: '', value: '', data: '', index: '' }] }
+  message.value = '已加一步，填好点保存'
+}
 async function sheetDeleteStep(c: AnyObj, step: AnyObj) {
-  if (!await askConfirm(`删掉「${c.case_uid} ${c.fields.title || ''}」的这一步「${step.fields.step_name || step.fields.keyword}」？点保存后才真正删除，保存前可不保存放弃。`)) return
+  if (!await askConfirm(`删掉「${c.case_uid} ${c.fields.title || ''}」的这一步「${step.fields.step_name || step.fields.keyword}」？点保存后才真正删除。`)) return
+  pushHistory()
   const cur = sheetDeletedSteps.value[c.id] || []
   sheetDeletedSteps.value = { ...sheetDeletedSteps.value, [c.id]: [...cur, step.id] }
 }
-function uiSheetSteps(c: AnyObj) {
-  const gone = new Set(sheetDeletedSteps.value[c.id] || [])
-  return (c.steps || []).filter((s: AnyObj) => !gone.has(s.id))
+// UI 步骤插入重排（改序号/拖拽）：立即保存顺序，焦点留本行
+async function reorderUiStep(c: AnyObj, from: number, target: number) {
+  const steps = uiSheetSteps(c).filter((s: AnyObj) => s.id)
+  if (Number.isNaN(target)) return
+  target = Math.max(1, Math.min(steps.length, target))
+  if (target === from + 1) return
+  const ordered = [...steps]
+  const [moved] = ordered.splice(from, 1)
+  ordered.splice(target - 1, 0, moved)
+  await guard(async () => {
+    const payloadSteps = ordered.map((s: AnyObj, i: number) => {
+      const fields: AnyObj = { ...s.fields, step_num: i + 1 }
+      for (const f of ['step_name', 'keyword', 'by', 'value', 'data', 'index']) {
+        const key = sheetKey('ui', c.id, f, s.id)
+        if (key in sheetEdits.value) fields[f] = sheetEdits.value[key]
+      }
+      return { id: s.id, fields }
+    })
+    const caseFields: AnyObj = { ...c.fields, sheet: c.sheet, steps: payloadSteps }
+    for (const f of ['feature', 'story', 'title', 'is_true']) {
+      const key = sheetKey('ui', c.id, f)
+      if (key in sheetEdits.value) caseFields[f] = sheetEdits.value[key]
+    }
+    const saved = await api(`/api/cases/ui/${c.id}`, { method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ fields: caseFields })) })
+    showWarnings(saved.warnings)
+    const edits = { ...sheetEdits.value }
+    for (const key of Object.keys(edits)) {
+      if (Number(key.split(':')[1]) === c.id && key.startsWith('ui:')) delete edits[key]
+    }
+    sheetEdits.value = edits
+    await refreshParts(['ui', 'dash'])
+    stepFlash.value = { caseId: c.id, si: target - 1 }
+    setTimeout(() => { stepFlash.value = null }, 1300)
+    message.value = `步骤已移到第 ${target} 步`
+    nextTick(() => {
+      const rows = flatRows('ui')
+      const idx = rows.findIndex(rw => rw.c?.id === c.id && rw.si === target - 1)
+      if (idx >= 0) selectCell('ui', idx, 4)
+    })
+  })
 }
-function sheetHintPicks(field: string): string[] {
-  const picks: AnyObj = {
-    method: ['get', 'post', 'put', 'delete', 'patch'],
-    path: ['/auth/login', '/auth/captcha'],
-    feature: allFeatures.value.slice(0, 6),
-    story: allStories.value.slice(0, 6),
-    by: ['xpath', 'css selector', 'id', 'name'],
-    is_true: ['是', '否'], is_mock: ['是', '否'],
-    order: ['1', '2', '3'], reruns: ['0', '1', '3'],
+// UI 表格步骤拖拽（⋮⋮ 柄，本条内，虚线落点）
+const stepDrag = ref<AnyObj | null>(null)
+const stepFlash = ref<AnyObj | null>(null)
+function stepDragStart(c: AnyObj, si: number, e: PointerEvent) {
+  if (!canWrite.value) return
+  const steps = uiSheetSteps(c)
+  if (steps.length < 2) return
+  e.preventDefault(); e.stopPropagation()
+  const startY = e.clientY
+  let dragging = false, insert = si
+  const move = (ev: PointerEvent) => {
+    if (!dragging && Math.abs(ev.clientY - startY) < 5) return
+    dragging = true
+    document.body.classList.add('dragging-step')
+    const rows = flatRows('ui')
+    const group = rows.map((rw, i) => ({ rw, i })).filter(x => x.rw.c?.id === c.id)
+    insert = group.length
+    for (const g of group) {
+      const el = document.querySelector(`[data-cell="ui:${g.i}:4"]`) as HTMLElement | null
+      if (!el) continue
+      const rect = el.getBoundingClientRect()
+      if (ev.clientY < rect.top + rect.height / 2) { insert = g.rw.si; break }
+    }
+    stepDrag.value = { caseId: c.id, from: si, insert }
   }
-  return picks[field] || []
+  const up = async () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    document.body.classList.remove('dragging-step')
+    const st = stepDrag.value
+    stepDrag.value = null
+    if (!dragging || !st) return
+    const target = st.insert > si ? st.insert : st.insert + 1
+    await reorderUiStep(c, si, Math.max(1, Math.min(steps.length, target)))
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
 }
-function sheetPickValue(v: string) {
-  const cell = sheetHintCell.value || sheetCell.value
-  if (!cell || !cell.simple) return
-  const pool = cell.kind === 'api' ? apiCases.value : uiCases.value
-  const c = pool.find((x: AnyObj) => x.id === cell.caseId)
-  if (!c) return
-  const col = SHEET_COLS[cell.kind].find((x: any[]) => x[0] === cell.field)
-  sheetEditValue.value = v
-  sheetCommit(cell.kind, c, col,
-    cell.stepId ? c.steps?.find((s: AnyObj) => s.id === cell.stepId) : undefined)
+function stepDropClass(c: AnyObj, si: number) {
+  const st = stepDrag.value
+  if (!st || st.caseId !== c.id) return {}
+  const steps = uiSheetSteps(c)
+  return {
+    dragging: st.from === si,
+    'drop-before': st.insert === si,
+    'drop-after': st.insert >= steps.length && si === steps.length - 1,
+  }
 }
-
-function sheetEnterNext(kind: string, c: AnyObj, col: any[], step?: AnyObj, stepIdx?: number) {
-  sheetCommit(kind, c, col, step)
-  const pool = kind === 'api' ? filteredApi.value : filteredUi.value
+// 全选只选当前页、半选同步
+function pageCaseIds(kind: string) {
+  return (kind === 'api' ? sheetApiPage.value.rows : sheetUiPage.value.rows)
+    .map((c: AnyObj) => c.id)
+}
+function selectAllState(kind: string) {
+  const ids = pageCaseIds(kind)
+  const sel = kind === 'api' ? selectedApi.value : selectedUi.value
+  const n = ids.filter(id => sel.includes(id)).length
+  return { checked: ids.length > 0 && n === ids.length,
+           indeterminate: n > 0 && n < ids.length, disabled: !ids.length }
+}
+function toggleSelectAll(kind: string, on: boolean) {
+  const ids = pageCaseIds(kind)
+  if (kind === 'api') selectedApi.value = on ? ids : []
+  else selectedUi.value = on ? ids : []
+}
+// 删除二次确认 + 撤销 toast（10 秒内撤销恢复原编号，超时才真删）
+const pendingDeleteTimers: AnyObj = {}
+async function scheduleDelete(kind: string, cases: AnyObj[]) {
+  if (!cases.length) return
+  await refreshParts(['suites']).catch(() => {})
+  const refSuites = [...new Set(cases.flatMap(c => suitesReferencing(kind, c)))]
+  const names = cases.map(c => `编号 ${c.case_uid}「${c.fields.title || ''}」`)
+  const shown = names.slice(0, 5).join('\n') +
+    (names.length > 5 ? `\n…等共 ${names.length} 条` : '')
+  const warn = refSuites.length
+    ? `\n它被 ${refSuites.length} 个套件引用：${refSuites.join('、')}，确认删除后自动从套件清理引用。`
+    : ''
+  const title = cases.length === 1 ? '删除这条用例？' : `批量删除 ${cases.length} 条用例？`
+  if (!await askConfirm(`${title}\n${shown} 将被删除。${warn}\n删除后 10 秒内可撤销恢复，编号不复用。`)) return
+  const ids = cases.map(c => c.id)
+  pendingDel.value[kind] = [...pendingDel.value[kind], ...ids]
   if (kind === 'api') {
-    const next = pool[pool.findIndex((x: AnyObj) => x.id === c.id) + 1]
-    if (next && col[2]) { sheetEditing.value = sheetKey(kind, next.id, col[0]);
-      sheetEditValue.value = sheetVal(kind, next, col[0]) ?? '';
-      sheetCell.value = makeSheetCell(kind, next, col) }
-    else if (!next) sheetNewDraft('api')
-  } else if (step) {
-    const steps = uiSheetSteps(c); const ns = steps[(stepIdx ?? steps.findIndex((x: AnyObj) => x.id === step.id)) + 1]
-    if (ns && col[2]) { const caseLevel = ['feature','story','title','is_true'].includes(col[0]);
-      sheetEditing.value = sheetKey(kind, c.id, col[0], caseLevel ? undefined : ns.id);
-      sheetEditValue.value = sheetVal(kind, c, col[0], ns) ?? '' }
+    selectedApi.value = selectedApi.value.filter(id => !ids.includes(id))
+    if (editingApi.value && ids.includes(editingApi.value.id)) editingApi.value = null
+  } else {
+    selectedUi.value = selectedUi.value.filter(id => !ids.includes(id))
+    if (editingUi.value && ids.includes(editingUi.value.id)) editingUi.value = null
   }
+  const key = kind + ':' + ids.join(',')
+  const undo = () => {
+    clearTimeout(pendingDeleteTimers[key])
+    delete pendingDeleteTimers[key]
+    pendingDel.value[kind] = pendingDel.value[kind].filter((id: number) => !ids.includes(id))
+    message.value = '已撤销删除'
+  }
+  toast(`已删除${cases.length === 1 ? names[0] : ` ${cases.length} 条用例`}`,
+    '', { actionLabel: '撤销恢复', onAction: undo, ms: 10000 })
+  pendingDeleteTimers[key] = setTimeout(async () => {
+    delete pendingDeleteTimers[key]
+    await guard(async () => {
+      if (cases.length === 1) {
+        await withConfirmRetry(confirm => api(`/api/cases/${kind}/${ids[0]}`,
+          confirm ? { method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirm: true }) } : { method: 'DELETE' }))
+      } else {
+        await withConfirmRetry(confirm => api(`/api/cases/${kind}/batch`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(confirm
+            ? { ids, action: 'delete', confirm: true }
+            : { ids, action: 'delete' }) }))
+      }
+      pendingDel.value[kind] = pendingDel.value[kind]
+        .filter((id: number) => !ids.includes(id))
+      await refreshCurrent()
+    })
+    pendingDel.value[kind] = pendingDel.value[kind]
+      .filter((id: number) => !ids.includes(id))
+    await refreshCurrent().catch(() => {})
+  }, 10000)
 }
-async function sheetDraftEnter(kind: string) {
-  const d = sheetDraft.value[kind]; if (!d) return
-  const keep = { feature: d.fields.feature, story: d.fields.story, method: d.fields.method }
-  await saveSheetDraft(kind)
-  if (!sheetDraft.value[kind]) { sheetNewDraft(kind);
-    Object.assign(sheetDraft.value[kind].fields, keep); refreshDraftPreview(kind) }
+function goRule(kind: string) {
+  guideTab.value = kind
+  page.value = 'guide'
 }
-function sheetCommitComplex() {
-  const cell = sheetHintCell.value || sheetCell.value
-  if (!cell || cell.simple || cell.field === 'id' || !canWrite.value) return
-  sheetEdits.value = { ...sheetEdits.value,
-    [sheetKey(cell.kind, cell.caseId, cell.field)]: cell.value }
-  message.value = '已改（黄色待保存），点保存提交'
+// 填写规则逐列（与表头/表单 ? 同套）
+const RULE_ROWS: AnyObj = {
+  api: [
+    ['编号 id', '自动生成', '选模块立即显示，表格/表单不可编辑；删除后序号不复用', 'login_0001'],
+    ['模块 feature', '必填', '查询已有或输入新名新建', '登录'],
+    ['场景 story', '选填', '查询已有或输入新名新建', '获取验证码'],
+    ['执行顺序 order', '选填', '填数字，越小越先执行', '1'],
+    ['标题 title', '必填', '一句话说清测什么', '正常登录获取token'],
+    ['请求方式 method', '必填', 'get / post / put / patch / delete / head / options / trace / connect', 'post'],
+    ['路径 path', '必填', '与环境 base_url 拼接，可用 {{变量名}}', '/auth/login'],
+    ['请求头 headers', '选填', '字典写法；登录后接口带 token 写 {{token}}', '{"x-auth-token":"{{token}}"}'],
+    ['url参数 params', '选填', '字典写法，拼到网址后面', '{"pageIndex":1,"pageSize":20,"available":"true"}'],
+    ['data参数 data', '选填', '字典写法，表单发送；与 json参数 二选一', '{"password":"your-password","username":"your-username"}'],
+    ['json参数 json', '选填', '字典写法，JSON 发送；与 data参数 二选一', '{"name": "测试仓库"}'],
+    ['文件参数 files', '选填', '字典写法，值填文件路径', '{"file": "data/a.xlsx"}'],
+    ['校验字段 check', '选填', '单断言只填字段名（不带花括号/引号）；多重断言填花括号字典', 'code'],
+    ['预期结果 expected', '选填', '单断言填期望值；多重断言不用填（自动隐藏并清空）', '200'],
+    ['数据库校验内容 sql_check', '选填', '单条写一条 SQL；多条写元组，与数据库预期结果顺序一一对应、条数相等，两列同填同空',
+      "select name from base_data_store_center where code='test_ck_05';"],
+    ['数据库预期结果 sql_expected', '选填', '单条写一个值；多条写元组', '测试仓库5'],
+    ['json提取 jsonExData', '选填', '{"变量名":"响应字段"}，后面用 {{变量名}} 引用', '{"token":"token"}'],
+    ['sql提取 sqlExData', '选填', '从数据库查出存为变量', '{"变量名":"select ..."}'],
+    ['正则提取 reExData', '选填', '从响应文本按正则提取', '{"ck_id": "正则表达式"}'],
+    ['重试次数 reruns', '选填', '填非负整数，0 表示不重试', '0'],
+    ['是否是mock接口 is_mock', '选填', '开关 True / False', 'False'],
+    ['是否执行 is_true', '选填', '开关 True / False', 'True'],
+  ],
+  ui: [
+    ['编号 id', '自动生成', '选模块立即显示，表格/表单不可编辑；删除后序号不复用', 'warehouse_area_001'],
+    ['模块 feature', '必填', '查询已有或输入新名新建', '仓库库区'],
+    ['场景 story', '选填', '查询已有或输入新名新建', '仓库'],
+    ['标题 title', '必填', '一句话说清测什么', '创建仓库'],
+    ['步骤序号 step_num', '自动', '改序号是插入：如 4 改 2，原 2、3 顺势后延；也可拖 ⋮⋮ 排序', '1'],
+    ['步骤名称 step_name', '选填', '这一步做什么，写给人看', '点仓库库区菜单'],
+    ['关键动作 keyword', '必填', '34 个内置关键字之一，下拉选或直接输入；一览见「数据 → UI 关键字」', 'click'],
+    ['断言', '选填', '没有单独断言列，断言就是一步：keyword 选 assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist；期望值填 data，assert_text/assert_element_exist 还要填 by/value（多个加 index），其余不用定位；assert_element_exist 不用填 data',
+      "keyword: assert_text\nby: xpath，value: //div[@role='alert']\ndata: 新增成功"],
+    ['定位方式 by', '选填', '8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text', 'xpath'],
+    ['定位值 value', '选填', '按定位方式填，可用 {{变量名}}', "//span[text()='仓库库区']"],
+    ['输入数据 data', '选填', '输入/断言/提取时填；多值逗号分开，可用 {{变量名}}', '新增成功'],
+    ['组元素索引 index', '选填', '定位到一组元素时取第几个，从 0 开始；单个留空', '1'],
+    ['是否执行 is_true', '选填', '开关 True / False', 'True'],
+  ],
 }
+const KEY_HINTS: AnyObj = {
+  api: [
+    '22 列左右滚动查看全部，编号/标题冻结',
+    '编号自动生成（模块英文名_序号，如 login_0003），不可编辑；删除后序号不复用',
+    '双击单元格直接编辑，或点表格最后一行「＋ 添加行」在表格里加行填写；新增用例走编辑页',
+    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；接口 / UI 分别缓存上次选择的页码和每页条数，刷新恢复；查询时临时回第 1 页且不覆盖缓存，清空查询恢复缓存页码，查询中翻页不缓存；切每页条数回第 1 页并缓存',
+    '左上角全选只选当前页，翻页 / 查询 / 切每页条数后勾选清空',
+    '单行显示时过长内容省略，双击编辑时换行显示，提交后仍单行显示；表上可切换换行显示',
+    '花括号数据与 SQL 自动分色：换行显示时缩进成多行看层级，单行显示时分色省略；单行 SQL 关键字 / 字符串 / 数字同样分色',
+    '说明点 ? 查看，不占填写区',
+  ],
+  ui: [
+    '12 列左右滚动查看全部，编号/标题冻结',
+    '编号自动生成（模块英文名_序号，如 warehouse_area_009），不可编辑；删除后序号不复用',
+    '一条用例多步，勾选框 / 编号 / 模块 / 场景 / 标题合并显示，一个勾选框选整条用例',
+    '双击单元格直接编辑；新增用例走编辑页，表格里点「＋ 添加行」加新行',
+    '断言没有单独列，就是一步：关键动作选 assert_*，期望值填输入数据 data',
+    '改步骤序号是插入：如 4 改 2，原 2、3 顺势后延；只动步骤，前方合并格不动，焦点仍在本行',
+    '子步骤可拖序号旁 ⋮⋮ 上下拖拽排序（只在本条用例内），拖时虚线显示落点，松手插入顺延、步骤序号自动重编，合并格不动，焦点仍在本行',
+    'UI 分页按步骤行数算，整条用例不拆页',
+    '分页默认 10 条/页，可切 20 / 50 / 100 条/页；一屏最多显示 10 条，超过在表格右侧滚动；接口 / UI 分别缓存上次选择的页码和每页条数，刷新恢复；查询时临时回第 1 页且不覆盖缓存，清空查询恢复缓存页码，查询中翻页不缓存；切每页条数回第 1 页并缓存',
+    '左上角全选只选当前页，翻页 / 查询 / 切每页条数后勾选清空',
+    '单行显示时过长内容省略，双击编辑时换行显示，提交后仍单行显示；表上可切换换行显示',
+    '花括号数据自动美化分色：换行显示时缩进成多行看层级，单行显示时分色省略',
+    '操作列「删除」先确认，可撤销',
+  ],
+}
+const SHORTCUTS = [
+  '单击 选格，Shift+单击 选多格', '方向键 / Tab / Enter 移动', '打字或 F2 编辑',
+  'Ctrl+C / Ctrl+V 复制粘贴多格', 'Ctrl+D 或拖右下角小方块向下填充',
+  'Delete 清空', 'Ctrl+S 保存', 'Ctrl+Z 撤销',
+]
+// 表单 check 模式：花括号 = 多断言，隐藏并清空 expected
+const checkIsMulti = computed(() => /[{}]/.test(String(editingApi.value?.fields.check || '')))
+watch(() => editingApi.value?.fields.check, v => {
+  if (editingApi.value && /[{}]/.test(String(v || '')) && editingApi.value.fields.expected) {
+    editingApi.value.fields.expected = ''
+  }
+})
 
 const latest = computed(() => dash.value.latest_run)
 const passRate = computed(() => latest.value && latest.value.total
   ? Math.round(latest.value.passed / latest.value.total * 1000) / 10 + '%' : '—')
 
 async function editApi(c: AnyObj) {
-  editingApi.value = JSON.parse(JSON.stringify(c)); debugResult.value = null
-  wizardStep.value = 1; advancedMode.value = false; appliedTemplateId.value = null
-  easy.value = await api('/api/cases/api/easy-parse', { method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(pidBody({ fields: c.fields })) })
-  snapEdit('api', { f: editingApi.value, e: easy.value })
-}
-// 表单参数类型：默认文本（验证码 1234 保持字符串），选数字/布尔才转换（D-6）
-function typedEasy(): AnyObj {
-  const out = JSON.parse(JSON.stringify(easy.value))
-  for (const grp of ['data', 'params']) for (const row of out[grp] || []) {
-    const t = row.type || 'text'; delete row.type
-    if (t === 'number' && String(row.value).trim() !== '') row.value = Number(row.value)
-    else if (t === 'bool') row.value = ['true', 'True', '1', '是'].includes(String(row.value).trim())
-    else row.value = String(row.value ?? '')
+  const copy = JSON.parse(JSON.stringify(c)); debugResult.value = null
+  for (const col of API_COLS) {
+    const f = col[0]
+    if (f === 'id') continue
+    const v = copy.fields[f]
+    if (!['is_true', 'is_mock'].includes(f)) {
+      copy.fields[f] = v === null || v === undefined ? '' : rawText(v)
+    }
   }
-  return out
+  editingApi.value = copy
+  snapEdit('api', editingApi.value)
 }
-function newApi() { debugResult.value = null; wizardStep.value = 1
-  advancedMode.value = false; appliedTemplateId.value = null; moduleEn.value = ''
-  easy.value = blankEasy()
-  editingApi.value = { id: null, fields: { id: '', feature: '', story: '', order: 1, title: '', method: 'get',
-    path: '', headers: '', params: '', data: '', json: '', files: '', check: '', expected: '',
-    sql_check: '', sql_expected: '', jsonExData: '', sqlExData: '', reExData: '', reruns: 0, is_mock: false, is_true: true } }
-  snapEdit('api', { f: editingApi.value, e: easy.value })
+function newApi() {
+  debugResult.value = null; moduleEn.value = ''; apiIdPreview.value = ''
+  editingApi.value = { id: null, fields: blankApiFields() }
+  snapEdit('api', editingApi.value)
 }
 async function debugApi() {
   debugBusy.value = true; debugResult.value = null
@@ -2021,7 +2946,7 @@ async function debugApi() {
     debugResult.value = await api('/api/cases/api/debug', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(pidBody({ fields: editingApi.value!.fields,
-      easy: advancedMode.value ? undefined : typedEasy(), env_name: envName.value })) })
+        env_name: envName.value })) })
   } catch (err) { debugResult.value = { status: 'failed',
       failures: [String((err as Error).message || err)], log: [] } }
   finally { debugBusy.value = false }
@@ -2031,76 +2956,130 @@ async function saveApi() {
   const f = editingApi.value!.fields
   normalizeFeatureStory(f)
   f.title = String(f.title || '').trim(); f.path = String(f.path || '').trim()
+  if (/[{}]/.test(String(f.check || ''))) f.expected = ''
   const bad = (k: string, m: string) => failField(k, m)
-  if (!f.feature) return bad('api.feature', '模块必填（选已有，或直接手填新名新建，不用回车）')
-  if (!f.title) return bad('api.title', '用例名称必填')
-  if (f.title.length > TITLE_MAX)
-    return bad('api.title', `用例名称太长：${f.title.length}/${TITLE_MAX} 字，删短一点再保存（不会偷偷截断）`)
-  if (!f.path) return bad('api.path', '接口地址必填，如 /auth/login')
-  if (/\s/.test(f.path) || /%%|[<>"^`{|}]/.test(f.path) ||
-      (f.path.includes('://') && !isHttpUrl(f.path.replace(/\{\{[^}]+\}\}/g, 'x'))))
-    return bad('api.path', `接口地址格式不对：「${f.path}」不能有空格或非法字符。相对地址如 /auth/login，完整地址如 https://example.com/login`)
-  if (!editingApi.value!.id && isNewModule(f.feature) &&
-      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim()))
-    return bad('api.module_en', '新模块需要英文名作编号前缀，如 order（小写字母开头）')
-  if (f.reruns !== '' && f.reruns !== null && !inRange(f.reruns, 0, 10))
-    return bad('api.reruns', '失败重试次数填 0~10 的整数（默认 0）')
-  if (f.json && String(f.json).trim() &&
-      !String(f.json).includes('{{')) {
-    try { JSON.parse(String(f.json)) } catch {
-      return bad('api.json', 'JSON 请求体格式不对：检查逗号和引号，如 {"username": "admin"}，改好再保存') }
+  if (!f.feature) return bad('api.feature', '模块必填（查询已有，或输入新名新建）')
+  if (!f.title) return bad('api.title', '标题必填')
+  if (f.title.length > TITLE_MAX) {
+    return bad('api.title', `标题太长：${f.title.length}/${TITLE_MAX} 字，删短一点再保存`)
   }
-  if (!advancedMode.value) {
-    for (const [i, row] of (easy.value.assertions || []).entries()) {
-      for (const param of methodParams('api', row.type))
-        if (param.required && !String(row[param.key] ?? '').trim())
-          return bad('api.assertions',
-            `第 ${i + 1} 条检查「${assertMeta(row.type).label}」的「${param.label}」还没填，填上或删掉这一条（空着保存会被丢掉，看起来像检查了其实没有）`)
-    }
-    for (const [i, row] of (easy.value.sql_assertions || []).entries())
-      if (!!String(row.sql || '').trim() !== !!String(row.expected || '').trim())
-        return bad('api.assertions', `第 ${i + 1} 条查库检查要 SQL 和期望包含都填，或整行删掉`)
-    for (const [i, row] of (easy.value.extracts || []).entries())
-      if (!!String(row.name || '').trim() !== !!String(row.expression || '').trim())
-        return bad('api.extracts', `第 ${i + 1} 个保存变量要名字和取法都填，或整行删掉`)
-    for (const grp of ['data', 'params']) for (const row of easy.value[grp] || [])
-      if (row.type === 'number' && String(row.value).trim() !== '' &&
-          Number.isNaN(Number(row.value)))
-        return bad('api.path', `参数「${row.key}」选了数字类型，但填的「${row.value}」不是数字`)
-  } else if (String(f.check || '').trim() && !String(f.expected || '').trim() &&
-             !String(f.check).trim().startsWith('{')) {
-    return bad('api.expected', '断言填了但期望值是空的：填上期望值，或清空断言')
+  if (!f.method) return bad('api.method', '请求方式必填')
+  if (!f.path) return bad('api.path', '路径必填，如 /auth/login')
+  if (!editingApi.value!.id && isNewModule(f.feature) &&
+      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim())) {
+    return bad('api.module_en', '新模块需要英文名作编号前缀，如 order（小写字母开头）')
+  }
+  if (f.reruns !== '' && f.reruns !== null && !inRange(f.reruns, 0, 20)) {
+    return bad('api.reruns', '重试次数填非负整数，0 表示不重试')
+  }
+  if (String(f.check || '').trim() && !/[{}]/.test(String(f.check)) &&
+      !String(f.expected || '').trim()) {
+    return bad('api.expected', '单断言要填预期结果，或清空校验字段')
   }
   if (!await confirmDuplicateTitle('api', f.title, editingApi.value!.id)) return
   if (!await confirmUndefinedVars()) return
   await runBusy('saveApi', () => guard(async () => {
-  const c = editingApi.value!
-  const body = JSON.stringify(pidBody({ fields: c.fields,
-    module_en: c.id ? undefined : moduleEn.value,
-    easy: advancedMode.value ? undefined : typedEasy() }))
-  const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body }
-  const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
-  await recordTemplateApply('case', saved)
-  rememberModuleEn(c.fields.feature, moduleEn.value)
-  const nw = showWarnings(saved.warnings)
-  await refreshCurrent()
-  message.value = `接口用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
-  editingApi.value = null; snapEdit('api', null)
+    const c = editingApi.value!
+    const fields = { ...c.fields }
+    for (const k of ['order', 'reruns']) {
+      fields[k] = fields[k] === '' || fields[k] === null ? '' : Number(fields[k])
+    }
+    const body = JSON.stringify(pidBody({ fields,
+      module_en: c.id ? undefined : moduleEn.value }))
+    const opts = { method: c.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' }, body }
+    const saved = await api(c.id ? `/api/cases/api/${c.id}` : '/api/cases/api', opts)
+    rememberModuleEn(c.fields.feature, moduleEn.value)
+    const nw = showWarnings(saved.warnings)
+    await refreshCurrent()
+    message.value = `接口用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
+    editingApi.value = null; snapEdit('api', null)
   }))
 }
 function editUi(c: AnyObj) {
-  editingUi.value = JSON.parse(JSON.stringify(c)); wizardStep.value = 1
-  appliedTemplateId.value = null; snapEdit('ui', editingUi.value)
+  const copy = JSON.parse(JSON.stringify(c))
+  if (!copy.steps?.length) copy.steps = [{ fields: blankStepFields() }]
+  copy.steps.forEach((s: AnyObj, i: number) => {
+    s.fields = { ...blankStepFields(), ...s.fields, step_num: i + 1 }
+    for (const f of ['step_name', 'keyword', 'by', 'value', 'data', 'index']) {
+      const v = s.fields[f]
+      s.fields[f] = v === null || v === undefined ? '' : rawText(v)
+    }
+  })
+  editingUi.value = copy
+  snapEdit('ui', editingUi.value)
 }
-function moveUiStep(i: number, dir: number) {
-  const steps = editingUi.value!.steps; const to = i + dir
-  if (to < 0 || to >= steps.length) return
-  ;[steps[i], steps[to]] = [steps[to], steps[i]]
-  steps.forEach((x: AnyObj, n: number) => x.fields.step_num = n + 1)
+function blankStepFields(): AnyObj {
+  return { step_num: 1, step_name: '', keyword: '', by: '', value: '', data: '', index: '' }
 }
-function newUi() { wizardStep.value = 1; appliedTemplateId.value = null; moduleEn.value = ''
-  editingUi.value = { id: null, sheet: 'Sheet1', fields: { id: '', feature: '', story: '', title: '', is_true: true },
-    steps: [{ fields: { step_num: 1, step_name: '', keyword: 'open', by: '', value: '', data: '', index: null } }] }
+function renumSteps(focusIdx?: number) {
+  const steps = editingUi.value?.steps || []
+  steps.forEach((s: AnyObj, i: number) => { s.fields.step_num = i + 1 })
+  if (focusIdx !== undefined) {
+    nextTick(() => {
+      const card = document.querySelectorAll('.stepcard')[focusIdx] as HTMLElement | undefined
+      card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      card?.querySelector<HTMLElement>('.stepseq')?.focus({ preventScroll: true })
+    })
+  }
+}
+function moveUiStepTo(from: number, target: number) {
+  const steps = editingUi.value!.steps
+  target = Math.max(1, Math.min(steps.length, target))
+  const [moved] = steps.splice(from, 1)
+  steps.splice(target - 1, 0, moved)
+  renumSteps(target - 1)
+}
+function addUiStep() {
+  const steps = editingUi.value!.steps
+  steps.push({ fields: { ...blankStepFields(), step_num: steps.length + 1 } })
+  renumSteps(steps.length - 1)
+}
+const cardDrag = ref<AnyObj | null>(null)
+function cardDragStart(i: number, e: PointerEvent) {
+  const steps = editingUi.value?.steps || []
+  if (steps.length < 2) return
+  e.preventDefault()
+  const startY = e.clientY
+  let dragging = false, insert = i
+  const move = (ev: PointerEvent) => {
+    if (!dragging && Math.abs(ev.clientY - startY) < 5) return
+    dragging = true
+    document.body.classList.add('dragging-step')
+    const cards = Array.from(document.querySelectorAll('.stepcard'))
+    insert = cards.length
+    for (let j = 0; j < cards.length; j++) {
+      const rect = cards[j].getBoundingClientRect()
+      if (ev.clientY < rect.top + rect.height / 2) { insert = j; break }
+    }
+    cardDrag.value = { from: i, insert }
+  }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    document.body.classList.remove('dragging-step')
+    const st = cardDrag.value
+    cardDrag.value = null
+    if (!dragging || !st) return
+    const target = st.insert > i ? st.insert : st.insert + 1
+    moveUiStepTo(i, Math.max(1, Math.min(steps.length, target)))
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+function cardDropClass(i: number) {
+  const st = cardDrag.value
+  const n = editingUi.value?.steps?.length || 0
+  if (!st) return {}
+  return { dragging: st.from === i, 'drop-before': st.insert === i,
+           'drop-after': st.insert >= n && i === n - 1 }
+}
+const circled = (n: number) => String.fromCodePoint(0x2460 + n - 1)
+function newUi() {
+  moduleEn.value = ''; uiIdPreview.value = ''
+  editingUi.value = { id: null, sheet: 'Sheet1',
+    fields: { id: '', feature: '', story: '', title: '', is_true: true },
+    steps: [{ fields: blankStepFields() }] }
   snapEdit('ui', editingUi.value)
 }
 async function saveUi() {
@@ -2108,37 +3087,38 @@ async function saveUi() {
   const f = editingUi.value!.fields
   normalizeFeatureStory(f); f.title = String(f.title || '').trim()
   const bad = (k: string, m: string) => failField(k, m)
-  if (!f.feature) return bad('ui.feature', '模块必填（选已有，或直接手填新名新建，不用回车）')
-  if (!f.title) return bad('ui.title', '用例名称必填')
-  if (f.title.length > TITLE_MAX)
-    return bad('ui.title', `用例名称太长：${f.title.length}/${TITLE_MAX} 字，删短一点再保存（不会偷偷截断）`)
+  if (!f.feature) return bad('ui.feature', '模块必填（查询已有，或输入新名新建）')
+  if (!f.title) return bad('ui.title', '标题必填')
+  if (f.title.length > TITLE_MAX) {
+    return bad('ui.title', `标题太长：${f.title.length}/${TITLE_MAX} 字，删短一点再保存`)
+  }
   for (const [i, st] of (editingUi.value!.steps || []).entries()) {
-    const kw = st.fields.keyword
-    if (stepNeeds(kw).by && (!String(st.fields.by || '').trim() || !String(st.fields.value || '').trim()))
-      return bad('ui.steps', `第 ${i + 1} 步「${kw}」还没定位元素：选一种找法并填看到的文字，保存后重开能核对`)
-    if (['assert_text', 'assert_alert_text', 'assert_url', 'assert_title'].includes(kw) &&
-        !String(st.fields.data || '').trim())
-      return bad('ui.steps', `第 ${i + 1} 步检查的期望文字还没填，填上或删掉这一步（空着等于没检查）`)
-    if (['extract_text', 'get_attribute'].includes(kw) && !String(st.fields.data || '').trim())
-      return bad('ui.steps', `第 ${i + 1} 步提取还没填存成什么变量，如 {'order_no': 'text'}`)
+    if (!String(st.fields.keyword || '').trim()) {
+      return bad('ui.steps', `第 ${i + 1} 步关键动作必填，下拉选或直接输入`)
+    }
   }
   if (!await confirmDuplicateTitle('ui', f.title, editingUi.value!.id)) return
   if (!await confirmUndefinedVars()) return
   if (!editingUi.value!.id && isNewModule(f.feature) &&
-      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim()))
+      !/^[a-z][a-z0-9_]*$/.test(String(moduleEn.value || '').trim())) {
     return bad('ui.module_en', '新模块需要英文名作编号前缀，如 warehouse（小写字母开头）')
+  }
   await runBusy('saveUi', () => guard(async () => {
-  const c = editingUi.value!
-  const fields = { ...c.fields, sheet: c.sheet, steps: c.steps }
-  const opts = { method: c.id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
-                 body: JSON.stringify(pidBody({ fields, module_en: c.id ? undefined : moduleEn.value })) }
-  const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
-  await recordTemplateApply('case', saved)
-  rememberModuleEn(c.fields.feature, moduleEn.value)
-  const nw = showWarnings(saved.warnings)
-  await refreshCurrent()
-  message.value = `UI 用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
-  editingUi.value = null; snapEdit('ui', null)
+    const c = editingUi.value!
+    const steps = c.steps.map((s: AnyObj, i: number) => ({
+      ...(s.id ? { id: s.id } : {}),
+      fields: { ...s.fields, step_num: i + 1,
+        index: s.fields.index === '' ? '' : Number(s.fields.index) } }))
+    const fields = { ...c.fields, sheet: c.sheet || 'Sheet1', steps }
+    const opts = { method: c.id ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(pidBody({ fields, module_en: c.id ? undefined : moduleEn.value })) }
+    const saved = await api(c.id ? `/api/cases/ui/${c.id}` : '/api/cases/ui', opts)
+    rememberModuleEn(c.fields.feature, moduleEn.value)
+    const nw = showWarnings(saved.warnings)
+    await refreshCurrent()
+    message.value = `UI 用例「${saved.case_uid} ${saved.fields?.title || ''}」已保存${nw ? `，有 ${nw} 条保存警告见上方` : ''}`
+    editingUi.value = null; snapEdit('ui', null)
   }))
 }
 function importColLabel(col: string) {
@@ -2576,6 +3556,7 @@ function shardPreview(ds: AnyObj | null, shardKey: string) {
 }
 // --- 傻瓜式填写整包：向导/变量池/数据资产/影响清单 -------------------------------
 const keywords = ref<AnyObj[]>([])
+const builtinKeywords = ref<AnyObj[]>([])
 const assertionTemplates = ref<AnyObj[]>([])
 const assertionMethods = ref<AnyObj[]>([])
 const caseTemplates = ref<AnyObj[]>([])
@@ -2975,6 +3956,11 @@ function copyImpactList(refs: AnyObj[]) {
 }
 
 // 关键字增删改查
+const filteredBuiltinKeywords = computed(() => builtinKeywords.value.filter(k =>
+  (!keywordCategory.value || k.category === keywordCategory.value) &&
+  (!keywordQuery.value || k.name.includes(keywordQuery.value) ||
+   (k.description || '').includes(keywordQuery.value) ||
+   (k.param_example || '').includes(keywordQuery.value))))
 const filteredKeywords = computed(() => keywords.value.filter(k =>
   (!keywordCategory.value || k.category === keywordCategory.value) &&
   (!keywordQuery.value || k.name.includes(keywordQuery.value) ||
@@ -3331,7 +4317,7 @@ const navGroups = [
     { key: 'schedules', label: '定时任务' } ] },
   { group: '数据', icon: 'M8 3c-3 3-3 6 0 9-3 3-3 6 0 9M16 3c3 3 3 6 0 9 3 3 3 6 0 9', items: [
     { key: 'vars', label: '变量管理' },
-    { key: 'keywords', label: '关键字' },
+    { key: 'keywords', label: 'UI 关键字' },
     { key: 'caseTemplates', label: '用例模板' } ] },
   { group: '环境', icon: 'M12 3c5 0 8 1.3 8 3s-3 3-8 3-8-1.3-8-3 3-3 8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3', items: [
     { key: 'env', label: '环境与数据库' } ] },
@@ -3340,8 +4326,7 @@ const navGroups = [
   { group: '系统', icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21c0-3.5 2.7-5 6-5s6 1.5 6 5M16 4a4 4 0 0 1 0 7M21 21c0-3-1.8-4.6-4-5', items: [
     { key: 'users', label: '用户与成员' },
     { key: 'logs', label: '操作日志' },
-    { key: 'backup', label: '备份恢复' },
-    { key: 'guide', label: '填写说明' } ] },
+    { key: 'backup', label: '备份恢复' } ] },
 ]
 // --- 操作使用优化（通用 UX，不加业务逻辑）-----------------------------------
 // 搜索：输入防抖自动搜（300ms），回车立即搜，Esc/× 清空
@@ -3351,8 +4336,8 @@ const debounceTimers: Record<string, any> = {}
 function debounceApply(key: string, apply: () => void) {
   clearTimeout(debounceTimers[key]); debounceTimers[key] = setTimeout(apply, 300)
 }
-watch(queryInput, v => debounceApply('api', () => { query.value = v.trim() }))
-watch(uiQueryInput, v => debounceApply('ui', () => { uiQuery.value = v.trim() }))
+watch(queryInput, v => { query.value = v.trim() })
+watch(uiQueryInput, v => { uiQuery.value = v.trim() })
 watch(keywordQueryInput, v => debounceApply('kw', () => { keywordQuery.value = v.trim() }))
 watch(impactSearchInput, v => debounceApply('impact', () => {
   impactSearch.value = v.trim()
@@ -3434,6 +4419,8 @@ watch([editingApi, editingUi, suiteEdit, variableEdit, mockEdit, envEdit, dsEdit
 // 键盘：/ 聚焦搜索；Ctrl+S 保存当前编辑；Esc 关弹窗；表单回车提交（多行文本除外）
 function saveCurrentEdit() {
   if (!canWrite.value && !isGlobalAdmin.value) return
+  if (page.value === 'api' && !editingApi.value && caseView.value.api === 'sheet') return saveSheet('api')
+  if (page.value === 'ui' && !editingUi.value && caseView.value.ui === 'sheet') return saveSheet('ui')
   if (editingApi.value) return guard(saveApi)
   if (editingUi.value) return guard(saveUi)
   if (keywordEdit.value) return saveKeyword()
@@ -3466,7 +4453,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && target.tagName === 'INPUT') {
     const input = target as HTMLInputElement
     if (['checkbox', 'radio', 'file'].includes(input.type)) return
-    if (input.classList.contains('search')) return  // 搜索框回车由各自处理
+    if (input.classList.contains('search') || input.classList.contains('celledit')) return
     const card = input.closest('.card, .c2form, .modal')
     const btn = card && Array.from(card.querySelectorAll('button.btn'))
       .find((b: any) => /^(保存|创建)/.test(b.textContent.trim()) && !b.disabled)
@@ -3568,7 +4555,8 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     <button class="chip navtoggle" @click="toggleNav" :aria-expanded="navOpen"
       :title="navOpen ? '收起左侧导航' : '展开左侧导航'">{{ navOpen ? '收起导航' : '展开导航' }}</button>
     <div class="toasts"><div v-for="t in toasts" :key="t.id" class="toast" :class="t.kind"
-      @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.kind === 'ok' ? '✓ ' : '⚠ ' }}{{ t.text }}</div></div>
+      @click="toasts = toasts.filter(x => x.id !== t.id)">{{ t.kind === 'ok' ? '✓ ' : '⚠ ' }}{{ t.text }}<button v-if="t.actionLabel" class="toast-action"
+        @click.stop="t.onAction && t.onAction(); toasts = toasts.filter(x => x.id !== t.id)">{{ t.actionLabel }}</button></div></div>
     <div v-if="confirmState" class="mask" style="z-index:80" @click.self="settleConfirm(false)">
       <div class="modal confirmmodal">
         <p style="white-space:pre-wrap;margin:0 0 18px;line-height:1.7">{{ confirmState.text }}</p>
@@ -3714,53 +4702,46 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'api'">
-      <div class="top"><h1>接口用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="openImport">导入用例</button>
-        <button class="btn ghost" title="导出当前项目全部接口用例（不受筛选影响），文件 api_cases.xlsx"
-          @click="exportCases('api')">导出全部用例</button>
-        <button class="btn ghost" @click="download('/api/template/api', 'api_template.xlsx', '接口用例模板已下载：api_template.xlsx（22 列）')">下载用例模板</button>
-        <button class="btn" @click="newApi">＋ 新建用例</button>
-        <div class="sub">Excel 22 列，导入导出无损往返；导出为当前项目全部（不受筛选影响）。执行在本地平台服务上发真实请求。</div></div>
+      <div class="top"><h1>接口用例</h1>
+        <div class="sub">Excel 22 列，导入导出无损往返；导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-        <label class="mut">并发数（默认 1）
+        <label class="mut">并发数
           <input type="number" min="1" max="16" v-model.number="concurrency" style="width:58px;padding:6px 8px;border:1px solid var(--line);border-radius:999px;background:var(--panel)"></label>
         <button class="btn" :disabled="!selectedApi.length || !canWrite || isBusy('runApi')"
-          :title="canWrite ? '在本地平台服务上执行选中用例' : '仅查看账号不能执行'"
           @click="runApi(selectedApi)">▶ 执行选中（{{ selectedApi.length }}）</button>
         <button class="btn ghost" :disabled="!canWrite || isBusy('runApi')"
-          :title="canWrite ? '在本地平台服务上执行全部接口用例' : '仅查看账号不能执行'"
           @click="runApi()">▶ 全部执行</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','disable')">批量停用</button>
-        <button class="chip" :disabled="!selectedApi.length || !canWrite" @click="batchCases('api','delete')">批量删除</button>
-        <span class="mut">并发 1 为串行（默认）；并发 &gt;1 时变量不跨用例传递，含变量提取/引用的用例有顺序依赖，执行时会给出提示。列表里拖拽行可重排顺序并自动保存（编号不变）。</span></div>
-      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="queryInput" placeholder="搜索标题 / 路径 / 模块（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button v-if="queryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('api')">×</button></span>
-        <button class="chip" :class="{ on: !featureFilter }" @click="featureFilter = ''">全部</button>
-        <button v-for="f in features" :key="f" class="chip" :class="{ on: featureFilter === f }" @click="featureFilter = f">{{ f }}</button></div>
-      <div class="toolbar">
-        <button class="chip" :class="{ on: caseView.api === 'sheet' }" @click="setCaseView('api', 'sheet')">表格视图</button>
-        <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表视图</button>
+        <button class="chip" @click="download('/api/template/api', 'api_template.xlsx', '接口用例模板已下载：api_template.xlsx（22 列）')">下载模板</button>
         <template v-if="caseView.api === 'sheet'">
-          <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button>
-          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('api') || isBusy('saveSheet:api')"
-            :title="isBusy('saveSheet:api') ? '保存中…' : '保存表格修改'" :aria-busy="isBusy('saveSheet:api')"
+          <button class="btn" :disabled="!canWrite || isBusy('saveSheet:api')"
             @click="saveSheet('api')">保存</button>
           <span class="mut" v-if="sheetDirtyCount('api')">{{ sheetDirtyCount('api') }} 处未保存修改（黄色）</span>
+          <span class="mut" v-if="sheetSavedAt.api && !sheetDirtyCount('api')">已保存 {{ sheetSavedAt.api }}</span>
           <button class="chip" v-if="sheetUndo?.kind === 'api'" @click="undoSheet">撤销上次保存</button>
-          <button class="chip" @click="showSheetCols('api', true)">全部列</button>
-          <button class="chip" @click="showSheetCols('api', false)">常用列</button>
-          <button class="chip" @click="showSheetCols('ui', true)">全部列</button>
-          <button class="chip" @click="showSheetCols('ui', false)">常用列</button>
-          <details class="colpick"><summary class="chip">显示列</summary>
-            <div class="colpickbox">
-              <label v-for="col in SHEET_COLS.api" :key="col[0]">
-                <input type="checkbox" :checked="sheetCols.api.includes(col[0])"
-                  @change="toggleSheetCol('api', col[0], ($event.target as HTMLInputElement).checked)">
-                {{ col[1] }}</label>
-            </div></details>
-          <span class="mut">点格直接改，回车到下一行，可粘贴多行；悬浮才出提示图标，复杂字段在提示里填原始写法。</span>
         </template>
+      </div>
+      <div class="toolbar sheetbar">
+        <button class="chip" :class="{ on: caseView.api === 'sheet' }" @click="setCaseView('api', 'sheet')">表格</button>
+        <button class="chip" :class="{ on: caseView.api === 'list' }" @click="setCaseView('api', 'list')">列表</button>
+        <span class="sp" style="flex:1"></span>
+        <span class="searchwrap sheetsearch"><input class="search" v-model="queryInput"
+          placeholder="查询：编号 / 模块 / 场景 / 标题 / 路径"
+          @keyup.enter="searchEnter('api')" @keyup.esc="searchClear('api')"><button type="button"
+          class="searchbtn" aria-label="查询" title="查询" @click="searchEnter('api')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button></span>
+        <span class="mut" v-if="query">找到 {{ filteredApi.length }} 条</span>
+        <button class="chip danger-chip" :disabled="!selectedApi.length || !canWrite"
+          @click="batchCases('api','delete')">批量删除（已选 {{ selectedApi.length }}）</button>
+        <button class="btn ghost" @click="openImport">导入 Excel</button>
+        <button class="btn ghost" title="导出当前项目全部接口用例（不受查询影响），文件 api_cases.xlsx"
+          @click="exportCases('api')">导出 Excel</button>
+        <button class="btn" :disabled="!canWrite" @click="newApi">新增用例</button>
+        <DropMenu v-if="caseView.api === 'sheet'" :model-value="sheetWrapMode.api" label="单行格式切换"
+          :options="[{ label: '换行显示', value: 'wrap' }, { label: '单行显示', value: 'single' }]"
+          @update:model-value="(v: any) => sheetWrapMode.api = v" />
+        <a class="rulelink" href="#" @click.prevent="goRule('api')">填写规则</a>
       </div>
       <div class="card guidecard" v-if="sheetNewModule?.kind === 'api'">
         <b>新模块「{{ sheetNewModule.feature }}」</b>
@@ -3771,91 +4752,114 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             style="max-width:220px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel)">
           <button class="btn" @click="confirmSheetNewModule">记住英文名</button>
           <button class="chip" @click="sheetNewModule = null">稍后再填</button>
-          <button class="chip" @click="setCaseView('api', 'list')">去列表新增用例</button>
         </div>
       </div>
       <div v-if="caseView.api === 'sheet'" class="sheetwrap"
-        @paste="sheetPaste('api', $event)" @dragover.prevent @drop.prevent="onImportDrop">
-        <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
-          <tr><th class="rn"></th><th v-for="col in visibleCols('api')" :key="col[0]"
-            :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th></tr>
-          <tr v-for="(c, ri) in filteredApi" :key="c.id">
-            <td class="rn">{{ ri + 3 }}</td>
-            <td v-for="col in visibleCols('api')" :key="col[0]"
-              :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title',
-                        dirty: sheetKey('api', c.id, col[0]) in sheetEdits,
-                        bad: sheetErrors[sheetKey('api', c.id, col[0])],
-                        sel: sheetCell?.kind === 'api' && sheetCell.caseId === c.id && sheetCell.field === col[0],
-                        complex: !col[2] }"
-              :title="sheetErrors[sheetKey('api', c.id, col[0])] || ''"
-              @mouseenter="sheetHover('api', c, col, undefined, undefined, $event)"
-              @mouseleave="sheetLeave"
-              @click="sheetSelect('api', c, col, undefined, undefined, $event)"
-              @dblclick="sheetDblClick('api', c, col, undefined, undefined, $event)">
-              <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'api' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] }"
-                title="填写提示（点击固定/收起）" aria-label="填写提示"
-                @click.stop="sheetCornerToggle('api', c, col, undefined, undefined, $event)">?</button>
-              <template v-if="sheetEditing === sheetKey('api', c.id, col[0])">
-                <select v-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetEditValue"
-                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetEnterNext('api', c, col)">
-                  <option v-for="o in (col[0] === 'method' ? ['get','post','put','delete','patch'] : [true, false])"
-                    :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
-                <input v-else v-model="sheetEditValue" autofocus
-                  @blur="sheetCommit('api', c, col)" @keyup.enter="sheetEnterNext('api', c, col)"
-                  @keyup.esc="sheetEditing = ''">
-              </template>
-              <span v-else>{{ sheetDisplay('api', c, col[0]) }}</span>
-            </td>
-          </tr>
-          <tr v-if="sheetDraft.api" class="draftrow">
-            <td class="rn">新</td>
-            <td v-for="col in visibleCols('api')" :key="col[0]">
-              <span v-if="col[0] === 'id'" class="mono">{{ sheetDraft.api.preview || '选模块后生成' }}</span>
-              <select v-else-if="['method','is_true','is_mock'].includes(col[0])" v-model="sheetDraft.api.fields[col[0]]">
-                <option v-for="o in (col[0] === 'method' ? ['get','post','put','delete','patch'] : [true, false])"
-                  :key="String(o)" :value="o">{{ col[0] === 'method' ? o : (o ? '是' : '否') }}</option></select>
-              <input v-else-if="col[2]" v-model="sheetDraft.api.fields[col[0]]"
-                :list="col[0] === 'feature' ? 'api-feature-list' : undefined"
-                :placeholder="col[0] === 'feature' ? '选已有模块，或输入新名新建' : col[1]"
-                @input="col[0] === 'feature' && onDraftFeature('api')" @change="col[0] === 'feature' && refreshDraftPreview('api')" @keyup.enter="sheetDraftEnter('api')">
-              <span v-else class="mut">保存后补</span>
-            </td>
-          </tr>
-          <tr v-if="sheetDraft.api"><td class="rn"></td>
-            <td :colspan="visibleCols('api').length">
-              <button class="btn" :disabled="isBusy('saveDraft:api')" @click="saveSheetDraft('api')">保存</button>
-              <button class="chip" @click="cancelSheetDraft('api')">取消</button>
-              <span class="mut">编号 {{ sheetDraft.api.preview || '选模块后生成' }}，保存后一致</span>
-              <template v-if="isNewModule(sheetDraft.api.fields.feature)">
-                <span class="mut">新模块需英文名（编号前缀）：</span>
-                <input class="mono" v-model="sheetDraft.api.module_en" placeholder="如 order"
-                  style="max-width:180px" @input="onDraftFeature('api')">
-              </template></td></tr>
-        </table>
-        <datalist id="api-feature-list"><option v-for="f in features" :key="f" :value="f"></option></datalist>
-        <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">
-          没有符合条件的接口用例，可能是搜索/模块筛选太严
-          <button class="chip" @click="clearFilters('api')">一键清除全部筛选</button>
-          <button class="chip" :disabled="!canWrite" @click="sheetNewDraft('api')">＋ 新增一条用例</button></div></div>
-        <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'api'" class="hintcard"
-          :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
-          @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
-          <button class="xbtn" style="float:right" title="关闭提示" aria-label="关闭提示" @click="sheetHintClose">×</button>
-          <b>{{ sheetHintCell.header }}</b>
-          <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 在下面填，改黄后保存' }}</p>
-          <p>{{ guideEntry('api', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
-          <p class="mut">举例：<span class="mono">{{ guideEntry('api', sheetHintCell.field)?.example || '—' }}</span></p><p class="mut" v-if="!sheetHintCell.simple">熟手可直接填原始写法，与列表里人话拼装等效，保存后以这里为准。</p>
-          <div v-if="!sheetHintCell.simple && sheetHintCell.field !== 'id'">
-            <textarea class="mono" rows="4" v-model="sheetHintCell.value" style="width:100%"
-              :placeholder="'按举例格式填'"></textarea>
-            <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
-          </div>
-          <div v-if="sheetHintCell.simple && sheetHintPicks(sheetHintCell.field).length">
-            <span class="mut">点选填入：</span>
-            <button class="chip" v-for="v in sheetHintPicks(sheetHintCell.field)" :key="v"
-              @click="sheetPickValue(v)">{{ v }}</button>
-          </div>
-        </aside>
+        @paste="sheetPaste('api', $event)" @keydown="sheetKeydown('api', $event)"
+        @dragover.prevent @drop.prevent="onImportDrop">
+        <div class="card sheetcard" :class="{ 'wrap-mode': sheetWrapMode.api === 'wrap' }">
+          <table class="sheetgrid api-grid">
+            <tr><th class="chk fz-chk"><input type="checkbox" title="全选当前页" aria-label="全选当前页"
+                :checked="selectAllState('api').checked"
+                :indeterminate="selectAllState('api').indeterminate"
+                :disabled="selectAllState('api').disabled"
+                @change="toggleSelectAll('api', ($event.target as HTMLInputElement).checked)"></th>
+              <th v-for="col in API_COLS" :key="col[0]"
+                :class="['col-' + col[0], { 'fz-id': col[0] === 'id', 'fz-title': col[0] === 'title', 'has-q': col[2] }]">
+                {{ col[1] }}<span class="f">{{ col[0] }}</span>
+                <FieldQ v-if="col[2]" kind="api" :field="col[0]" /></th>
+              <th class="fz-op">操作</th></tr>
+            <tr v-for="(row, r) in flatRows('api')" :key="row.draft ? 'draft' : row.c.id"
+              :class="{ draftrow: row.draft }">
+              <td class="chk fz-chk"><input v-if="!row.draft" type="checkbox" aria-label="选择本行"
+                :checked="selectedApi.includes(row.c.id)"
+                @click.stop
+                @change="toggleSelect('api', row.c.id, ($event.target as HTMLInputElement).checked)"></td>
+              <td v-for="(col, ci) in API_COLS" :key="col[0]" tabindex="-1"
+                :data-cell="`api:${r}:${ci}`"
+                :class="['col-' + col[0], cellClass('api', r, ci),
+                  { 'fz-id': col[0] === 'id', 'fz-title': col[0] === 'title',
+                    idcell: col[0] === 'id', editing: sheetEditing === `api:${r}:${ci}`,
+                    dirty: !row.draft && sheetKey('api', row.c.id, col[0]) in sheetEdits,
+                    bad: !row.draft && sheetErrors[sheetKey('api', row.c.id, col[0])] }]"
+                :title="(!row.draft && sheetErrors[sheetKey('api', row.c.id, col[0])]) ||
+                  (col[0] === 'id' ? '编号自动生成，不可编辑' : '')"
+                @click="selectCell('api', r, ci, $event.shiftKey)"
+                @dblclick="startEdit('api', r, ci)">
+                <template v-if="sheetEditing === `api:${r}:${ci}`">
+                  <select v-if="col[0] === 'method'" class="celledit" v-model="sheetEditValue"
+                    @input="row.draft && col[0] === 'feature' && (sheetDraft.api.fields.feature = sheetEditValue, onDraftFeature('api'))"
+                    @blur="commitEdit('api')" @keyup.enter="commitEdit('api', true)"
+                    @keyup.esc="cancelEditCell('api')">
+                    <option value=""></option>
+                    <option v-for="m in METHODS" :key="m" :value="m">{{ m }}</option></select>
+                  <span v-else-if="isCodeField(col[0]) || String(sheetEditValue).length > 28"
+                    class="celledit-wrap"
+                    @focusout="($event.relatedTarget as HTMLElement)?.closest?.('.celledit-wrap') || commitEdit('api')"
+                    @keydown.enter="($event.ctrlKey || $event.metaKey || !/[{(]/.test(String(sheetEditValue))) && ($event.preventDefault(), commitEdit('api', true))"
+                    @keydown.esc="cancelEditCell('api')">
+                    <CodeArea v-model="sheetEditValue" :rows="3" /></span>
+                  <input v-else class="celledit" v-model="sheetEditValue"
+                    :list="col[0] === 'feature' ? 'api-feature-list' : col[0] === 'story' ? 'api-story-list' : undefined"
+                    :placeholder="col[0] === 'feature' ? '查询或输入模块' : col[0] === 'story' ? '查询或输入场景' : ''"
+                    @input="row.draft && col[0] === 'feature' && (sheetDraft.api.fields.feature = sheetEditValue, onDraftFeature('api'))"
+                    @blur="commitEdit('api')" @keyup.enter="commitEdit('api', true)"
+                    @keyup.esc="cancelEditCell('api')">
+                </template>
+                <template v-else>
+                  <select v-if="col[0] === 'method' && !row.draft" class="cellselect"
+                    :value="rowRaw('api', row, col[0])" :disabled="!canWrite"
+                    @click.stop="selectCell('api', r, ci)"
+                    @change="pushHistory(); setRowVal('api', row, col[0], ($event.target as HTMLSelectElement).value)">
+                    <option value=""></option>
+                    <option v-for="m in METHODS" :key="m" :value="m">{{ m }}</option></select>
+                  <SwitchBool v-else-if="['is_true', 'is_mock'].includes(col[0])" small
+                    :model-value="rowRaw('api', row, col[0]) !== 'False'"
+                    @update:model-value="(v: boolean) => { pushHistory(); setRowVal('api', row, col[0], v) }" />
+                  <span v-else class="codecell" v-html="cellHtml('api', row.c || { fields: sheetDraft.api?.fields || {} }, col[0]) || (row.draft ? escHtml(draftRaw('api', col[0])) : '')"></span>
+                  <span v-if="sheetSel?.kind === 'api' && sheetSel.focus.r === r && sheetSel.focus.c === ci"
+                    class="fillhandle" title="拖动向下填充"
+                    @pointerdown="fillDragStart('api', $event)"></span>
+                </template>
+              </td>
+              <td class="fz-op">
+                <button v-if="!row.draft" class="delbtn" :disabled="!canWrite"
+                  @click.stop="deleteCase('api', row.c)">删除</button>
+                <span v-else style="white-space:nowrap">
+                  <button class="delbtn" @click.stop="saveSheetDraft('api')">保存</button>
+                  <button class="delbtn mut" @click.stop="cancelSheetDraft('api')">取消</button></span>
+              </td>
+            </tr>
+            <tr class="addrow" @click="sheetNewDraft('api')" title="在表格里直接填写新行">
+              <td class="chk fz-chk"></td>
+              <td :colspan="API_COLS.length + 1">＋ 添加行</td></tr>
+          </table>
+          <datalist id="api-feature-list"><option v-for="f in allFeatures" :key="f" :value="f"></option></datalist>
+          <datalist id="api-story-list"><option v-for="f in allStories" :key="f" :value="f"></option></datalist>
+          <div class="empty" v-if="!filteredApi.length && !sheetDraft.api">
+            {{ query ? '没有匹配的用例，换个关键词试试' : '还没有接口用例' }}
+            <button class="chip" v-if="query" @click="clearFilters('api')">清空查询</button></div>
+        </div>
+        <div class="pager sheetpager">
+          <span>共 <b>{{ sheetApiPage.total }}</b> 条</span>
+          <span class="sp" style="flex:1"></span>
+          <span>每页 <DropMenu :model-value="sheetPager.api.size" label="每页条数" suffix=" 条/页"
+            :options="[10, 20, 50, 100]"
+            @update:model-value="(v: any) => pagerSize('api', Number(v))" /></span>
+          <button class="pgbtn" :disabled="sheetApiPage.cur <= 1"
+            @click="pagerGo('api', sheetApiPage.cur - 1)">上一页</button>
+          <button v-for="n in pagerNums('api')" :key="n" class="pgbtn"
+            :class="{ on: n === sheetApiPage.cur }" @click="pagerGo('api', n)">{{ n }}</button>
+          <button class="pgbtn" :disabled="sheetApiPage.cur >= sheetApiPage.totalPages"
+            @click="pagerGo('api', sheetApiPage.cur + 1)">下一页</button>
+          <span>第 {{ sheetApiPage.cur }} / {{ sheetApiPage.totalPages }} 页</span>
+        </div>
+        <div class="keyhint">
+          <span v-for="(t, i) in KEY_HINTS.api" :key="i">{{ i + 1 }}）{{ t }}</span>
+          <span style="flex-basis:100%;font-weight:600">快捷键</span>
+          <span v-for="(t, i) in SHORTCUTS" :key="'k' + i">{{ KEY_HINTS.api.length + i + 1 }}）{{ t }}</span>
+          <span class="savestat" v-if="sheetSavedAt.api">已保存 {{ sheetSavedAt.api }}</span>
+        </div>
       </div>
       <div v-if="caseView.api === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table class="listtable">
         <tr><th></th><th>编号</th><th>标题</th><th>模块</th><th>场景</th><th>请求</th><th>断言</th><th>启用</th><th></th></tr>
@@ -3873,248 +4877,112 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td><span class="tag" :class="String(c.fields.method).toLowerCase()">{{ String(c.fields.method || '').toUpperCase() }}</span>
               <span class="mono"> {{ c.fields.path }}</span></td>
           <td><span class="tag" :class="assertSummary(c).kind === '无断言' ? 'warn' : 'ok'">{{ assertSummary(c).kind }}</span>
-              <span v-if="assertSummary(c).sql" class="tag warn" title="含 SQL 断言，执行时连接环境数据库校验">SQL 断言</span></td>
+              <span v-if="assertSummary(c).sql" class="tag warn">SQL 断言</span></td>
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap"><button class="chip" :disabled="!canWrite"
-              :title="canWrite ? '在本地平台服务上执行这一条' : '仅查看账号不能执行'"
               @click.stop="runApi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('api', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('api', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('api', c)">删除</button></td></tr>
       </table>
-      <div class="empty" v-if="!filteredApi.length">没有符合条件的接口用例，可能是搜索/模块筛选太严
-        <button class="chip" @click="clearFilters('api')">一键清除全部筛选</button>
-        <button class="chip" :disabled="!canWrite" @click="newApi">＋ 新建用例</button></div>
+      <div class="empty" v-if="!filteredApi.length">没有匹配的用例，换个关键词试试
+        <button class="chip" @click="clearFilters('api')">清空查询</button></div>
       <div class="pager" v-if="pagedApi.total">
-        <span class="mut">筛选后共 {{ pagedApi.total }} 条（全部 {{ apiCases.length }} 条） · 第 {{ pagedApi.cur }} / {{ pagedApi.totalPages }} 页</span>
+        <span class="mut">共 {{ pagedApi.total }} 条 · 第 {{ pagedApi.cur }} / {{ pagedApi.totalPages }} 页</span>
         <button class="chip" :disabled="pagedApi.cur <= 1" @click="apiPage = pagedApi.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedApi.cur >= pagedApi.totalPages" @click="apiPage = pagedApi.cur + 1">下一页</button>
         <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
           <option :value="10">10</option><option :value="20">20</option>
           <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingApi">
-        <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新建接口用例' }} · 选模块生成编号，一页填完保存
-          <button class="chip" style="float:right" @click="advancedMode = !advancedMode">
-            {{ advancedMode ? '傻瓜模式' : '高级模式' }}</button></div>
-        <div class="toolbar" v-if="!advancedMode && !editingApi.id">
-          <span class="mut">套用模板：</span>
-          <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'api')" :key="t.id"
-            :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
-          <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'api').length">暂无模板，去「数据-用例模板」建</span>
+        <div class="sect">{{ editingApi.id ? '编辑接口用例' : '新增接口用例' }}</div>
+        <div class="form">
+          <div class="field"><label>编号 <span class="f">id</span></label>
+            <input class="mono id-preview" disabled
+              :value="editingApi.id ? editingApi.fields.id : apiIdPreview"></div>
+          <div class="field"><label>模块 <span class="f">feature</span></label>
+            <ComboBox v-model="editingApi.fields.feature" :options="allFeatures" noun="模块"
+              :disabled="!canWrite" placeholder="查询或输入模块" @input="onFeatureInput" />
+            <div class="fielderror" data-errkey="api.feature" v-if="fieldError('api.feature')">{{ fieldError('api.feature') }}</div></div>
+          <div class="field"><label>场景 <span class="f">story</span></label>
+            <ComboBox v-model="editingApi.fields.story" :options="allStories" noun="场景"
+              :disabled="!canWrite" placeholder="查询或输入场景" /></div>
+          <div class="field"><label>执行顺序 <span class="f">order</span><FieldQ kind="api" field="order" /></label>
+            <input type="number" min="0" step="1" v-model="editingApi.fields.order" placeholder="2"></div>
+          <div class="field"><label>标题 <span class="f">title</span></label>
+            <input v-model="editingApi.fields.title" placeholder="正常登录获取token">
+            <div class="fielderror" data-errkey="api.title" v-if="fieldError('api.title')">{{ fieldError('api.title') }}</div></div>
+          <div class="field"><label>请求方式 <span class="f">method</span></label>
+            <select v-model="editingApi.fields.method"><option value=""></option>
+              <option v-for="m in METHODS" :key="m" :value="m">{{ m }}</option></select>
+            <div class="fielderror" data-errkey="api.method" v-if="fieldError('api.method')">{{ fieldError('api.method') }}</div></div>
+          <div class="field full"><label>路径 <span class="f">path</span><FieldQ kind="api" field="path" /></label>
+            <input class="mono" v-model="editingApi.fields.path" placeholder="/auth/login">
+            <div class="fielderror" data-errkey="api.path" v-if="fieldError('api.path')">{{ fieldError('api.path') }}</div></div>
+          <div class="field" v-if="!editingApi.id && isNewModule(editingApi.fields.feature)">
+            <label>模块英文名（编号前缀）</label>
+            <input class="mono" v-model="moduleEn" placeholder="如 order">
+            <div class="fielderror" data-errkey="api.module_en" v-if="fieldError('api.module_en')">{{ fieldError('api.module_en') }}</div></div>
+          <div class="field"><label>请求头 <span class="f">headers</span><FieldQ kind="api" field="headers" /></label>
+            <CodeArea v-model="editingApi.fields.headers" placeholder='{"Content-Type": "application/json"}' /></div>
+          <div class="field"><label>url参数 <span class="f">params</span><FieldQ kind="api" field="params" /></label>
+            <CodeArea v-model="editingApi.fields.params" placeholder='{"pageIndex":1,"pageSize":20,"available":"true"}' /></div>
+          <div class="field"><label>data参数 <span class="f">data</span><FieldQ kind="api" field="data" /></label>
+            <CodeArea v-model="editingApi.fields.data" placeholder='{"password":"your-password","username":"your-username"}' /></div>
+          <div class="field"><label>json参数 <span class="f">json</span><FieldQ kind="api" field="json" /></label>
+            <CodeArea v-model="editingApi.fields.json" placeholder='{"name": "测试仓库"}' /></div>
+          <div class="field"><label>文件参数 <span class="f">files</span><FieldQ kind="api" field="files" /></label>
+            <CodeArea v-model="editingApi.fields.files" placeholder='{"file": "data/a.xlsx"}' /></div>
         </div>
-        <div>
-          <div class="form">
-            <div class="field"><label>模块 *</label>
-              <ComboBox v-model="editingApi.fields.feature" :options="allFeatures" noun="模块"
-                :disabled="!canWrite" placeholder="选已有模块，或输入新名新建模块"
-                @input="onFeatureInput" />
-              <div class="fielderror" data-errkey="api.feature" v-if="fieldError('api.feature')">{{ fieldError('api.feature') }}</div></div>
-            <div class="field"><label>场景</label>
-              <ComboBox v-model="editingApi.fields.story" :options="allStories" noun="场景"
-                :disabled="!canWrite" placeholder="选已有场景，或输入新名新建场景" /></div>
-            <div class="field"><label>用例名称 *</label><input v-model="editingApi.fields.title">
-              <div class="help">一句话说清测什么 · {{ (editingApi.fields.title || '').length }}/{{ TITLE_MAX }} 字</div>
-              <div class="fielderror" data-errkey="api.title" v-if="fieldError('api.title')">{{ fieldError('api.title') }}</div></div>
-            <div class="field"><label>用例编号</label>
-              <input class="mono" :value="editingApi.id ? editingApi.fields.id : (apiIdPreview || '选模块后显示')"
-                readonly tabindex="-1" aria-readonly="true">
-              <div class="help">选模块后显示编号，如 login_0009；删掉的编号不会再用</div></div>
-            <div class="field" v-if="!editingApi.id"><label>模块英文名（编号前缀，可改）{{ isNewModule(editingApi.fields.feature) ? ' *' : '' }}</label>
-              <input class="mono" v-model="moduleEn" placeholder="如 login / order">
-              <div class="help">{{ isNewModule(editingApi.fields.feature)
-                ? '新模块必填：编号前缀，如填 order 生成 order_0001' : '编号前缀，如填 order 生成 order_0001' }}</div>
-              <div class="fielderror" data-errkey="api.module_en" v-if="fieldError('api.module_en')">{{ fieldError('api.module_en') }}</div></div>
-            <div class="field"><label>执行顺序（默认 1，数字小先跑）</label>
-              <input type="number" v-model.number="editingApi.fields.order"></div>
-            <div class="field"><label>是否启用（默认启用）</label>
-              <select v-model="editingApi.fields.is_true"><option :value="true">启用</option>
-                <option :value="false">停用</option></select></div>
-          </div>
+        <div class="sect" style="margin-top:16px">校验<span v-if="editingApi.fields.check"
+          style="color:var(--acc);font-weight:600">{{ checkIsMulti ? '[多重断言]' : '[单断言]' }}</span></div>
+        <div class="form">
+          <div class="field"><label>校验字段 <span class="f">check</span><FieldQ kind="api" field="check" /></label>
+            <CodeArea v-model="editingApi.fields.check" placeholder="code" :rows="3" /></div>
+          <div class="field" v-if="!checkIsMulti"><label>预期结果 <span class="f">expected</span></label>
+            <input v-model="editingApi.fields.expected" placeholder="200">
+            <div class="fielderror" data-errkey="api.expected" v-if="fieldError('api.expected')">{{ fieldError('api.expected') }}</div></div>
+          <div class="field"><label>数据库校验内容 <span class="f">sql_check</span><FieldQ kind="api" field="sql_check" /></label>
+            <CodeArea v-model="editingApi.fields.sql_check"
+              placeholder="select name from base_data_store_center where code='test_ck_05';" /></div>
+          <div class="field"><label>数据库预期结果 <span class="f">sql_expected</span><FieldQ kind="api" field="sql_expected" /></label>
+            <CodeArea v-model="editingApi.fields.sql_expected" placeholder="测试仓库5" /></div>
         </div>
-        <div>
-          <div class="form">
-            <div class="field"><label>请求方式（默认 get）</label>
-              <select v-model="editingApi.fields.method"><option>get</option><option>post</option>
-                <option>put</option><option>delete</option><option>patch</option></select></div>
-            <div class="field"><label>接口地址 *
-              <button class="varbtn" type="button"
-                @click="openVarPicker(n => editingApi!.fields.path += '{{' + n + '}}')">插入变量</button></label>
-              <input class="mono" v-model="editingApi.fields.path" list="api-path-suggest" placeholder="点选已有地址或手写，如 /auth/login">
-              <div class="help">相对地址即可，前面自动拼环境地址</div>
-              <div class="fielderror" data-errkey="api.path" v-if="fieldError('api.path')">{{ fieldError('api.path') }}</div></div>
-            <div class="field"><label>失败重试次数（默认 0）</label>
-              <input type="number" v-model.number="editingApi.fields.reruns">
-              <PickChips :options="[{label:'不重试',value:0},{label:'重试 1 次',value:1},{label:'重试 3 次',value:3}]"
-                @pick="(v: any) => editingApi!.fields.reruns = v" />
-              <div class="help">失败后重试次数，0 不重试</div>
-              <div class="fielderror" data-errkey="api.reruns" v-if="fieldError('api.reruns')">{{ fieldError('api.reruns') }}</div></div>
-            <div class="field"><label>走模拟服务（Mock，默认否）</label>
-              <select v-model="editingApi.fields.is_mock"><option :value="true">是（走环境里配的模拟地址）</option>
-                <option :value="false">否</option></select></div>
-          </div>
-          <template v-if="!advancedMode">
-            <div v-for="grp in [['headers','请求头','如 Authorization'],['params','网址参数','如 page'],['data','表单参数','如 username']]"
-              :key="grp[0]">
-              <div class="sect" style="margin-top:16px">{{ grp[1] }}</div>
-              <div class="fielderror" :data-errkey="'api.' + grp[0]" v-if="fieldError('api.' + grp[0])">{{ fieldError('api.' + grp[0]) }}</div>
-              <div class="kvrow" :class="{ typed: grp[0] !== 'headers' }" v-for="(row, i) in easy[grp[0]]" :key="i">
-                <div><label>参数名</label><input class="mono" v-model="row.key" :placeholder="grp[2]" :list="'kv-key-' + grp[0]"></div>
-                <div><label>参数值
-                  <button class="varbtn" type="button"
-                    @click="openVarPicker(n => row.value = (row.value || '') + '{{' + n + '}}')">插入变量</button></label>
-                  <input class="mono" v-model="row.value">
-                  <PickChips :options="KV_VALUE_PICKS[grp[0]]" @pick="(v: any) => row.value = v" /></div>
-                <div v-if="grp[0] !== 'headers'"><label>类型</label>
-                  <select v-model="row.type">
-                    <option :value="undefined">文本（默认）</option>
-                    <option value="text">文本</option><option value="number">数字</option>
-                    <option value="bool">布尔（是/否）</option></select>
-                  <div class="help">验证码这类纯数字默认按文本发，不会被改成数字</div></div>
-                <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy[grp[0]].splice(i, 1)">×</button>
-              </div>
-              <button class="addrow" @click="easy[grp[0]].push({ key: '', value: '', type: 'text' })">＋ 加一行</button>
-            </div>
-            <div class="field full" style="margin-top:12px"><label>JSON 请求体（可选）</label>
-              <textarea class="mono" rows="3" v-model="editingApi.fields.json"
-                placeholder='{"name": "测试仓库"}'></textarea>
-              <PickChips :options="JSON_BODY_PICKS"
-                @pick="(v: any) => editingApi!.fields.json = v" />
-              <div class="help">填 JSON 对象；与表单参数二选一常用</div>
-              <div class="fielderror" data-errkey="api.json" v-if="fieldError('api.json')">{{ fieldError('api.json') }}</div></div>
-            <div class="sect" style="margin-top:16px">文件上传（可选多行）</div>
-            <div class="kvrow files" v-for="(row, i) in easy.files" :key="i">
-              <div><label>字段名</label><input class="mono" v-model="row.field" placeholder="file">
-                <PickChips :options="['file', 'image', 'attachment']" @pick="(v: any) => row.field = v" /></div>
-              <div><label>文件名（可空）</label><input class="mono" v-model="row.filename"></div>
-              <div><label>服务器本地路径</label><input class="mono" v-model="row.path">
-                <PickChips :options="['/data/upload/demo.xlsx']" @pick="(v: any) => row.path = v" /></div>
-              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.files.splice(i, 1)">×</button>
-            </div>
-            <button class="addrow" @click="easy.files.push({ field: '', filename: '', path: '' })">＋ 加一个文件</button>
-          </template>
-          <div class="form" v-else style="margin-top:12px">
-            <div class="field full"><label>请求头（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.headers"></textarea></div>
-            <div class="field full"><label>网址参数（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.params"></textarea></div>
-            <div class="field full"><label>表单参数（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.data"></textarea></div>
-            <div class="field full"><label>JSON 请求体（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.json"></textarea></div>
-            <div class="field full"><label>文件上传（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.files"></textarea></div>
-          </div>
-        </div>
-        <div>
-          <template v-if="!advancedMode">
-            <div class="sect" style="margin-top:8px">检查结果对不对（选一种检查，填上应该是什么；可加多条）
-              <span class="mut" style="font-weight:400">套用检查点组合：</span>
-              <button class="chip" v-for="t in assertionTemplates.filter(x => (x.kind || 'api') === 'api')" :key="t.id"
-                :class="{ on: appliedAssertionId === t.id }"
-                @click="applyAssertionTemplate(t)">{{ t.name }}</button>
-              <span class="mut" v-if="!assertionTemplates.filter(x => (x.kind || 'api') === 'api').length">组合库暂无接口检查点组合</span></div>
-            <p class="mut">套用现成的检查会加到下面，不覆盖已有的；加完改成这条用例的值就行。</p>
-            <div class="kvrow assert" v-for="(row, i) in easy.assertions" :key="i">
-              <div><label>检查什么</label>
-                <select v-model="row.type" @change="onAssertMethodChange(row)">
-                  <option v-for="t in methodOptions('api', row.type)" :key="t.value"
-                    :value="t.value">{{ t.label }}</option></select></div>
-              <div v-for="param in methodParams('api', row.type)" :key="param.key">
-                <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
-                <input class="mono" v-model="row[param.key]" :placeholder="param.placeholder || ''">
-                <PickChips :options="assertParamPicks('api', row.type, param)"
-                  @pick="(v: any) => row[param.key] = v" /></div>
-              <button class="chip" title="复制这一行再改参数"
-                @click="easy.assertions.splice(i + 1, 0, JSON.parse(JSON.stringify(row)))">复制</button>
-              <button class="xbtn" title="删掉这一条检查" aria-label="删掉这一条检查"
-                @click="easy.assertions.splice(i, 1)">×</button>
-              <p class="mut" style="grid-column:1/-1;margin:0">{{ assertSentence('api', row) }}</p>
-              <p class="mut" v-if="assertTypeNote(row.type)" style="grid-column:1/-1">{{ assertTypeNote(row.type) }}</p>
-            </div>
-            <div class="fielderror" data-errkey="api.assertions" v-if="fieldError('api.assertions')">{{ fieldError('api.assertions') }}</div>
-            <button class="addrow" @click="easy.assertions.push({ type: 'code', operator: 'equals', value: '200' })">＋ 再加一条检查</button>
-            <div class="sect" style="margin-top:16px">查数据库检查（可选，不选库就用默认库）</div>
-            <div class="kvrow" v-for="(row, i) in easy.sql_assertions" :key="i">
-              <div><label>数据源</label>
-                <select v-model="row.datasource">
-                  <option value="">默认库</option>
-                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
-                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
-              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
-                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
-              <div><label>SQL 查询</label><input class="mono" v-model="row.sql"
-                placeholder="select name from ...">
-                <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'sql' })"
-                  @pick="(v: any) => row.sql = v" /></div>
-              <div><label>期望包含</label><input class="mono" v-model="row.expected">
-                <PickChips :options="assertParamPicks('api', 'sql_contains', { key: 'expected' })"
-                  @pick="(v: any) => row.expected = v" /></div>
-              <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.sql_assertions.splice(i, 1)">×</button>
-            </div>
-            <button class="addrow" @click="easy.sql_assertions.push({ sql: '', expected: '', datasource: '', shard_key: '' })">＋ 再加一条查库检查</button>
-            <div class="toolbar" style="margin-top:12px">
-              <span class="mut">这组检查点以后还要用？存进组合库（可选）：</span>
-              <input v-model="comboSaveName" placeholder="组合名称，如 登录成功检查" style="max-width:220px">
-              <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('api')">存为检查点组合</button>
-            </div>
-            <div class="sect" style="margin-top:16px">保存变量给后面用（可选，可加多条）</div>
-            <p class="mut">比如登录后保存 token，后面的用例就能用它。</p>
-            <div v-for="(row, i) in easy.extracts" :key="i" class="extractrow">
-              <div class="kvrow">
-                <div><label>从哪取</label>
-                  <select v-model="row.type"><option v-for="t in EXTRACT_TYPES" :key="t.value"
-                    :value="t.value">{{ t.label }}</option></select></div>
-                <div><label>保存成什么名字</label><input class="mono" v-model="row.name" placeholder="如 token">
-                  <PickChips :options="['token', 'id', 'sn', 'ck_id', 'code']"
-                    @pick="(v: any) => row.name = v" /></div>
-                <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="easy.extracts.splice(i, 1)">×</button>
-              </div>
-              <div class="field"><label>{{ extractMeta(row.type).title }}</label>
-                <input class="mono" v-model="row.expression" :placeholder="extractMeta(row.type).ph">
-                <PickChips :options="extractPicks(row.type)" @pick="(v: any) => row.expression = v" />
-                <div class="help">{{ extractPathNote(row) }}</div></div>
-              <div class="kvrow" v-if="row.type === 'sql'" style="margin-top:8px">
-                <div><label>数据源</label>
-                <select v-model="row.datasource">
-                  <option value="">默认库</option>
-                  <option v-for="d in dsOptions()" :key="d.name" :value="d.name">{{ d.name }}{{ d.is_default ? '（默认）' : '' }}{{ d.shard_enabled ? ' · 分片' : '' }}</option></select>
-                <div class="help">{{ shardPreview(dsByName(row.datasource), row.shard_key || '') }}</div></div>
-              <div v-if="dsByName(row.datasource)?.shard_enabled"><label>分片键值（{{ dsByName(row.datasource)?.shard_field || '分片键' }}）</label>
-                <input class="mono" v-model="row.shard_key" placeholder="如 1001 或 {{user_id}}"></div>
-              <span></span>
-              </div>
-            </div>
-            <div class="fielderror" data-errkey="api.extracts" v-if="fieldError('api.extracts')">{{ fieldError('api.extracts') }}</div>
-            <button class="addrow" @click="easy.extracts.push({ type: 'jsonpath', name: '', expression: '' })">＋ 再保存一个</button>
-          </template>
-          <div class="form" v-else>
-            <div class="field full"><label>断言（高级原始值）</label><textarea class="mono" rows="3" v-model="editingApi.fields.check"></textarea></div>
-            <div class="field full"><label>期望值（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.expected"></textarea>
-              <div class="fielderror" data-errkey="api.expected" v-if="fieldError('api.expected')">{{ fieldError('api.expected') }}</div></div>
-            <div class="field full"><label>SQL 断言（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_check"></textarea></div>
-            <div class="field full"><label>sql_期望值（高级原始值）</label><textarea class="mono" rows="2" v-model="editingApi.fields.sql_expected"></textarea></div>
-            <div class="field"><label>提取变量（高级原始值）</label><input class="mono" v-model="editingApi.fields.jsonExData"></div>
-            <div class="field"><label>SQL 提取（高级原始值）</label><input class="mono" v-model="editingApi.fields.sqlExData"></div>
-            <div class="field"><label>正则提取（高级原始值）</label><input class="mono" v-model="editingApi.fields.reExData"></div>
-          </div>
+        <div class="sect" style="margin-top:16px">提取</div>
+        <div class="form">
+          <div class="field"><label>json提取 <span class="f">jsonExData</span><FieldQ kind="api" field="jsonExData" /></label>
+            <CodeArea v-model="editingApi.fields.jsonExData" placeholder='{"token":"token"}' /></div>
+          <div class="field"><label>sql提取 <span class="f">sqlExData</span><FieldQ kind="api" field="sqlExData" /></label>
+            <CodeArea v-model="editingApi.fields.sqlExData" placeholder='{"变量名":"select ..."}' /></div>
+          <div class="field"><label>正则提取 <span class="f">reExData</span><FieldQ kind="api" field="reExData" /></label>
+            <CodeArea v-model="editingApi.fields.reExData" placeholder='{"ck_id": "正则表达式"}' /></div>
+          <div class="field"><label>重试次数 <span class="f">reruns</span><FieldQ kind="api" field="reruns" /></label>
+            <input type="number" min="0" step="1" v-model="editingApi.fields.reruns" placeholder="0">
+            <div class="fielderror" data-errkey="api.reruns" v-if="fieldError('api.reruns')">{{ fieldError('api.reruns') }}</div></div>
+          <div class="field"><label>是否是mock接口 <span class="f">is_mock</span></label>
+            <SwitchBool v-model="editingApi.fields.is_mock" /></div>
+          <div class="field"><label>是否执行 <span class="f">is_true</span></label>
+            <SwitchBool v-model="editingApi.fields.is_true" /></div>
         </div>
         <div class="varrefs" v-if="editingVarRefs().length">
-          <span class="mut">引用变量（绿=有来源，黄=多来源会互相覆盖，红=未定义运行时原样发出；悬停看来源）：</span>
+          <span class="mut">引用变量：</span>
           <span v-for="name in editingVarRefs()" :key="name" class="varchip"
             :class="varChipClass(name)" :title="varChipTitle(name)">{{ varLabel(name) }}{{ varChipSuffix(name) }}</span>
         </div>
-        <div style="margin-top:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn" :disabled="!canWrite || isBusy('saveApi')"
-            :title="isBusy('saveApi') ? '保存中…' : '保存接口用例'" :aria-busy="isBusy('saveApi')"
-            @click="saveApi">保存</button>
-          <button class="btn ghost" @click="cancelEdit('api', { f: editingApi, e: easy }, () => editingApi = null)">取消</button>
+        <div style="margin-top:16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="chip danger-chip" v-if="editingApi.id" :disabled="!canWrite"
+            @click="deleteCase('api', editingApi)">删除用例</button>
           <span class="sp" style="flex:1"></span>
           <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
-          <button class="btn ghost" :disabled="debugBusy || !canWrite" @click="debugApi">{{ debugBusy ? '试运行中…' : '▶ 试运行' }}</button></div>
-        <p class="mut" style="margin-top:6px">保存时后台把多行填写组装回 Excel 原 22 列格式；试运行执行当前表单（不保存、只跑一次）。函数调用/OCR 说明见填写说明页。</p>
+          <button class="btn ghost" :disabled="debugBusy || !canWrite" @click="debugApi">{{ debugBusy ? '试运行中…' : '▶ 试运行' }}</button>
+          <button class="btn ghost" @click="cancelEdit('api', editingApi, () => editingApi = null)">取消</button>
+          <button class="btn" :disabled="!canWrite || isBusy('saveApi')" @click="saveApi">保存</button>
+        </div>
         <div v-if="debugResult" style="margin-top:12px">
           <div class="sect">试运行结果
             <span class="tag" :class="debugResult.status === 'passed' ? 'ok' : 'bad'">{{ statusLabel(debugResult.status) }}</span>
             <span class="mut" v-if="debugResult.status_code">HTTP {{ debugResult.status_code }} · {{ debugResult.duration_ms }} ms</span></div>
           <p class="mut" v-for="(f, i) in debugResult.failures" :key="i" style="color:var(--bad)">断言失败：{{ f }}</p>
-          <div v-if="debugResult.extracted && Object.keys(debugResult.extracted).length">
-            <div class="sect" style="font-size:13.5px">提取变量</div>
-            <div class="log">{{ JSON.stringify(debugResult.extracted, null, 2) }}</div></div>
           <div class="sect" style="font-size:13.5px">响应</div>
           <div class="log">{{ typeof debugResult.response === 'string' ? debugResult.response : JSON.stringify(debugResult.response, null, 2) }}</div>
           <div class="sect" style="font-size:13.5px">日志</div>
@@ -4124,55 +4992,50 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'ui'">
-      <div class="top"><h1>UI 用例</h1><span class="sp"></span>
-        <button class="btn ghost" @click="openImport">导入用例</button>
-        <button class="btn ghost" title="导出当前项目全部 UI 用例（不受筛选影响），文件 ui_cases.xlsx"
-          @click="exportCases('ui')">导出全部用例</button>
-        <button class="btn ghost" @click="download('/api/template/ui', 'ui_template.xlsx', 'UI 用例模板已下载：ui_template.xlsx（12 列）')">下载用例模板</button>
-        <button class="btn" @click="newUi">＋ 新建用例</button>
-        <div class="sub">Excel 12 列，导出为当前项目全部（不受筛选影响）。执行在本地平台服务上用本机 Chrome 跑，步骤结果与失败截图在报告里看；本地无 Chrome 时如实报错。</div></div>
+      <div class="top"><h1>UI 用例</h1>
+        <div class="sub">Excel 12 列，导出为当前项目全部（不受查询影响）。</div></div>
       <div class="toolbar">
         <select class="envsel" v-model="envName"><option v-for="e in envs" :key="e.id" :value="e.name">{{ e.name }} 环境</option></select>
         <button class="btn" :disabled="!selectedUi.length || !canWrite || isBusy('runUi')"
-          :title="canWrite ? '在本地平台服务上用本机 Chrome 执行' : '仅查看账号不能执行'"
           @click="runUi(selectedUi)">▶ 执行选中（{{ selectedUi.length }}）</button>
         <button class="btn ghost" :disabled="!canWrite || isBusy('runUi')"
-          :title="canWrite ? '在本地平台服务上用本机 Chrome 执行全部' : '仅查看账号不能执行'"
           @click="runUi()">▶ 全部执行</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','enable')">批量启用</button>
         <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','disable')">批量停用</button>
-        <button class="chip" :disabled="!selectedUi.length || !canWrite" @click="batchCases('ui','delete')">批量删除</button>
-        <span class="mut">登录关键字打开所选环境地址；打开页面填相对路径也会自动拼环境地址。列表拖拽行可重排并自动保存。</span></div>
-      <div class="toolbar"><span class="mut">当前环境：{{ envName }}（右上角可切换）</span><span class="searchwrap"><input class="search" v-model="uiQueryInput" placeholder="搜索编号 / 名称，如 warehouse / 创建仓库（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button v-if="uiQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('ui')">×</button></span>
-        <button class="chip" :class="{ on: !uiFeatureFilter }" @click="uiFeatureFilter = ''; uiStoryFilter = ''">全部模块</button>
-        <button v-for="f in uiFeatures" :key="f" class="chip" :class="{ on: uiFeatureFilter === f }"
-          @click="uiFeatureFilter = f; uiStoryFilter = ''">{{ f }}</button></div>
-      <div class="toolbar">
-        <button class="chip" :class="{ on: !uiStoryFilter }" @click="uiStoryFilter = ''">全部场景</button>
-        <button v-for="st in uiStories" :key="st" class="chip" :class="{ on: uiStoryFilter === st }"
-          @click="uiStoryFilter = st">{{ st }}</button>
-        <span class="mut">页签：</span>
-        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部页签</button>
-        <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button></div>
-      <div class="toolbar">
-        <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格视图</button>
-        <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表视图</button>
+        <button class="chip" @click="download('/api/template/ui', 'ui_template.xlsx', 'UI 用例模板已下载：ui_template.xlsx（12 列）')">下载模板</button>
         <template v-if="caseView.ui === 'sheet'">
-          <button class="btn" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button>
-          <button class="btn" :disabled="!canWrite || !sheetDirtyCount('ui') || isBusy('saveSheet:ui')"
-            :title="isBusy('saveSheet:ui') ? '保存中…' : '保存表格修改'" :aria-busy="isBusy('saveSheet:ui')"
+          <button class="btn" :disabled="!canWrite || isBusy('saveSheet:ui')"
             @click="saveSheet('ui')">保存</button>
           <span class="mut" v-if="sheetDirtyCount('ui')">{{ sheetDirtyCount('ui') }} 处未保存修改（黄色）</span>
+          <span class="mut" v-if="sheetSavedAt.ui && !sheetDirtyCount('ui')">已保存 {{ sheetSavedAt.ui }}</span>
           <button class="chip" v-if="sheetUndo?.kind === 'ui'" @click="undoSheet">撤销上次保存</button>
-          <details class="colpick"><summary class="chip">显示列</summary>
-            <div class="colpickbox">
-              <label v-for="col in SHEET_COLS.ui" :key="col[0]">
-                <input type="checkbox" :checked="sheetCols.ui.includes(col[0])"
-                  @change="toggleSheetCol('ui', col[0], ($event.target as HTMLInputElement).checked)">
-                {{ col[1] }}</label>
-            </div></details>
-          <span class="mut">按页签分组、一条用例多步；删步后步号自动重排，关键字只能下拉选。</span>
         </template>
+      </div>
+      <div class="toolbar sheetbar">
+        <button class="chip" :class="{ on: caseView.ui === 'sheet' }" @click="setCaseView('ui', 'sheet')">表格</button>
+        <button class="chip" :class="{ on: caseView.ui === 'list' }" @click="setCaseView('ui', 'list')">列表</button>
+        <template v-if="sheets.length > 1">
+          <span class="mut">页签：</span>
+          <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部</button>
+          <button v-for="s in sheets" :key="s" class="chip"
+            :class="{ on: sheetFilter === s }" @click="sheetFilter = s">{{ s }}</button>
+        </template>
+        <span class="sp" style="flex:1"></span>
+        <span class="searchwrap sheetsearch"><input class="search" v-model="uiQueryInput"
+          placeholder="查询：编号 / 模块 / 场景 / 标题 / 步骤"
+          @keyup.enter="searchEnter('ui')" @keyup.esc="searchClear('ui')"><button type="button"
+          class="searchbtn" aria-label="查询" title="查询" @click="searchEnter('ui')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></button></span>
+        <span class="mut" v-if="uiQuery">找到 {{ filteredUi.length }} 条</span>
+        <button class="chip danger-chip" :disabled="!selectedUi.length || !canWrite"
+          @click="batchCases('ui','delete')">批量删除（已选 {{ selectedUi.length }}）</button>
+        <button class="btn ghost" @click="openImport">导入 Excel</button>
+        <button class="btn ghost" title="导出当前项目全部 UI 用例（不受查询影响），文件 ui_cases.xlsx"
+          @click="exportCases('ui')">导出 Excel</button>
+        <button class="btn" :disabled="!canWrite" @click="newUi">新增用例</button>
+        <DropMenu v-if="caseView.ui === 'sheet'" :model-value="sheetWrapMode.ui" label="单行格式切换"
+          :options="[{ label: '换行显示', value: 'wrap' }, { label: '单行显示', value: 'single' }]"
+          @update:model-value="(v: any) => sheetWrapMode.ui = v" />
+        <a class="rulelink" href="#" @click.prevent="goRule('ui')">填写规则</a>
       </div>
       <div class="card guidecard" v-if="sheetNewModule?.kind === 'ui'">
         <b>新模块「{{ sheetNewModule.feature }}」</b>
@@ -4183,117 +5046,121 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
             style="max-width:220px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--panel)">
           <button class="btn" @click="confirmSheetNewModule">记住英文名</button>
           <button class="chip" @click="sheetNewModule = null">稍后再填</button>
-          <button class="chip" @click="setCaseView('ui', 'list')">去列表新增用例</button>
         </div>
       </div>
-      <div v-if="caseView.ui === 'sheet'" class="toolbar">
-        <button class="chip" :class="{ on: !sheetFilter }" @click="sheetFilter = ''">全部页签</button>
-        <button v-for="s in sheets" :key="s" class="chip" :class="{ on: sheetFilter === s }"
-          @click="sheetFilter = s">{{ s }}</button>
-      </div>
       <div v-if="caseView.ui === 'sheet'" class="sheetwrap"
-        @paste="sheetPaste('ui', $event)" @dragover.prevent @drop.prevent="onImportDrop">
-        <div class="card sheetcard" @scroll="sheetLeave"><table class="sheetgrid">
-          <tr><th class="rn"></th><th v-for="col in visibleCols('ui')" :key="col[0]"
-            :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title' }">{{ col[1] }}</th><th></th></tr>
-          <template v-for="c in filteredUi" :key="c.id">
-            <tr class="casehead">
-              <td class="rn"><button class="chip" @click="sheetCollapsed[c.id] = !sheetCollapsed[c.id]">
-                {{ sheetCollapsed[c.id] ? '展开' : '折叠' }}</button></td>
-              <td :colspan="visibleCols('ui').length + 1">
-                <b>{{ c.case_uid }}</b> {{ c.fields.title }}
-                <span class="mut">· {{ c.sheet }} · {{ uiSheetSteps(c).length }} 步</span></td>
-            </tr>
-            <tr v-if="!sheetCollapsed[c.id]" v-for="(step, si) in uiSheetSteps(c)" :key="step.id">
-              <td class="rn">{{ si + 3 }}</td>
-              <td v-for="col in visibleCols('ui')" :key="col[0]"
-                :class="{ 'freeze-id': col[0] === 'id', 'freeze-title': col[0] === 'title',
-                          dirty: sheetKey('ui', c.id, col[0], step.id) in sheetEdits || sheetKey('ui', c.id, col[0]) in sheetEdits,
-                          bad: sheetErrors[sheetKey('ui', c.id, col[0])],
-                          sel: sheetCell?.kind === 'ui' && sheetCell.caseId === c.id && sheetCell.field === col[0] && sheetCell.stepId === step.id,
-                          complex: !col[2] }"
-                :title="sheetErrors[sheetKey('ui', c.id, col[0])] || ''"
-                @mouseenter="sheetHover('ui', c, col, step, si, $event)"
-                @mouseleave="sheetLeave"
-                @click="sheetSelect('ui', c, col, step, si, $event)"
-                @dblclick="sheetDblClick('ui', c, col, step, si, $event)">
-                <button class="cornermark" :class="{ pinned: sheetHintPinned && sheetHintCell?.kind === 'ui' && sheetHintCell.caseId === c.id && sheetHintCell.field === col[0] && sheetHintCell.stepId === step.id }"
-                  title="填写提示（点击固定/收起）" aria-label="填写提示"
-                  @click.stop="sheetCornerToggle('ui', c, col, step, si, $event)">?</button>
-                <template v-if="sheetEditing === sheetKey('ui', c.id, col[0], step.id) || sheetEditing === sheetKey('ui', c.id, col[0])">
-                  <select v-if="col[0] === 'keyword'" v-model="sheetEditValue"
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)">
-                    <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option></select>
-                  <select v-else-if="['by','is_true'].includes(col[0])" v-model="sheetEditValue"
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)">
-                    <option v-for="o in (col[0] === 'by' ? ['xpath','css selector','id','name','class name','tag name','link text','partial link text'] : [true, false])"
-                      :key="String(o)" :value="o">{{ col[0] === 'by' ? byLabel(String(o)) : (o ? '是' : '否') }}</option></select>
-                  <input v-else v-model="sheetEditValue" autofocus
-                    @blur="sheetCommit('ui', c, col, step)" @keyup.enter="sheetEnterNext('ui', c, col, step, si)"
-                    @keyup.esc="sheetEditing = ''">
+        @paste="sheetPaste('ui', $event)" @keydown="sheetKeydown('ui', $event)"
+        @dragover.prevent @drop.prevent="onImportDrop">
+        <div class="card sheetcard" :class="{ 'wrap-mode': sheetWrapMode.ui === 'wrap' }">
+          <table class="sheetgrid ui-grid">
+            <tr><th class="chk fz-chk"><input type="checkbox" title="全选当前页" aria-label="全选当前页"
+                :checked="selectAllState('ui').checked"
+                :indeterminate="selectAllState('ui').indeterminate"
+                :disabled="selectAllState('ui').disabled"
+                @change="toggleSelectAll('ui', ($event.target as HTMLInputElement).checked)"></th>
+              <th v-for="col in UI_COLS" :key="col[0]"
+                :class="['col-' + col[0], { 'fz-id': col[0] === 'id', 'fz-title': col[0] === 'title', 'has-q': col[2] }]">
+                {{ col[1] }}<span class="f">{{ col[0] }}</span>
+                <FieldQ v-if="col[2]" kind="ui" :field="col[0]" /></th>
+              <th class="fz-op">操作</th></tr>
+            <tr v-for="(row, r) in flatRows('ui')" :key="row.draft ? 'draft' : row.c.id + ':' + (row.step?.id || 'new' + row.newIdx)"
+              :class="{ draftrow: row.draft || row.newIdx !== undefined,
+                        ...(row.c ? stepDropClass(row.c, row.si) : {}) }">
+              <td v-if="row.draft || row.first" class="chk fz-chk merged"
+                :rowspan="row.draft ? 1 : row.span">
+                <input v-if="!row.draft" type="checkbox" aria-label="选择本条用例"
+                  :checked="selectedUi.includes(row.c.id)" @click.stop
+                  @change="toggleSelect('ui', row.c.id, ($event.target as HTMLInputElement).checked)"></td>
+              <template v-for="(col, ci) in UI_COLS" :key="col[0]">
+                <td v-if="row.draft || !['id', 'feature', 'story', 'title'].includes(col[0]) || row.first"
+                  tabindex="-1" :data-cell="`ui:${r}:${ci}`"
+                  :rowspan="!row.draft && ['id', 'feature', 'story', 'title'].includes(col[0]) ? row.span : 1"
+                  :class="['col-' + col[0], cellClass('ui', r, ci),
+                    { 'fz-id': col[0] === 'id', 'fz-title': col[0] === 'title',
+                      merged: ['id', 'feature', 'story', 'title'].includes(col[0]),
+                      idcell: col[0] === 'id', editing: sheetEditing === `ui:${r}:${ci}`,
+                      dirty: !row.draft && (sheetKey('ui', row.c.id, col[0], isCaseField('ui', col[0]) ? undefined : row.step?.id) in sheetEdits),
+                      bad: !row.draft && sheetErrors[sheetKey('ui', row.c.id, col[0])] }]"
+                  :title="col[0] === 'id' ? '编号自动生成，不可编辑' : ''"
+                  @click="selectCell('ui', r, ci, $event.shiftKey)"
+                  @dblclick="startEdit('ui', r, ci)">
+                  <template v-if="sheetEditing === `ui:${r}:${ci}`">
+                    <span v-if="isCodeField(col[0]) || String(sheetEditValue).length > 28"
+                      class="celledit-wrap"
+                      @focusout="($event.relatedTarget as HTMLElement)?.closest?.('.celledit-wrap') || commitEdit('ui')"
+                      @keydown.enter="($event.ctrlKey || $event.metaKey || !/[{(]/.test(String(sheetEditValue))) && ($event.preventDefault(), commitEdit('ui', true))"
+                      @keydown.esc="cancelEditCell('ui')">
+                      <CodeArea v-model="sheetEditValue" :rows="3" /></span>
+                    <input v-else class="celledit" v-model="sheetEditValue"
+                      :list="col[0] === 'feature' ? 'ui-feature-list' : col[0] === 'story' ? 'ui-story-list' : col[0] === 'keyword' ? 'kw-list' : col[0] === 'by' ? 'by-list' : undefined"
+                      :placeholder="col[0] === 'feature' ? '查询或输入模块' : col[0] === 'story' ? '查询或输入场景' : ['keyword', 'by'].includes(col[0]) ? '选或输入' : ''"
+                      @input="row.draft && col[0] === 'feature' && (sheetDraft.ui.fields.feature = sheetEditValue, onDraftFeature('ui'))"
+                      @blur="commitEdit('ui')" @keyup.enter="commitEdit('ui', true)"
+                      @keyup.esc="cancelEditCell('ui')">
+                  </template>
+                  <template v-else>
+                    <span v-if="col[0] === 'step_num' && !row.draft" class="stepnum"
+                      :class="{ 'num-changed': stepFlash?.caseId === row.c.id && stepFlash?.si === row.si }">
+                      <span class="grip" title="上下拖拽排序" aria-label="拖拽排序"
+                        @pointerdown="stepDragStart(row.c, row.si, $event)">⋮⋮</span>{{ row.si + 1 }}</span>
+                    <SwitchBool v-else-if="col[0] === 'is_true'" small
+                      :model-value="rowRaw('ui', row, col[0]) !== 'False'"
+                      @update:model-value="(v: boolean) => { pushHistory(); setRowVal('ui', row, col[0], v) }" />
+                    <span v-else class="codecell"><span
+                      v-html="row.draft ? escHtml(draftRaw('ui', col[0])) : cellHtml('ui', row.c, col[0], row.step, row.si)"></span><span
+                      v-if="col[0] === 'keyword' && String(rowRaw('ui', row, 'keyword')).startsWith('assert_')"
+                      class="kwtag">断言</span></span>
+                    <span v-if="sheetSel?.kind === 'ui' && sheetSel.focus.r === r && sheetSel.focus.c === ci"
+                      class="fillhandle" title="拖动向下填充"
+                      @pointerdown="fillDragStart('ui', $event)"></span>
+                  </template>
+                </td>
+              </template>
+              <td class="fz-op" style="white-space:nowrap">
+                <template v-if="row.draft">
+                  <button class="delbtn" @click.stop="saveSheetDraft('ui')">保存</button>
+                  <button class="delbtn mut" @click.stop="cancelSheetDraft('ui')">取消</button>
                 </template>
-                <span v-else>{{ sheetDisplay('ui', c, col[0], step, si) }}</span>
+                <template v-else-if="row.first">
+                  <button class="delbtn" :disabled="!canWrite" @click.stop="sheetAddStep(row.c)">加一步</button>
+                  <button class="delbtn" :disabled="!canWrite" @click.stop="deleteCase('ui', row.c)">删除</button>
+                </template>
+                <button v-else-if="row.step?.id" class="delbtn mut" :disabled="!canWrite"
+                  @click.stop="sheetDeleteStep(row.c, row.step)">删步</button>
               </td>
-              <td><button class="chip" :disabled="!canWrite" @click="sheetDeleteStep(c, step)">删步</button></td>
             </tr>
-          </template>
-          <template v-if="sheetDraft.ui">
-            <tr class="casehead draftrow"><td class="rn">新</td>
-              <td :colspan="visibleCols('ui').length + 1">
-                <b>{{ sheetDraft.ui.preview || '选模块后生成编号' }}</b>
-                <span class="mut">· 新 UI 用例，保存后一致</span></td></tr>
-            <tr class="draftrow"><td class="rn">3</td>
-              <td v-for="col in visibleCols('ui')" :key="col[0]">
-                <span v-if="col[0] === 'id'" class="mono">{{ sheetDraft.ui.preview || '选模块后生成' }}</span>
-                <span v-else-if="col[0] === 'step_num'">1</span>
-                <select v-else-if="col[0] === 'keyword'" v-model="sheetDraft.ui.step.keyword">
-                  <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }}</option></select>
-                <select v-else-if="col[0] === 'by'" v-model="sheetDraft.ui.step.by">
-                  <option value="">不填</option>
-                  <option v-for="o in ['xpath','css selector','id','name']" :key="o" :value="o">{{ byLabel(o) }}</option></select>
-                <select v-else-if="col[0] === 'is_true'" v-model="sheetDraft.ui.fields.is_true">
-                  <option :value="true">是</option><option :value="false">否</option></select>
-                <input v-else-if="['feature','story','title'].includes(col[0])" v-model="sheetDraft.ui.fields[col[0]]"
-                  :list="col[0] === 'feature' ? 'ui-feature-list' : undefined"
-                  :placeholder="col[0] === 'feature' ? '选已有模块，或输入新名新建' : col[1]"
-                  @input="col[0] === 'feature' && onDraftFeature('ui')" @change="col[0] === 'feature' && refreshDraftPreview('ui')">
-                <input v-else v-model="sheetDraft.ui.step[col[0]]" :placeholder="col[1]">
-              </td>
-              <td><button class="chip" @click="cancelSheetDraft('ui')">取消</button></td></tr>
-            <tr><td class="rn"></td><td :colspan="visibleCols('ui').length + 1">
-              <button class="btn" :disabled="isBusy('saveDraft:ui')" @click="saveSheetDraft('ui')">保存</button>
-              <span class="mut">编号 {{ sheetDraft.ui.preview || '选模块后生成' }}</span>
-              <template v-if="isNewModule(sheetDraft.ui.fields.feature)">
-                <span class="mut">新模块需英文名（编号前缀）：</span>
-                <input class="mono" v-model="sheetDraft.ui.module_en" placeholder="如 warehouse"
-                  style="max-width:180px" @input="onDraftFeature('ui')">
-              </template></td></tr>
-          </template>
-        </table>
-        <datalist id="ui-feature-list"><option v-for="f in uiFeatures" :key="f" :value="f"></option></datalist>
-        <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">
-          没有符合条件的 UI 用例，可能是搜索/模块/场景/页签筛选太严
-          <button class="chip" @click="clearFilters('ui')">一键清除全部筛选</button>
-          <button class="chip" :disabled="!canWrite" @click="sheetNewDraft('ui')">＋ 新增一条用例</button></div></div>
-        <aside v-if="sheetHintOpen && sheetHintCell?.kind === 'ui'" class="hintcard"
-          :style="{ top: sheetHintPos.top + 'px', left: sheetHintPos.left + 'px' }"
-          @mouseenter="sheetHintEnter" @mouseleave="sheetHintLeave">
-          <button class="xbtn" style="float:right" title="关闭提示" aria-label="关闭提示" @click="sheetHintClose">×</button>
-          <b>{{ sheetHintCell.header }}</b>
-          <p class="mut">{{ sheetHintCell.caseUid }}{{ sheetHintCell.simple ? ' · 点格直接改' : ' · 编号不可改' }}</p>
-          <p>{{ guideEntry('ui', sheetHintCell.field)?.description || '按原框架格式填写。' }}</p>
-          <p class="mut">举例：<span class="mono">{{ guideEntry('ui', sheetHintCell.field)?.example || '—' }}</span></p>
-          <div v-if="!sheetHintCell.simple && sheetHintCell.field !== 'id'">
-            <textarea class="mono" rows="4" v-model="sheetHintCell.value" style="width:100%"
-              :placeholder="'按举例格式填'"></textarea>
-            <button class="btn" :disabled="!canWrite" @click="sheetCommitComplex">填好了</button>
-          </div>
-          <div v-if="sheetHintCell.simple && sheetHintPicks(sheetHintCell.field).length">
-            <span class="mut">点选填入：</span>
-            <button class="chip" v-for="v in sheetHintPicks(sheetHintCell.field)" :key="v"
-              @click="sheetPickValue(v)">{{ v }}</button>
-          </div>
-        </aside>
+            <tr class="addrow" @click="sheetNewDraft('ui')" title="在表格里直接填写新行">
+              <td class="chk fz-chk"></td>
+              <td :colspan="UI_COLS.length + 1">＋ 添加行</td></tr>
+          </table>
+          <datalist id="ui-feature-list"><option v-for="f in allFeatures" :key="f" :value="f"></option></datalist>
+          <datalist id="ui-story-list"><option v-for="f in allStories" :key="f" :value="f"></option></datalist>
+          <datalist id="kw-list"><option v-for="k in kwOptions" :key="k" :value="k"></option></datalist>
+          <datalist id="by-list"><option v-for="b in BY_OPTIONS" :key="b" :value="b"></option></datalist>
+          <div class="empty" v-if="!filteredUi.length && !sheetDraft.ui">
+            {{ uiQuery ? '没有匹配的用例，换个关键词试试' : '还没有 UI 用例' }}
+            <button class="chip" v-if="uiQuery" @click="clearFilters('ui')">清空查询</button></div>
+        </div>
+        <div class="pager sheetpager">
+          <span>共 <b>{{ sheetUiPage.total }}</b> 条</span>
+          <span class="sp" style="flex:1"></span>
+          <span>每页 <DropMenu :model-value="sheetPager.ui.size" label="每页条数" suffix=" 条/页"
+            :options="[10, 20, 50, 100]"
+            @update:model-value="(v: any) => pagerSize('ui', Number(v))" /></span>
+          <button class="pgbtn" :disabled="sheetUiPage.cur <= 1"
+            @click="pagerGo('ui', sheetUiPage.cur - 1)">上一页</button>
+          <button v-for="n in pagerNums('ui')" :key="n" class="pgbtn"
+            :class="{ on: n === sheetUiPage.cur }" @click="pagerGo('ui', n)">{{ n }}</button>
+          <button class="pgbtn" :disabled="sheetUiPage.cur >= sheetUiPage.totalPages"
+            @click="pagerGo('ui', sheetUiPage.cur + 1)">下一页</button>
+          <span>第 {{ sheetUiPage.cur }} / {{ sheetUiPage.totalPages }} 页</span>
+        </div>
+        <div class="keyhint">
+          <span v-for="(t, i) in KEY_HINTS.ui" :key="i">{{ i + 1 }}）{{ t }}</span>
+          <span style="flex-basis:100%;font-weight:600">快捷键</span>
+          <span v-for="(t, i) in SHORTCUTS" :key="'k' + i">{{ KEY_HINTS.ui.length + i + 1 }}）{{ t }}</span>
+          <span class="savestat" v-if="sheetSavedAt.ui">已保存 {{ sheetSavedAt.ui }}</span>
+        </div>
       </div>
       <div v-if="caseView.ui === 'list'" class="card" style="padding:4px 6px;overflow-x:auto"><table class="listtable">
         <tr><th></th><th>编号</th><th>标题</th><th>模块</th><th>场景</th><th>步骤</th><th>启用</th><th></th></tr>
@@ -4311,167 +5178,96 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
           <td class="mut">{{ c.steps.length }} 步</td>
           <td><span class="tag" :class="c.fields.is_true ? 'ok' : 'warn'">{{ c.fields.is_true ? '启用' : '停用' }}</span></td>
           <td style="white-space:nowrap"><button class="chip" :disabled="!canWrite"
-              :title="canWrite ? '在本地平台服务上用本机 Chrome 执行这一条' : '仅查看账号不能执行'"
               @click.stop="runUi([c.id])">执行</button>
             <button class="chip" :disabled="!canWrite" @click.stop="copyCase('ui', c.id)">复制</button>
             <button class="chip" :disabled="!canWrite" @click.stop="saveAsTemplate('ui', c)">存模板</button>
             <button class="chip" :disabled="!canWrite" @click.stop="deleteCase('ui', c)">删除</button></td></tr>
       </table>
-      <div class="empty" v-if="!filteredUi.length">没有符合条件的 UI 用例，可能是搜索/模块/场景/页签筛选太严
-        <button class="chip" @click="clearFilters('ui')">一键清除全部筛选</button>
-        <button class="chip" :disabled="!canWrite" @click="newUi">＋ 新建用例</button></div>
+      <div class="empty" v-if="!filteredUi.length">没有匹配的用例，换个关键词试试
+        <button class="chip" @click="clearFilters('ui')">清空查询</button></div>
       <div class="pager" v-if="pagedUi.total">
-        <span class="mut">筛选后共 {{ pagedUi.total }} 条（全部 {{ uiCases.length }} 条） · 第 {{ pagedUi.cur }} / {{ pagedUi.totalPages }} 页</span>
+        <span class="mut">共 {{ pagedUi.total }} 条 · 第 {{ pagedUi.cur }} / {{ pagedUi.totalPages }} 页</span>
         <button class="chip" :disabled="pagedUi.cur <= 1" @click="uiPage = pagedUi.cur - 1">上一页</button>
         <button class="chip" :disabled="pagedUi.cur >= pagedUi.totalPages" @click="uiPage = pagedUi.cur + 1">下一页</button>
         <label class="mut">每页 <select class="envsel" v-model.number="pageSize">
           <option :value="10">10</option><option :value="20">20</option>
           <option :value="50">50</option><option :value="100">100</option></select> 条</label></div></div>
       <div class="card" v-if="editingUi">
-        <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新建 UI 用例' }} · 选模块生成编号，一页填完保存</div>
-        <div class="toolbar" v-if="!editingUi.id">
-          <span class="mut">套用模板：</span>
-          <button class="chip" v-for="t in caseTemplates.filter(x => x.kind === 'ui')" :key="t.id"
-            :class="{ on: appliedTemplateId === t.id }" @click="applyCaseTemplate(t)">{{ t.name }}</button>
-          <span class="mut" v-if="!caseTemplates.filter(x => x.kind === 'ui').length">暂无 UI 模板，可在列表「存模板」或去「数据-用例模板」建</span>
-        </div>
+        <div class="sect">{{ editingUi.id ? '编辑 UI 用例' : '新增 UI 用例' }}</div>
         <div class="form">
-          <div class="field"><label>模块 *</label>
+          <div class="field"><label>编号 <span class="f">id</span></label>
+            <input class="mono id-preview" disabled
+              :value="editingUi.id ? editingUi.fields.id : uiIdPreview"></div>
+          <div class="field"><label>模块 <span class="f">feature</span></label>
             <ComboBox v-model="editingUi.fields.feature" :options="allFeatures" noun="模块"
-              :disabled="!canWrite" placeholder="选已有模块，或输入新名新建模块"
-              @input="onFeatureInput" />
+              :disabled="!canWrite" placeholder="查询或输入模块" @input="onFeatureInput" />
             <div class="fielderror" data-errkey="ui.feature" v-if="fieldError('ui.feature')">{{ fieldError('ui.feature') }}</div></div>
-          <div class="field"><label>场景</label>
+          <div class="field"><label>场景 <span class="f">story</span></label>
             <ComboBox v-model="editingUi.fields.story" :options="allStories" noun="场景"
-              :disabled="!canWrite" placeholder="选已有场景，或输入新名新建场景" /></div>
-          <div class="field"><label>用例名称 *</label><input v-model="editingUi.fields.title">
-            <div class="help">{{ (editingUi.fields.title || '').length }}/{{ TITLE_MAX }} 字</div>
+              :disabled="!canWrite" placeholder="查询或输入场景" /></div>
+          <div class="field full"><label>标题 <span class="f">title</span></label>
+            <input v-model="editingUi.fields.title" placeholder="创建仓库">
             <div class="fielderror" data-errkey="ui.title" v-if="fieldError('ui.title')">{{ fieldError('ui.title') }}</div></div>
-          <div class="field"><label>用例编号</label>
-            <input class="mono" :value="editingUi.id ? editingUi.fields.id : (uiIdPreview || '选模块后显示')" readonly tabindex="-1" aria-readonly="true">
-            <div class="help">选模块后显示编号，如 warehouse_0009；删掉的编号不会再用</div></div>
-          <div class="field" v-if="!editingUi.id"><label>模块英文名（编号前缀，可改）{{ isNewModule(editingUi.fields.feature) ? ' *' : '' }}</label>
+          <div class="field" v-if="!editingUi.id && isNewModule(editingUi.fields.feature)">
+            <label>模块英文名（编号前缀）</label>
             <input class="mono" v-model="moduleEn" placeholder="如 warehouse">
-            <div class="help">{{ isNewModule(editingUi.fields.feature)
-              ? '新模块必填：编号前缀，如填 warehouse 生成 warehouse_0001' : '编号前缀，如填 warehouse 生成 warehouse_0001' }}</div>
             <div class="fielderror" data-errkey="ui.module_en" v-if="fieldError('ui.module_en')">{{ fieldError('ui.module_en') }}</div></div>
-          <div class="field"><label>页签（默认 Sheet1）</label>
+          <div class="field"><label>页签</label>
             <ComboBox v-model="editingUi.sheet" :options="sheets" noun="页签"
-              :disabled="!canWrite" placeholder="选已有页签，或输入新名新建" /></div>
-          <div class="field"><label>是否启用（默认启用）</label>
-            <select v-model="editingUi.fields.is_true"><option :value="true">启用</option>
-              <option :value="false">停用</option></select></div>
+              :disabled="!canWrite" placeholder="查询或输入页签" /></div>
         </div>
-        <div>
-          <p class="mut" style="margin-bottom:10px">每一步就是一个动作（关键字）：打开、输入、点击、看到。下拉带中文说明，选完只露这步要填的项；找元素先填看到的文字，xpath 在高级区。业务关键字执行/导出时展开为原始步骤。</p>
-          <div class="card guidecard" style="margin-bottom:10px">
-            <b>这条用例一句话预览</b>
-            <p style="margin:6px 0;line-height:1.7">{{ uiStepsPreview(editingUi.steps) }}</p>
-            <p class="mut" style="margin:0">想把页面上的单号/编号存下来下一步用：
-              <button class="chip" :disabled="!canWrite" @click="addUiExtractStep('text')">＋ 把页面文字存成变量（extract_text）</button>
-              <button class="chip" :disabled="!canWrite" @click="addUiExtractStep('attr')">＋ 把元素属性存成变量（get_attribute）</button>
-              存好后后面步骤填 {{ varLabel('变量名') }} 就能用。</p>
+        <div class="sect" style="margin-top:16px">步骤</div>
+        <div v-for="(s, i) in editingUi.steps" :key="i" class="stepcard"
+          :class="cardDropClass(i)">
+          <div class="stephead">
+            <span class="grip" title="上下拖拽排序" aria-label="拖拽排序"
+              @pointerdown="cardDragStart(i, $event)">⋮⋮</span>
+            <span>步骤序号：</span>
+            <select class="stepseq" aria-label="步骤序号" :value="i + 1"
+              @change="moveUiStepTo(i, Number(($event.target as HTMLSelectElement).value))">
+              <option v-for="n in editingUi.steps.length" :key="n" :value="n">{{ circled(n) }}</option>
+            </select>
+            <span v-if="String(s.fields.keyword).startsWith('assert_')" class="kwtag">断言</span>
+            <span class="sp" style="flex:1"></span>
+            <button class="delbtn" :disabled="editingUi.steps.length <= 1"
+              @click="editingUi.steps.splice(i, 1); renumSteps()">删除本步</button>
           </div>
-          <div v-for="(s, i) in editingUi.steps" :key="i" class="extractrow">
-            <div class="kvrow assert">
-              <div><label>第 {{ i + 1 }} 步 · 步骤名称</label><input v-model="s.fields.step_name" list="step-name-suggest"></div>
-              <div><label>关键字（{{ keywordHint(s.fields.keyword) }}）</label>
-                <select v-model="s.fields.keyword">
-                  <option v-for="k in keywords" :key="k.id" :value="k.name">{{ k.name }} · {{ k.description }}</option>
-                </select></div>
-              <span style="white-space:nowrap">
-                <button class="chip" :disabled="i === 0" title="上移一步" @click="moveUiStep(i, -1)">上移</button>
-                <button class="chip" :disabled="i === editingUi.steps.length - 1" title="下移一步" @click="moveUiStep(i, 1)">下移</button>
-                <button class="xbtn" title="删掉这一行" aria-label="删掉这一行" @click="editingUi.steps.splice(i, 1)">×</button></span>
-            </div>
-            <p class="mut" style="margin:6px 0 0">这一步：{{ uiStepSentence(s.fields) }}</p>
-            <div class="form" style="margin-top:8px">
-              <LocatorTpl v-if="stepNeeds(s.fields.keyword).by" :target="s.fields" />
-              <details class="advanced full" v-if="stepNeeds(s.fields.keyword).by">
-                <summary :title="s.fields.value || ''">高级：技术定位写法（xpath / CSS，一般不用改）{{ s.fields.value ? ' · 当前 ' + byLabel(s.fields.by) + ' · ' + s.fields.value : '' }}</summary>
-                <div class="form" style="margin-top:8px">
-                <div class="field"><label>定位方式</label>
-                  <select v-model="s.fields.by"><option value="">— 请选择 —</option>
-                    <option v-for="b in BY_OPTIONS" :key="b" :value="b">{{ byLabel(b) }}</option></select>
-                  <div class="help">{{ locatorGuide(s.fields.by).help }}</div></div>
-                <div class="field" v-if="stepNeeds(s.fields.keyword).value">
-                  <label>{{ stepLocatorTitle(s.fields.keyword) }}</label>
-                  <input class="mono" v-model="s.fields.value"
-                    :placeholder="'例：' + locatorGuide(s.fields.by).example">
-                  <div class="help">与定位方式配对，支持双花括号变量名引用提取变量</div></div>
-                </div></details>
-              <div class="field" v-if="stepNeeds(s.fields.keyword).data">
-                <label>{{ stepDataGuide(s.fields.keyword).title }}
-                <button class="varbtn" type="button"
-                  @click="openVarPicker(n => s.fields.data = (s.fields.data || '') + '{{' + n + '}}')">插入变量</button></label>
-                <input class="mono" v-model="s.fields.data"
-                  :placeholder="'例：' + stepDataGuide(s.fields.keyword).example">
-                <PickChips :options="stepDataPicks(s.fields.keyword)"
-                  @pick="(v: any) => s.fields.data = v" />
-                <div class="help">{{ stepDataGuide(s.fields.keyword).help }}</div></div>
-              <div class="field" v-if="stepNeeds(s.fields.keyword).by"><label>第几个相同元素（只定位到一个时留空）</label>
-                <input class="mono" v-model="s.fields.index" placeholder="只定位到一个元素时留空">
-                <div class="help">定位到一组元素时取第几个，从 0 开始</div></div>
-              <p class="mut" v-if="stepUnusedNote(s.fields.keyword)">{{ stepUnusedNote(s.fields.keyword) }}</p>
-            </div>
-          </div>
-          <div class="fielderror" data-errkey="ui.steps" v-if="fieldError('ui.steps')">{{ fieldError('ui.steps') }}</div>
-          <button class="addrow" @click="editingUi.steps.push({ fields: { step_num: editingUi.steps.length + 1, step_name: '', keyword: 'click', by: '', value: '', data: '', index: null } })">＋ 加一步</button>
-        </div>
-        <div>
-          <div class="sect">检查页面对不对（选一种检查，填上应该是什么）</div>
-          <div class="kvrow assert">
-            <div><label>检查什么</label>
-              <select v-model="uiAssertDraft.type" @change="onAssertMethodChange(uiAssertDraft, 'ui')">
-                <option v-for="t in methodOptions('ui', uiAssertDraft.type)" :key="t.value"
-                  :value="t.value">{{ t.label }}</option></select></div>
-            <div v-for="param in methodParams('ui', uiAssertDraft.type)" :key="param.key">
-              <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
-              <input class="mono" v-model="uiAssertDraft[param.key]" :placeholder="param.placeholder || ''">
-              <PickChips :options="assertParamPicks('ui', uiAssertDraft.type, param)"
-                @pick="(v: any) => uiAssertDraft[param.key] = v" /></div>
-            <button class="btn" :disabled="!canWrite" @click="addUiAssertStep">加检查点</button>
-          </div>
-          <p class="mut" style="margin:6px 0 0">{{ assertSentence('ui', uiAssertDraft) }}。断言就是检查点：页面上能看到什么、网址里有什么，写成一句话核对。</p>
-          <div class="toolbar" style="margin-top:14px"><span class="mut">或套用现成的检查点组合（加到步骤末尾，再微调）：</span>
-            <button class="chip" v-for="t in assertionTemplates.filter(x => x.kind === 'ui')" :key="t.id"
-              :class="{ on: appliedAssertionId === t.id }"
-              @click="applyUiAssertionTemplate(t)">{{ t.name }}</button>
-            <span class="mut" v-if="!assertionTemplates.filter(x => x.kind === 'ui').length">暂无 UI 检查点组合，在下面配好后存为组合</span></div>
-          <div class="sect" style="margin-top:16px">已加的检查（逐条改删）</div>
-          <div class="kvrow assert" v-for="(s, i) in uiAssertSteps()" :key="i">
-            <div><label>检查什么（第 {{ s.fields.step_num }} 步）</label>
-              <select v-model="s.fields.keyword" @change="onUiStepMethodChange(s)">
-                <option v-for="t in methodOptions('ui', s.fields.keyword)" :key="t.value"
-                  :value="t.value">{{ t.label }}</option></select></div>
-            <div v-for="param in methodParams('ui', s.fields.keyword)" :key="param.key">
-              <label>{{ param.label }}{{ param.required ? ' *' : '' }}</label>
-              <input class="mono" :value="uiStepParam(s, param.key)"
-                :placeholder="param.placeholder || ''"
-                @input="setUiStepParam(s, param.key, ($event.target as HTMLInputElement).value)">
-              <PickChips :options="assertParamPicks('ui', s.fields.keyword, param)"
-                @pick="(v: any) => setUiStepParam(s, param.key, v)" /></div>
-            <button class="xbtn" title="删掉这条检查点" @click="removeUiStep(s)">×</button>
-            <p class="mut" style="grid-column:1/-1;margin:0">{{ assertSentence('ui', { type: s.fields.keyword, value: s.fields.data }) }}</p>
-          </div>
-          <p class="mut" v-if="!uiAssertSteps().length">
-            还没有检查，上面选一种加一条就行。</p>
-          <div class="toolbar" style="margin-top:12px">
-            <span class="mut">这组检查点以后还要用？存进组合库（可选）：</span>
-            <input v-model="comboSaveName" placeholder="组合名称，如 保存成功检查" style="max-width:220px">
-            <button class="chip" :disabled="!canWrite" @click="saveAssertionsAsCombo('ui')">存为检查点组合</button>
+          <div class="form">
+            <div class="field"><label>步骤名称 <span class="f">step_name</span></label>
+              <input v-model="s.fields.step_name" placeholder="登录"></div>
+            <div class="field"><label>关键动作 <span class="f">keyword</span><FieldQ kind="ui" field="keyword" /></label>
+              <input v-model="s.fields.keyword" list="kw-list-form" placeholder="选或输入"></div>
+            <div class="field"><label>定位方式 <span class="f">by</span></label>
+              <input v-model="s.fields.by" list="by-list-form" placeholder="选或输入"></div>
+            <div class="field"><label>定位值 <span class="f">value</span><FieldQ kind="ui" field="value" /></label>
+              <input class="mono" v-model="s.fields.value"></div>
+            <div class="field"><label>输入数据 <span class="f">data</span><FieldQ kind="ui" field="data" /></label>
+              <input v-model="s.fields.data" placeholder="your-username,your-password"></div>
+            <div v-if="ASSERT_TIPS[s.fields.keyword]" class="assertbox">
+              <b>断言填写</b>：{{ ASSERT_TIPS[s.fields.keyword] }}</div>
+            <div class="field"><label>组元素索引 <span class="f">index</span><FieldQ kind="ui" field="index" /></label>
+              <input v-model="s.fields.index"></div>
+            <div class="field"><label>是否执行 <span class="f">is_true</span></label>
+              <SwitchBool v-model="editingUi.fields.is_true" /></div>
           </div>
         </div>
+        <datalist id="kw-list-form"><option v-for="k in kwOptions" :key="k" :value="k"></option></datalist>
+        <datalist id="by-list-form"><option v-for="b in BY_OPTIONS" :key="b" :value="b"></option></datalist>
+        <div class="fielderror" data-errkey="ui.steps" v-if="fieldError('ui.steps')">{{ fieldError('ui.steps') }}</div>
+        <div class="toolbar" style="margin-top:12px">
+          <button class="btn ghost" :disabled="!canWrite" @click="addUiStep">＋ 添加步骤</button></div>
         <div class="varrefs" v-if="editingVarRefs().length">
-          <span class="mut">引用变量（绿=有来源，黄=多来源会互相覆盖，红=未定义运行时原样发出；悬停看来源）：</span>
+          <span class="mut">引用变量：</span>
           <span v-for="name in editingVarRefs()" :key="name" class="varchip"
             :class="varChipClass(name)" :title="varChipTitle(name)">{{ varLabel(name) }}{{ varChipSuffix(name) }}</span>
         </div>
-        <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn" :disabled="!canWrite || isBusy('saveUi')"
-            :title="isBusy('saveUi') ? '保存中…' : '保存 UI 用例'" :aria-busy="isBusy('saveUi')"
-            @click="saveUi">保存</button>
-          <button class="btn ghost" @click="cancelEdit('ui', editingUi, () => editingUi = null)">取消</button></div>
+        <div style="margin-top:16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="chip danger-chip" v-if="editingUi.id" :disabled="!canWrite"
+            @click="deleteCase('ui', editingUi)">删除用例</button>
+          <span class="sp" style="flex:1"></span>
+          <button class="btn ghost" @click="cancelEdit('ui', editingUi, () => editingUi = null)">取消</button>
+          <button class="btn" :disabled="!canWrite || isBusy('saveUi')" @click="saveUi">保存</button>
+        </div>
       </div>
     </section>
 
@@ -4925,58 +5721,45 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
     </section>
 
     <section v-if="page === 'guide'">
-      <div class="top"><h1>填写说明</h1>
-        <div class="sub">每个字段怎么填、真实示例长什么样；Excel 列名只在这页作对照，日常填写看中文名即可。示例可一键复制。</div></div>
-      <div class="card"><div class="sect">先看这几条</div>
-        <p class="mut" v-for="(n, i) in fieldGuide.notes" :key="i" style="margin:4px 0">· {{ n }}</p></div>
+      <div class="top"><h1>填写规则</h1></div>
       <div class="toolbar">
-        <button class="chip" :class="{ on: guideTab === 'api' }" @click="guideTab = 'api'">接口字段</button>
-        <button class="chip" :class="{ on: guideTab === 'ui' }" @click="guideTab = 'ui'">UI 步骤字段</button>
-        <button class="chip" :class="{ on: guideTab === 'examples' }" @click="guideTab = 'examples'">真实用例示例</button>
+        <button class="chip" :class="{ on: guideTab === 'api' }" @click="guideTab = 'api'">接口填写规则</button>
+        <button class="chip" :class="{ on: guideTab === 'ui' }" @click="guideTab = 'ui'">UI填写规则</button>
       </div>
-      <div class="card" v-if="guideTab !== 'examples'">
-        <table>
-          <tr><th style="width:220px">字段</th><th>说明</th><th style="width:34%">示例</th></tr>
-          <tr v-for="f in (guideTab === 'api' ? fieldGuide.api_fields : fieldGuide.ui_fields)" :key="f.field">
-            <td><b>{{ f.title }}</b><div class="mut">{{ f.group }} · Excel 列 {{ f.field }}</div>
-              <span v-if="f.status" class="tag warn">{{ f.status }}</span></td>
-            <td class="mut" style="color:inherit">{{ f.description }}</td>
-            <td><code class="mono" style="word-break:break-all">{{ f.example }}</code>
-              <div style="margin-top:6px"><button class="chip" @click="copyText(f.example)">复制示例</button></div></td></tr>
-        </table>
-      </div>
-      <div class="card" v-if="guideTab === 'ui' && fieldGuide.keyword_steps?.length">
-        <div class="sect">{{ fieldGuide.keyword_steps.length }} 个关键字每步填什么（编辑表单按此动态显示标题与示例）</div>
-        <table>
-          <tr><th style="width:190px">关键字</th><th>这一步要找页面元素吗？找哪个</th><th>这一步要填数据吗？填什么</th></tr>
-          <tr v-for="g in fieldGuide.keyword_steps" :key="g.keyword">
-            <td class="mono"><b>{{ g.keyword }}</b></td>
-            <td class="mut" style="color:inherit">{{ g.needs_locator ? '要找：' + g.locator_title : '不用找元素' }}</td>
-            <td class="mut" style="color:inherit">
-              <template v-if="g.data"><b>{{ g.data.title }}</b>：{{ g.data.help }}
-                <div><code class="mono" style="word-break:break-all">例：{{ g.data.example }}</code></div></template>
-              <template v-else>不用填数据</template></td></tr>
-        </table>
-      </div>
-      <template v-if="guideTab === 'examples'">
-      <div class="card" v-for="(e, i) in fieldGuide.examples" :key="i">
-        <div class="sect">{{ e.title }} <span class="tag">{{ e.kind === 'ui' ? 'UI' : '接口' }}</span></div>
-        <p class="mut" style="margin-bottom:10px">{{ e.description }}</p>
-        <table v-if="e.fields">
-          <tr v-for="(v, k) in e.fields" :key="k">
-            <td class="mono" style="width:160px">{{ k }}</td>
-            <td><code class="mono" style="word-break:break-all">{{ v }}</code></td>
-            <td style="width:90px"><button class="chip" @click="copyText(String(v))">复制</button></td></tr>
-        </table>
-        <table v-if="e.steps">
-          <tr><th>步</th><th>步骤名称</th><th>关键动作</th><th>定位方式</th><th>元素信息</th><th>数据</th><th>组元素索引</th></tr>
-          <tr v-for="(st, j) in e.steps" :key="j">
-            <td>{{ st.step_num }}</td><td>{{ st.step_name }}</td><td class="mono">{{ st.keyword }}</td>
-            <td class="mono">{{ st.by }}</td><td class="mono">{{ st.value }}</td>
-            <td class="mono">{{ st.data }}</td><td>{{ st.index }}</td></tr>
-        </table>
-      </div>
+      <template v-if="guideTab === 'api'">
+        <div class="card" style="overflow-x:auto">
+          <table class="rules">
+            <tr><th style="width:220px">断言</th><th>check / 预期结果填法</th><th style="width:220px">说明</th></tr>
+            <tr><td colspan="3" class="rule-group">单断言</td></tr>
+            <tr><td>状态码</td><td class="mono">check 填 status_code，预期结果填 200</td>
+              <td>状态码填在 check，200 填在预期结果</td></tr>
+            <tr><td>code码</td><td class="mono">check 填 code，预期结果填 200</td>
+              <td>code 填在 check，200 填在预期结果</td></tr>
+            <tr><td colspan="3" class="rule-group">多重断言</td></tr>
+            <tr v-for="([name, text], i) in MULTI_ASSERTS" :key="name">
+              <td>{{ name }} <span class="mono">{{ text.replace(/\n\s*/g, ' ') }}</span>
+                <span v-if="name === '综合'" class="qmark"
+                  title="综合 = 上面五种一起查：状态码、code、响应时间、包含文字、字段类型，全部通过才算过。">?</span></td>
+              <td class="mono codefmt" v-html="highlightCode(text)"></td>
+              <td>{{ ['只看状态码', '状态码和 code 一起查', '响应时间上限（毫秒）',
+                      '响应须包含的文字', '查字段类型，index=all 查全部',
+                      '五种一起查，全过才算过'][i] }}</td></tr>
+          </table>
+        </div>
       </template>
+      <div class="card" style="overflow-x:auto">
+        <div class="sect">逐列规则</div>
+        <table class="rules">
+          <tr><th style="width:170px">列</th><th style="width:80px">必填</th>
+            <th>怎么填</th><th style="width:300px">框架示例</th></tr>
+          <tr v-for="row in RULE_ROWS[guideTab === 'ui' ? 'ui' : 'api']" :key="row[0]">
+            <td>{{ row[0] }}</td><td>{{ row[1] }}</td><td>{{ row[2] }}</td>
+            <td class="mono codefmt" v-html="highlightCode(row[3])"></td></tr>
+        </table>
+      </div>
+      <div class="card" v-if="fieldGuide.notes?.length">
+        <p class="mut" v-for="(n, i) in fieldGuide.notes" :key="i" style="margin:4px 0">· {{ n }}</p>
+      </div>
     </section>
 
     <section v-if="page === 'suites'">
@@ -5531,7 +6314,7 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
 
       <div class="card" v-if="toolTab === 'code'"><div class="sect">Python 代码管理（类型可自定义）</div>
         <p class="mut" style="margin-bottom:10px">需要用代码扩展的地方都放一处管，例如接口工具函数、UI 关键字实现、断言/提取扩展、数据预处理、加密解密等，包括但不限于这些。像框架里写函数一样，写好后用例里直接引用，如参数里写 <span class="mono">&#123;&#123; md5_sign(token) &#125;&#125;</span>，执行时自动算好填进去。通知、Mock、数据库/缓存连接、报告等已在各自页面选填配置，不用写代码，不放这里。</p>
-        <p class="mut" style="margin-bottom:10px">边界说明：UI 关键字实现类代码目前能在 UI 步骤参数里引用、也能试运行，但不会替换 UI 执行引擎的内置关键字实现（点击、输入等仍按内置实现跑）；要改基础操作实现还需改平台代码。</p>
+        <p class="mut" style="margin-bottom:10px">边界说明：平台内置 UI 关键字已全部在平台代码里实现（清单见「数据 - UI 关键字」一览表），不用在这里补；这里的代码能在 UI 步骤参数里引用、也能试运行，但不会替换内置关键字实现。</p>
         <div class="toolbar">
           <button class="btn" :disabled="!canWrite" @click="newCodeTool()">＋ 新增代码</button>
           <span class="mut">从示例开始：</span>
@@ -5654,15 +6437,28 @@ onUnmounted(() => window.removeEventListener('keydown', onGlobalKeydown))
       </div>
     </section>
     <section v-if="page === 'keywords'">
-      <div class="top"><h1>关键字</h1><span class="sp"></span>
+      <div class="top"><h1>UI 关键字</h1><span class="sp"></span>
         <button class="btn ghost" :disabled="!canWrite" @click="restoreKeyword">恢复最近删除</button>
         <button class="btn" :disabled="!canWrite" @click="newKeyword">＋ 新增关键字</button>
-        <div class="sub">全部可增删改查，不分内置/自定义；删除/改名前查引用并提示影响用例编号+名称+步号。业务关键字可编排已有步骤组合，执行/导出时展开。</div></div>
+        <div class="sub">平台内置 {{ builtinKeywords.length }} 个 UI 关键字全部在平台代码里实现（不用去 Python 代码页补），一览表与执行引擎同源；下面可增删改查的是本项目关键字行与自定义组合，删除/改名前查引用并提示影响用例。</div></div>
       <div class="toolbar"><span class="searchwrap"><input class="search" v-model="keywordQueryInput" placeholder="搜索关键字，如 login / 点击（回车搜索，/ 聚焦）" @keyup.enter="searchEnter('kw')" @keyup.esc="searchClear('kw')"><button v-if="keywordQueryInput" class="searchclear" title="清空搜索" aria-label="清空搜索" @click="searchClear('kw')">×</button></span>
         <button class="chip" :class="{ on: !keywordCategory }" @click="keywordCategory = ''">全部 {{ keywords.length }}</button>
         <button v-for="c in ['操作','断言','业务']" :key="c" class="chip"
           :class="{ on: keywordCategory === c }" @click="keywordCategory = c">
           {{ c }} {{ keywords.filter(k => k.category === c).length }}</button></div>
+      <div class="card" style="padding:4px 6px;overflow-x:auto">
+        <div class="sect" style="padding:10px 10px 4px">UI 关键字一览（平台内置 {{ builtinKeywords.length }} 个，筛选后 {{ filteredBuiltinKeywords.length }} 个）</div>
+        <table>
+        <tr><th>关键字</th><th>分类</th><th>用途</th><th>参数示例（一整步怎么填）</th><th>实现</th></tr>
+        <tr v-for="k in filteredBuiltinKeywords" :key="'builtin-' + k.name">
+          <td class="mono"><b>{{ k.name }}</b></td>
+          <td><span class="tag">{{ k.category }}</span></td>
+          <td class="mut">{{ k.description }}</td>
+          <td class="mono mut" style="word-break:break-all">{{ k.param_example }}</td>
+          <td class="mut">{{ k.implementation }}</td></tr>
+      </table><div class="empty" v-if="!filteredBuiltinKeywords.length">没有符合条件的内置关键字
+        <button class="chip" @click="clearFilters('kw')">清除筛选</button></div></div>
+      <div class="sect" style="margin:16px 0 8px">本项目关键字（可增删改查，自定义组合执行/导出时展开）</div>
       <div class="card" style="padding:4px 6px;overflow-x:auto"><table>
         <tr><th>关键字</th><th>分类</th><th>说明</th><th>引用</th><th></th></tr>
         <tr v-for="k in pagedKeywords.rows" :key="k.id">

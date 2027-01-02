@@ -5,6 +5,37 @@ case editors, so wording/examples never drift between the two places.
 Examples are taken from the real legacy cases (kdt-excel-pytest /
 kdt-ui-auto-framework Excel), with credentials already placeholdered there.
 """
+from .ui_keywords import UI_KEYWORDS, keyword_step_guide
+
+# 框架「断言模版」原版 6 条（多重断言）：下载模板第二 sheet 与 check
+# 填写说明同源于此，改一处两处同步。expected 均为留空（期望写在花括号里）。
+ASSERTION_TEMPLATES = [
+    {"name": "状态码", "check": '{"status_code":200}',
+     "expected": "", "note": "只看 HTTP 状态码"},
+    {"name": "code码", "check": '{"status_code":200,"code":200}',
+     "expected": "", "note": "状态码和响应 code 一起查"},
+    {"name": "响应时间", "check": '{"status_code":200,"time":100}',
+     "expected": "", "note": "time 是响应时间上限（毫秒）"},
+    {"name": "字符串", "check": '{"status_code":200,"str":("小米","success")}',
+     "expected": "", "note": "str 元组里的文字响应里都要包含"},
+    {"name": "类型",
+     "check": '{"status_code":200,"type":({"check_name":"available","check_type":bool,"index":"all"},)}',
+     "expected": "", "note": "查字段类型；index=all 查全部，index=0 查第 1 个"},
+    {"name": "综合",
+     "check": ('{"status_code":200,"code":200,"time":100,'
+               '"str":("小米","success"),'
+               '"type":({"check_name":"available","check_type":bool,"index":"all"},'
+               '{"check_name":"pageSize","check_type":int,"index":0})}'),
+     "expected": "", "note": "状态码、code、响应时间、包含文字、字段类型一起查，全过才算过"},
+]
+
+# 单断言：check 只填字段名（不带花括号、不带引号），期望填 expected。
+SINGLE_ASSERTIONS = [
+    {"name": "状态码", "check": "status_code", "expected": "200",
+     "note": "check 填 status_code，预期结果填 200"},
+    {"name": "code码", "check": "code", "expected": "200",
+     "note": "check 填 code，预期结果填 200"},
+]
 
 API_FIELDS_GUIDE = [
     {"field": "id", "group": "基本信息", "title": "编号",
@@ -23,7 +54,7 @@ API_FIELDS_GUIDE = [
      "description": "一句话说明这条用例验证什么，执行记录与报告里按标题展示。",
      "example": "正常登录获取token"},
     {"field": "method", "group": "请求", "title": "请求方式",
-     "description": "HTTP 方法：get / post / put / delete / patch，不区分大小写。",
+     "description": "请求方式共 9 种：get / post / put / patch / delete / head / options / trace / connect，不区分大小写。",
      "example": "post"},
     {"field": "path", "group": "请求", "title": "路径",
      "description": "接口路径，与环境 base_url（或 mock_url）拼接成完整 URL。支持 {{变量名}} 引用提取变量。",
@@ -31,39 +62,43 @@ API_FIELDS_GUIDE = [
     {"field": "headers", "group": "请求", "title": "请求头",
      "description": "字典格式的请求头。登录后接口常用 x-auth-token 携带提取的 token：值里写 {{token}}。",
      "example": '{"accept":"application/json,text/plain, */*","x-auth-token":"{{token}}"}'},
-    {"field": "params", "group": "请求", "title": "网址参数",
+    {"field": "params", "group": "请求", "title": "url参数",
      "description": "字典格式的 query 参数，会拼到 URL 后面。数字不用加引号，布尔按接口要求写 true/false 字符串或布尔值。支持 {{变量名}}。",
      "example": '{"pageIndex":1,"pageSize":20,"available":"true"}'},
-    {"field": "data", "group": "请求", "title": "表单参数",
+    {"field": "data", "group": "请求", "title": "data参数",
      "description": "字典格式，以表单（application/x-www-form-urlencoded）发送。值支持 {{变量名}}。函数调用写法（如 get_res_sn_text()）见下方「函数调用与 OCR」说明，平台当前未实现。",
      "example": '{"code":"test_ck_04","name":"测试仓库4"}'},
-    {"field": "json", "group": "请求", "title": "JSON 参数",
+    {"field": "json", "group": "请求", "title": "json参数",
      "description": "字典格式，以 JSON body 发送（Content-Type: application/json）。与 data 二选一，按接口要求填。支持 {{变量名}}。",
      "example": '{"username":"your-username","password":"your-password"}'},
     {"field": "files", "group": "请求", "title": "文件参数",
      "description": "文件上传：{\"字段名\": \"服务器本地文件路径\"}，以 multipart 发送；也可写 [\"文件名\", \"路径\"] 指定上传文件名。路径不存在时执行直接报错且不发请求。相对路径以服务端工作目录为准。",
      "example": '{"file": "/data/upload/demo.xlsx"}'},
-    {"field": "check", "group": "断言", "title": "检查结果对不对",
-     "description": "不用手写：在用例里选「返回码是/包含文字/字段是」填上应该是什么，后台自动组装。表格里点这格也能填。",
-     "example": "返回码是 200"},
-    {"field": "expected", "group": "断言", "title": "预期",
-     "description": "只在 check 单字段填法时使用：填该字段的预期值。check 填多重断言时这里留空；check 留空只填 expected 时，断言响应文本包含 expected。",
+    {"field": "check", "group": "断言", "title": "校验字段",
+     "description": ("两种填法。单断言：check 只填字段名，不带花括号、不带引号，期望值填「预期结果」expected，"
+                     "如 check 填 code、expected 填 200，或 check 填 status_code、expected 填 200。"
+                     "多重断言：check 填花括号字典，期望值都写在花括号里，expected 留空。框架断言模版 6 条："
+                     + "；".join("%s %s" % (t["name"], t["check"]) for t in ASSERTION_TEMPLATES)
+                     + "。在用例向导里也可以选「返回码是/包含文字/字段是」填期望，后台自动组装成上面的写法。"),
+     "example": "code"},
+    {"field": "expected", "group": "断言", "title": "预期结果",
+     "description": "单断言时填期望值（如 check 填 code，这里填 200）；check 填多重断言（花括号字典）时这里留空。",
      "example": "200"},
-    {"field": "sql_check", "group": "断言", "title": "数据库校验",
-     "description": "执行后连所选数据源校验（环境页一环境多库：主库/订单库/日志库等；向导里下拉选，不选走默认库。Excel 原始写法在 SQL 前加前缀 /*ds:订单库;shard:{{user_id}}*/，分片库按分片键值路由到物理库表，SQL 里写逻辑表名即可）。单条：直接写一条 SQL。 多条：写元组 (\"SQL1\",\"SQL2\")，与 sql_expected 元组一一对应。判定：预期值包含在查询首行结果中即通过；insert/update/delete 写语句按影响行数判定，可用来做数据清理。sql_check 与 sql_expected 必须同时填，只填一个会如实报错。支持 {{变量名}}。",
+    {"field": "sql_check", "group": "断言", "title": "数据库校验内容",
+     "description": "与 sql_expected 两列同填同空，只填一列或条数不等会报错。单条：写一条 SQL，sql_expected 写一个预期值；多条：两列都写元组，顺序一一对应、条数相等（第 1 条 SQL 对第 1 个预期）。执行后连所选数据源校验（环境页一环境多库：主库/订单库/日志库等；向导里下拉选，不选走默认库。Excel 原始写法在 SQL 前加前缀 /*ds:订单库;shard:{{user_id}}*/，分片库按分片键值路由到物理库表，SQL 里写逻辑表名即可）。判定：预期值包含在查询首行结果中即通过；insert/update/delete 写语句按影响行数判定，可用来做数据清理。支持 {{变量名}}。",
      "example": "select name from base_data_store_center where code='test_ck_05';"},
-    {"field": "sql_expected", "group": "断言", "title": "数据库预期",
-     "description": "与 sql_check 配对。单条填预期值；多条填元组 (\"预期1\",\"预期2\") 与 sql_check 的 SQL 顺序一一对应。",
+    {"field": "sql_expected", "group": "断言", "title": "数据库预期结果",
+     "description": "与 sql_check 两列同填同空。单条填一个预期值；多条填元组 (\"预期1\",\"预期2\")，与 sql_check 的 SQL 顺序一一对应、条数相等。只填一列或条数不等会报错。",
      "example": '("测试仓库4","系统管理员")'},
-    {"field": "jsonExData", "group": "提取", "title": "保存变量",
-     "description": "不用手写：在用例里选「从返回里取」，点选字段（如 token）保存成名字，后面用例就能用。",
-     "example": "保存 token"},
-    {"field": "sqlExData", "group": "提取", "title": "SQL 提取",
+    {"field": "jsonExData", "group": "提取", "title": "json提取",
+     "description": "字典写法 {\"变量名\":\"响应字段\"}：把响应 JSON 里的字段存为变量，后面用 {{变量名}} 引用，如登录提取 token 供后续接口请求头使用。",
+     "example": '{"token":"token"}'},
+    {"field": "sqlExData", "group": "提取", "title": "sql提取",
      "description": "{\"变量名\": \"SQL\"}：连环境 MySQL 执行 SQL，把首行整行结果（字典）存入变量，后续用 {{变量名.字段}} 或整体引用。未配置数据库会如实报错。",
      "example": '{"store": "select id, name from base_data_store_center where code=\'test_ck_04\';"}'},
-    {"field": "reExData", "group": "提取", "title": "从文字里找（高级）",
-     "description": "高级用法，一般用「从返回里取」就够了。",
-     "example": "保存 id"},
+    {"field": "reExData", "group": "提取", "title": "正则提取",
+     "description": "字典写法 {\"变量名\":\"正则表达式\"}：从响应文本按正则提取存为变量，后面用 {{变量名}} 引用。",
+     "example": "{\"ck_id\":r\"'id': '(.*?)'\"}"},
     {"field": "variables", "group": "提取", "title": "变量引用 {{变量名}}",
      "description": "前面用例提取的变量（jsonExData/sqlExData/reExData，或 UI 的 extract_text 把元素文本保存到变量），在后面用例的 path/headers/params/data/json/check/SQL 等任意文本里用 {{变量名}} 引用，执行时替换。变量名建议用英文小写加下划线，如 order_no（订单号）、token（令牌）。变量按执行顺序传递：提取的用例必须排在引用它的用例之前（看 order）。并行执行时变量不跨用例传递，依赖变量的用例请串行。",
      "example": '{"x-auth-token":"{{token}}"}'},
@@ -71,14 +106,14 @@ API_FIELDS_GUIDE = [
      "description": "旧框架登录用例在 data 里写 get_res_sn_text()[\"sn\"] 和 get_res_sn_text()[\"text\"]：该函数先请求验证码接口拿到 sn，再 OCR 识别验证码图片文字，返回 {\"sn\": ..., \"text\": ...}。注意调用次数配对：sn 与 text 必须来自同一次验证码请求，旧框架靠函数内部缓存保证两次调用拿到同一组，改写时不要拆成两次独立获取。平台当前状态：函数调用类前置处理未实现，含函数调用的单元格执行时会明确报错、不会假装通过；验证码 OCR 接入在后续规划中。当前替代：把验证码相关用例 is_true 设为停用，或在测试环境使用固定验证码后直接填值。",
      "example": '{"password":"your-password","username":"your-username","sn":get_res_sn_text()["sn"],"captcha":get_res_sn_text()["text"]}',
      "status": "未实现"},
-    {"field": "reruns", "group": "执行", "title": "重试",
+    {"field": "reruns", "group": "执行", "title": "重试次数",
      "description": "失败后最多再重试 N 次（0 不重试，上限 20）。每次尝试都写日志；重试前变量恢复到本条执行前状态。单条试运行只执行一次，忽略 reruns。",
      "example": "3"},
-    {"field": "is_mock", "group": "执行", "title": "走模拟服务",
-     "description": "true 时请求走环境的 mock_url 而不是 base_url。mock_url 填 builtin 指向平台内建 Mock 服务（Mock 页维护规则，/mock/{path} 按规则返回）；也可填外部 Mock 服务地址。",
+    {"field": "is_mock", "group": "执行", "title": "是否是mock接口",
+     "description": "开关 True/False：True 时请求走环境的 mock_url 而不是 base_url。mock_url 填 builtin 指向平台内建 Mock 服务（Mock 页维护规则，/mock/{path} 按规则返回）；也可填外部 Mock 服务地址。",
      "example": "False"},
-    {"field": "is_true", "group": "执行", "title": "启用",
-     "description": "是否执行：true 执行，false 跳过（执行记录记为 skipped）。Excel 里填布尔值 TRUE/FALSE。单条试运行忽略 is_true，点了就执行。",
+    {"field": "is_true", "group": "执行", "title": "是否执行",
+     "description": "开关 True/False：True 执行，False 跳过（执行记录记为 skipped）。Excel 里填布尔值 TRUE/FALSE。单条试运行忽略 is_true，点了就执行。",
      "example": "True"},
 ]
 
@@ -102,22 +137,25 @@ UI_FIELDS_GUIDE = [
      "description": "这一步做什么，写给人看的说明，会出现在步骤级执行结果里。",
      "example": "点击仓库/库区菜单"},
     {"field": "keyword", "group": "步骤", "title": "关键动作",
-     "description": "34 个关键字之一：操作（open/click/input/clear/wait/shot/refresh/forward/back/switch_to_window/select_by_text/select_by_value/accept_alert/dismiss_alert/scroll_to/execute_js/double_click/right_click/move_to_element/drag_and_drop/enter/upload/switch_to_frame/switch_to_default_content/find/locate/extract_text）、断言（assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist）、业务（login/get_attribute）。extract_text 把元素文本保存到变量，get_attribute 提取元素属性保存到变量。完整清单见工具页。未知关键字导入时报错。",
+     "description": "平台内置 UI 关键字之一（共 %d 个，全部在平台代码里实现）：%s。断言没有单独的列，断言就是一步：keyword 选 assert_url/assert_title/assert_text/assert_alert_text/assert_element_exist，期望值填输入数据 data；assert_text/assert_element_exist 还要填定位方式 by 与定位值 value（多个加组元素索引 index），其余不用定位；assert_element_exist 不用填 data。完整一览（名称/分类/用途/参数示例）见「数据 - UI 关键字」页。未知关键字导入时报错。" % (
+         len(UI_KEYWORDS),
+         "；".join("%s（%s）" % (c, "/".join(k["name"] for k in UI_KEYWORDS if k["category"] == c))
+                   for c in ("操作", "断言", "业务"))),
      "example": "click"},
     {"field": "by", "group": "步骤", "title": "定位方式",
-     "description": "元素定位方式：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。旧用例以 xpath 为主，如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",
+     "description": "定位方式共 8 种：xpath / css selector / id / name / class name / tag name / link text / partial link text。不需要定位的关键字（open/wait/shot/login 等）留空。旧用例以 xpath 为主，如按文本定位 //span[.='新增仓库']、按 placeholder 定位 //input[@placeholder='请输入编号']。",
      "example": "xpath"},
-    {"field": "value", "group": "步骤", "title": "元素信息",
-     "description": "与 by 配对的定位表达式。支持 {{变量名}} 引用 extract_text/get_attribute 提取的变量。元素定位等待上限 10 秒，超时该步失败并截图。",
+    {"field": "value", "group": "步骤", "title": "定位值",
+     "description": "与定位方式 by 配对的定位表达式，按所选定位方式填。支持 {{变量名}} 引用 extract_text/get_attribute 提取的变量。元素定位等待上限 10 秒，超时该步失败并截图。",
      "example": "//span[.='仓库/库区']"},
-    {"field": "data", "group": "步骤", "title": "数据",
-     "description": "关键字的数据：open 填 URL（相对路径会拼环境 base_url）；input 填要输入的文本；wait 填秒数；assert_* 填预期包含的文本/URL/标题；select_by_text/value 填选项文本/value；switch_to_window 填窗口索引（从 0 开始）；scroll_to 填 {'x':0,'y':1000}；drag_and_drop 填 {'by':'xpath','value':'目标定位'}；upload 填服务器本地文件路径；execute_js 填 JS 代码；login/get_attribute/extract_text 填字典（见下）。支持 {{变量名}}。",
+    {"field": "data", "group": "步骤", "title": "输入数据",
+     "description": "关键字的数据：open 填 URL（相对路径会拼环境 base_url）；input 填要输入的文本；wait 填秒数；断言步 assert_url/assert_title/assert_text/assert_alert_text 填期望包含的文本/URL/标题，assert_element_exist 不用填；select_by_text/value 填选项文本/value；switch_to_window 填窗口索引（从 0 开始）；scroll_to 填 {'x':0,'y':1000}；drag_and_drop 填 {'by':'xpath','value':'目标定位'}；upload 填服务器本地文件路径；execute_js 填 JS 代码；login/get_attribute/extract_text 填字典（见下）。支持 {{变量名}}。",
      "example": "TEST-WH7"},
-    {"field": "index", "group": "步骤", "title": "第几个相同元素",
+    {"field": "index", "group": "步骤", "title": "组元素索引",
      "description": "定位到一组元素时取第几个（从 0 开始），如页面上有多个「确 定」按钮取第 2 个填 1。只定位单个元素时留空。",
      "example": "1"},
-    {"field": "is_true", "group": "基本信息", "title": "启用",
-     "description": "是否执行，只写在首行：true 执行，false 跳过。Excel 里填布尔值 TRUE/FALSE。",
+    {"field": "is_true", "group": "基本信息", "title": "是否执行",
+     "description": "开关 True/False，只写在首行：True 执行，False 跳过。Excel 里填布尔值 TRUE/FALSE。",
      "example": "True"},
     {"field": "login", "group": "业务关键字", "title": "登录（业务关键字）",
      "description": "data 填字典 {'username':'账号','password':'密码','code':'验证码'}。执行时打开环境 base_url（也可在 data 里加 'url' 指定登录页），按 placeholder 定位账号/密码/验证码输入框填写，再点「登 录」。密码在日志与报告中脱敏。code 可留空字符串（测试环境固定验证码场景按实际填）。",
@@ -130,85 +168,9 @@ UI_FIELDS_GUIDE = [
      "example": "{'order_no': 'text'}"},
 ]
 
-# 34 个关键字逐步填写说明（语义以 ui_runner.UiKeywords 为准）：
-# needs_locator=False 时编辑表单不露 by/value；data=None 时不露数据框
-# （不用填）；data 有值时给中文标题+说明+真实示例，表单动态显示。
-# locator_title 是 value 框的标题（要定位的是什么元素）。
-def _kw(keyword, needs_locator, locator_title="", data=None):
-    return {"keyword": keyword, "needs_locator": needs_locator,
-            "locator_title": locator_title, "data": data}
-
-
-def _data(title, help_text, example):
-    return {"title": title, "help": help_text, "example": example}
-
-
-KEYWORD_STEP_GUIDE = [
-    _kw("open", False, data=_data(
-        "要打开的地址", "填完整网址，或相对路径（自动拼环境 base_url）。不用填定位。",
-        "/login")),
-    _kw("click", True, "要点击的元素定位"),
-    _kw("input", True, "要输入的元素定位", _data(
-        "要输入的内容", "填要打进输入框的文字，支持 {{变量名}} 引用提取变量。",
-        "admin")),
-    _kw("clear", True, "要清空的元素定位"),
-    _kw("wait", False, data=_data(
-        "等待秒数", "只填数字（可带小数），如 2 表示等 2 秒。不用填定位。", "2")),
-    _kw("shot", False),
-    _kw("refresh", False),
-    _kw("forward", False),
-    _kw("back", False),
-    _kw("switch_to_window", False, data=_data(
-        "要切换到的窗口序号", "只填数字，从 0 开始：0 是第一个窗口，1 是第二个。不用填定位。",
-        "1")),
-    _kw("select_by_text", True, "下拉框元素定位", _data(
-        "要选择的选项文字", "填下拉选项在页面上显示的文字，必须和选项文字完全一致。",
-        "已启用")),
-    _kw("select_by_value", True, "下拉框元素定位", _data(
-        "要选择的选项 value", "填选项的 value 属性值（不是页面显示的文字）。", "1")),
-    _kw("accept_alert", False),
-    _kw("dismiss_alert", False),
-    _kw("scroll_to", False, data=_data(
-        "滚动到的位置", "填字典 {'x': 左右像素, 'y': 上下像素}，如滚到页面下方填 y=1000。不用填定位。",
-        "{'x': 0, 'y': 1000}")),
-    _kw("execute_js", False, data=_data(
-        "要执行的 JavaScript 代码", "直接填 JS 代码，执行时在当前页面运行。不用填定位。",
-        "document.querySelector('.el-button').click()")),
-    _kw("double_click", True, "要双击的元素定位"),
-    _kw("right_click", True, "要右键点击的元素定位"),
-    _kw("move_to_element", True, "鼠标要移到的元素定位"),
-    _kw("drag_and_drop", True, "被拖拽的元素定位", _data(
-        "拖放目标元素", "本步定位（by/value）是被拖的元素；这里填目标元素字典 {'by': '定位方式', 'value': '目标定位'}。",
-        "{'by': 'xpath', 'value': \"//div[text()='目标区域']\"}")),
-    _kw("enter", True, "要按回车的元素定位"),
-    _kw("upload", True, "文件上传框元素定位", _data(
-        "要上传的文件路径", "填服务器本地文件路径，文件必须在运行平台的机器上存在。",
-        "/data/upload/demo.xlsx")),
-    _kw("switch_to_frame", True, "要切入的 iframe 元素定位"),
-    _kw("switch_to_default_content", False),
-    _kw("find", True, "要查找的元素定位"),
-    _kw("locate", True, "要定位的元素定位"),
-    _kw("assert_url", False, data=_data(
-        "期望 URL 包含的文字", "当前网址包含这段文字即通过，不用写完整网址。不用填定位。",
-        "/warehouse/list")),
-    _kw("assert_title", False, data=_data(
-        "期望标题包含的文字", "页面标题包含这段文字即通过。不用填定位。", "仓库管理")),
-    _kw("assert_text", True, "要检查文字的元素定位", _data(
-        "期望元素包含的文字", "定位到的元素文字包含这段即通过，如成功提示。", "新增成功")),
-    _kw("assert_alert_text", False, data=_data(
-        "期望弹窗包含的文字", "浏览器弹窗文字包含这段即通过。不用填定位。", "新增成功")),
-    _kw("assert_element_exist", True, "期望存在的元素定位"),
-    _kw("login", False, data=_data(
-        "登录账号信息",
-        "填字典 {'username': '账号', 'password': '密码', 'code': '验证码'}；登录页不是环境 base_url 时再加 'url'。不用填定位。",
-        "{'username': 'your-username', 'password': 'your-password', 'code': '2'}")),
-    _kw("get_attribute", True, "要提取属性的元素定位", _data(
-        "要提取的属性", "填单组键值对 {'保存到的变量名': '属性名'}，把元素属性保存到变量，后续步骤用 {{变量名}} 引用。",
-        "{'row_id': 'data-id'}")),
-    _kw("extract_text", True, "要提取文本的元素定位", _data(
-        "保存到的变量", "填单组键值对 {'保存到的变量名': 'text'}（也可写 {'变量名': '文本'}），把元素文本保存到变量，后续步骤用 {{变量名}} 引用；值填属性名则提取属性。",
-        "{'order_no': 'text'}")),
-]
+# 关键字逐步填写说明从 ui_keywords 注册表派生（与实现同源）：
+# needs_locator=False 时编辑表单不露 by/value；data=None 时不露数据框。
+KEYWORD_STEP_GUIDE = keyword_step_guide()
 
 # 定位方式 by -> value 怎么填（说明+示例），表单随所选 by 动态显示
 LOCATOR_BY_GUIDE = {
@@ -222,7 +184,7 @@ LOCATOR_BY_GUIDE = {
              "example": "username"},
     "class name": {"help": "按单个 class 类名找，只填一个类名，不要带 .。",
                    "example": "el-button"},
-    "tag name": {"help": "按 HTML 标签名找，如 button/input；多个时配合第几个相同元素 index。",
+    "tag name": {"help": "按 HTML 标签名找，如 button/input；多个时配合组元素索引 index。",
                  "example": "button"},
     "link text": {"help": "按链接完整文字找，只对 <a> 链接有效，文字要完全一致。",
                   "example": "新增仓库"},
@@ -279,6 +241,8 @@ EXAMPLES = [
 FIELD_GUIDE = {
     "api_fields": API_FIELDS_GUIDE,
     "ui_fields": UI_FIELDS_GUIDE,
+    "assertion_templates": ASSERTION_TEMPLATES,
+    "single_assertions": SINGLE_ASSERTIONS,
     "keyword_steps": KEYWORD_STEP_GUIDE,
     "locator_by": LOCATOR_BY_GUIDE,
     "examples": EXAMPLES,

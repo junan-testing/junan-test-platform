@@ -26,7 +26,7 @@ from pathlib import Path
 
 from jinja2 import Template
 
-from .excel_io import KEYWORDS
+from .ui_keywords import KEYWORDS
 
 ENTER_KEY = "\ue007"  # selenium Keys.ENTER
 
@@ -178,7 +178,7 @@ class UiKeywords:
         by = normalize_by(step.get("by"))
         value = step.get("value")
         if value is None or str(value) == "":
-            raise StepError(f"关键字 {step.get('keyword')} 缺少元素信息 value")
+            raise StepError(f"关键字 {step.get('keyword')} 缺少定位值 value")
         index = parse_index(step.get("index"))
         deadline = time.time() + self.find_timeout
         last_exc = None
@@ -208,7 +208,7 @@ class UiKeywords:
         return self.find({"keyword": "locate", "by": by, "value": value, "index": None})
 
     # --- screenshots ----------------------------------------------------
-    def save_screenshot(self, label):
+    def _save_screenshot(self, label):
         if self.screenshot_dir is None:
             return None
         self.screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -253,9 +253,9 @@ class UiKeywords:
         return f"等待 {seconds:g} 秒"
 
     def shot(self, step):
-        filename = self.save_screenshot(f"step{step.get('step_num')}")
+        filename = self._save_screenshot(f"step{step.get('step_num')}")
         if filename is None:
-            return "截图（未配置截图目录，未保存文件）"
+            raise StepError("截图失败：未配置截图目录，截图没有保存（不假装成功）")
         return f"截图已保存：{filename}"
 
     def refresh(self, step):
@@ -282,6 +282,23 @@ class UiKeywords:
 
     def _select(self, step, by_text):
         element = self.find(step)
+        wanted0 = "" if step.get("data") is None else str(step["data"])
+        if getattr(element, "tag_name", None) == "select":
+            # 真 <select> 用 Selenium 原生 Select（与旧框架一致，含 change 事件）
+            try:
+                from selenium.webdriver.support.select import Select
+                select = Select(element)
+                if by_text:
+                    select.select_by_visible_text(wanted0)
+                else:
+                    select.select_by_value(wanted0)
+                return f"下拉框按{'文本' if by_text else ' value'}选择：{wanted0}"
+            except Exception as exc:
+                if type(exc).__name__ == "NoSuchElementException":
+                    available = [o.text if by_text else o.get_attribute("value")
+                                 for o in element.find_elements("tag name", "option")]
+                    raise StepError(f"下拉框无此选项：{wanted0!r}，可选：{available}") from exc
+                raise
         options = element.find_elements("tag name", "option")
         wanted = "" if step.get("data") is None else str(step["data"])
         for option in options:
@@ -298,12 +315,27 @@ class UiKeywords:
     def select_by_value(self, step):
         return self._select(step, by_text=False)
 
+    def _wait_alert(self):
+        deadline = time.time() + self.find_timeout
+        while True:
+            try:
+                alert = self.driver.switch_to.alert
+                _ = alert.text  # 无弹窗时真实驱动在这里抛 NoAlertPresentException
+                return alert
+            except Exception as exc:
+                if type(exc).__name__ != "NoAlertPresentException" or time.time() >= deadline:
+                    if type(exc).__name__ == "NoAlertPresentException":
+                        raise StepError(
+                            f"等待 {self.find_timeout:g} 秒仍没有浏览器弹窗") from exc
+                    raise
+            self.sleep(0.2)
+
     def accept_alert(self, step):
-        self.driver.switch_to.alert.accept()
+        self._wait_alert().accept()
         return "接受弹窗"
 
     def dismiss_alert(self, step):
-        self.driver.switch_to.alert.dismiss()
+        self._wait_alert().dismiss()
         return "取消弹窗"
 
     def scroll_to(self, step):
@@ -367,30 +399,38 @@ class UiKeywords:
         return "切回主文档"
 
     # --- assert keywords (contains semantics, like the old framework) ----
+    @staticmethod
+    def _expected(step, keyword):
+        expected = "" if step.get("data") is None else str(step["data"])
+        if expected == "":
+            raise StepError(f"{keyword} 的 data（期望包含的文字）不能为空，"
+                            "空期望会永远通过、等于没断言")
+        return expected
+
     def assert_url(self, step):
-        expected = str(step.get("data") or "")
+        expected = self._expected(step, "assert_url")
         actual = self.driver.current_url
         if expected not in actual:
             raise StepError(f"当前 URL: {actual} 不包含预期 URL: {expected}")
         return f"当前 URL 包含预期：{expected}"
 
     def assert_title(self, step):
-        expected = str(step.get("data") or "")
+        expected = self._expected(step, "assert_title")
         actual = self.driver.title
         if expected not in actual:
             raise StepError(f"当前 title: {actual} 不包含预期 title: {expected}")
         return f"当前 title 包含预期：{expected}"
 
     def assert_text(self, step):
-        expected = str(step.get("data") or "")
+        expected = self._expected(step, "assert_text")
         actual = self.find(step).text
         if expected not in actual:
             raise StepError(f"当前文本: {actual} 不包含预期文本: {expected}")
         return f"元素文本包含预期：{expected}"
 
     def assert_alert_text(self, step):
-        expected = str(step.get("data") or "")
-        actual = self.driver.switch_to.alert.text
+        expected = self._expected(step, "assert_alert_text")
+        actual = self._wait_alert().text
         if expected not in actual:
             raise StepError(f"弹窗文本: {actual} 不包含预期文本: {expected}")
         return f"弹窗文本包含预期：{expected}"
@@ -438,6 +478,9 @@ class UiKeywords:
             raise StepError("get_attribute 的属性名不能为空，如 {'row_id': 'data-id'}；"
                             "要提取元素文本请用 extract_text")
         value = self.find(step).get_attribute(str(attribute_name).strip())
+        if value is None:
+            raise StepError(f"元素没有属性 {str(attribute_name).strip()!r}，提取不到 {key}；"
+                            "检查属性名，或改用 extract_text 提取文本")
         self.variables[key] = value
         return f"提取 {key} = {value!r}（属性 {attribute_name}）"
 
@@ -453,6 +496,9 @@ class UiKeywords:
             self.variables[key] = value
             return f"提取文本 {key} = {value!r}"
         value = element.get_attribute(what_text)
+        if value is None:
+            raise StepError(f"元素没有属性 {what_text!r}，提取不到 {key}；"
+                            "提取文本请把值填 text")
         self.variables[key] = value
         return f"提取 {key} = {value!r}（属性 {what_text}）"
 
@@ -496,8 +542,11 @@ def run_ui_case(case_fields, steps, env, variables, screenshot_dir=None,
             step_started = time.time()
             try:
                 if keyword not in KEYWORDS:
-                    raise StepError(f"未知关键字：{keyword!r}（共 {len(KEYWORDS)} 个，见工具页关键字清单）")
+                    raise StepError(f"未知关键字：{keyword!r}（共 {len(KEYWORDS)} 个，见「数据 - UI 关键字」一览表）")
                 detail = getattr(keywords, keyword)(step) or ""
+                if not isinstance(detail, str):
+                    detail = (f"找到元素：by={step.get('by')}，value={step.get('value')}"
+                              if keyword in ("find", "locate") else f"{keyword} 执行完成")
                 step_results.append({
                     "step_num": step.get("step_num"), "step_name": step.get("step_name"),
                     "keyword": keyword, "status": "passed",
@@ -509,7 +558,7 @@ def run_ui_case(case_fields, steps, env, variables, screenshot_dir=None,
                 status = "failed"
                 message = str(exc) or type(exc).__name__
                 try:
-                    failure_screenshot = keywords.save_screenshot(
+                    failure_screenshot = keywords._save_screenshot(
                         f"failed_step{step.get('step_num')}")
                 except Exception as shot_exc:
                     log.append(f"失败截图未保存：{type(shot_exc).__name__}: {str(shot_exc)[:160]}")

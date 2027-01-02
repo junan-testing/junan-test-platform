@@ -16,6 +16,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from app.easy_fill import parse_assertions, parse_easy, parse_sql_assertions
 from app.excel_io import KEYWORD_INFO
+from app.ui_keywords import KEYWORD_BY_NAME, builtin_keyword_overview
 
 from .models import (ApiCase, AssertionComboItem, AssertionMethod,
                      AssertionTemplate, CaseTemplate, Keyword, OperationLog,
@@ -297,9 +298,17 @@ def _refs_csv(refs, filename):
 
 # --- 关键字 ---------------------------------------------------------------------
 def keyword_out(kw, refs=None):
+    builtin = KEYWORD_BY_NAME.get(kw.name)
     out = {"id": kw.id, "project_id": kw.project_id, "name": kw.name,
            "category": kw.category, "description": kw.description or "",
-           "steps": kw.steps or [], "sort_order": kw.sort_order}
+           "steps": kw.steps or [], "sort_order": kw.sort_order,
+           "builtin": bool(builtin) and not kw.steps,
+           "implementation": ("平台内置实现" if builtin and not kw.steps
+                              else "自定义组合（执行时展开）" if kw.steps
+                              else "未实现（无组合步骤，执行会报错）"),
+           "param_example": (builtin or {}).get("param_example", ""),
+           "needs_locator": (builtin or {}).get("needs_locator"),
+           "data_guide": (builtin or {}).get("data")}
     if refs is not None:
         out["ref_case_count"] = len(refs)
         out["ref_step_count"] = sum(len(r["steps"]) for r in refs)
@@ -350,7 +359,11 @@ def keywords_view(request):
                    "keywords": [k for k in out if k["category"] == c]}
                   for c in CATEGORIES]
         return JsonResponse({"total": len(out), "keywords": out,
-                             "groups": [g for g in groups if g["keywords"]]})
+                             "groups": [g for g in groups if g["keywords"]],
+                             # 一览表与执行引擎同源：内置 34 个恒定返回，
+                             # 项目里删了/改了关键字行也不影响一览真实性
+                             "builtin_keywords": builtin_keyword_overview(),
+                             "builtin_total": len(builtin_keyword_overview())})
     if request.method == "POST":
         data = body_of(request)
         p, denied = resolve_project(request, data.get("project_id"), level=2)

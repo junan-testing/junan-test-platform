@@ -14,33 +14,18 @@ from openpyxl import Workbook
 API_FIELDS = ["id","feature","story","order","title","method","path","headers","params","data","json","files","check","expected","sql_check","sql_expected","jsonExData","sqlExData","reExData","reruns","is_mock","is_true"]
 API_HEADERS = ["编号","模块","场景","执行顺序","标题","请求方式","路径","请求头","url参数","data参数","json参数","文件参数","校验字段","预期结果","数据库校验内容","数据库预期结果","json提取","sql提取","正则提取","重试次数","是否是mock接口","是否执行"]
 UI_FIELDS = ["id","feature","story","title","step_num","step_name","keyword","by","value","data","index","is_true"]
-UI_HEADERS = ["编号","模块","场景","标题","步骤序号","步骤名称","关键动作","定位方式","元素信息","数据","组元素索引","是否执行"]
-# UI 关键字清单（与 kdt-ui-auto-framework 对应）：名称 -> (分组, 用途说明)
-KEYWORD_INFO = {
-    "open": ("操作", "打开 URL"), "click": ("操作", "点击元素"),
-    "input": ("操作", "向输入框输入文本"), "clear": ("操作", "清空输入框"),
-    "wait": ("操作", "等待指定秒数"), "shot": ("操作", "截图"),
-    "refresh": ("操作", "刷新页面"), "forward": ("操作", "浏览器前进"),
-    "back": ("操作", "浏览器后退"), "switch_to_window": ("操作", "切换窗口"),
-    "select_by_text": ("操作", "下拉框按文本选择"), "select_by_value": ("操作", "下拉框按 value 选择"),
-    "accept_alert": ("操作", "接受弹窗"), "dismiss_alert": ("操作", "取消弹窗"),
-    "scroll_to": ("操作", "滚动页面位置"), "execute_js": ("操作", "执行 JavaScript"),
-    "double_click": ("操作", "双击元素"), "right_click": ("操作", "右键点击元素"),
-    "move_to_element": ("操作", "鼠标移动到元素"), "drag_and_drop": ("操作", "拖拽元素"),
-    "enter": ("操作", "回车"), "upload": ("操作", "文件上传"),
-    "switch_to_frame": ("操作", "切入 iframe"), "switch_to_default_content": ("操作", "切回主文档"),
-    "find": ("操作", "查找元素"), "locate": ("操作", "定位元素"),
-    "assert_url": ("断言", "断言当前 URL"), "assert_title": ("断言", "断言页面标题"),
-    "assert_text": ("断言", "断言元素文本"), "assert_alert_text": ("断言", "断言弹窗文本"),
-    "assert_element_exist": ("断言", "断言元素存在"),
-    "login": ("业务", "登录系统"),
-    "get_attribute": ("业务", "提取元素属性保存到变量"),
-    "extract_text": ("操作", "把元素文本保存到变量"),
-}
-KEYWORDS = set(KEYWORD_INFO)
+UI_HEADERS = ["编号","模块","场景","标题","步骤序号","步骤名称","关键动作","定位方式","定位值","输入数据","组元素索引","是否执行"]
+# UI 关键字清单单源在 ui_keywords 注册表（与 ui_runner 实现同源派生）
+from .ui_keywords import KEYWORD_INFO, KEYWORDS  # noqa: E402,F401
 
 
-METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
+# 请求方式全集（框架 9 种）与定位方式全集（8 种），顺序即下拉/说明顺序
+METHOD_ORDER = ["get", "post", "put", "patch", "delete", "head",
+                "options", "trace", "connect"]
+METHODS = set(METHOD_ORDER)
+LOCATOR_ORDER = ["xpath", "css selector", "id", "name", "class name",
+                 "tag name", "link text", "partial link text"]
+LOCATORS = set(LOCATOR_ORDER)
 
 def _norm_bool(v):
     """是/否/true/false/1/0/布尔 -> bool；无法识别返回 None 标记。"""
@@ -233,6 +218,49 @@ def _validate_check_expected(vals, err):
                                 "请改成 true 或 false")
 
 
+def _sql_item_count(value):
+    """sql_check/sql_expected 条数：元组写法数条数，单条为 1。
+
+    返回 (条数, 是否元组写法)。括号开头但解析不出元组的按单条文本处理
+    （如预期值本身带括号），不误杀；对方是元组时由条数对比报错。
+    """
+    if isinstance(value, (list, tuple)):
+        return len(value), True
+    text = str(value).strip()
+    if text.startswith("("):
+        parsed, ok = _parse_literal_cell(text)
+        if ok and isinstance(parsed, (list, tuple)):
+            return len(parsed), True
+    return 1, False
+
+
+def validate_sql_pair(vals):
+    """数据库校验两列校验，返回 [(field, message)]，无错为空。
+
+    两列同填同空；多条两列都写元组、顺序一一对应、条数相等。
+    """
+    check, expected = vals.get("sql_check"), vals.get("sql_expected")
+    has_check = check is not None and str(check).strip() != ""
+    has_expected = expected is not None and str(expected).strip() != ""
+    if not has_check and not has_expected:
+        return []
+    if has_check != has_expected:
+        empty = "sql_expected" if has_check else "sql_check"
+        label = "数据库预期结果" if has_check else "数据库校验内容"
+        filled = "sql_check" if has_check else "sql_expected"
+        return [(empty, f"{label}（{empty}）不能为空：数据库校验两列同填同空，"
+                         f"已填 {filled}，{empty} 也要填；不用数据库校验就两列都清空")]
+    n_check, tuple_check = _sql_item_count(check)
+    n_expected, tuple_expected = _sql_item_count(expected)
+    if tuple_check != tuple_expected or n_check != n_expected:
+        return [("sql_expected",
+                 f"数据库校验条数对不上：sql_check {n_check} 条、"
+                 f"sql_expected {n_expected} 条。单条两列各写一条；"
+                 "多条两列都写元组、顺序一一对应、条数相等，如 "
+                 'sql_check ("SQL1","SQL2")、sql_expected ("预期1","预期2")')]
+    return []
+
+
 def encode(v):
     if v is None: return {"t": "none", "v": None}
     if isinstance(v, bool): return {"t": "bool", "v": v}
@@ -298,7 +326,7 @@ def parse_workbook(data: bytes, keywords=None):
                     if vals.get(req) is None or not str(vals[req]).strip():
                         err(req, f"{req} 必填，不能为空")
                 if vals.get("method") and str(vals["method"]).strip().lower() not in METHODS:
-                    err("method", f"请求方式只能是 {'/'.join(sorted(METHODS))}，实际为 {vals['method']!r}")
+                    err("method", f"请求方式只能是 {'/'.join(METHOD_ORDER)}，实际为 {vals['method']!r}")
                 for nf in ("order", "reruns"):
                     nv = _norm_int(vals.get(nf))
                     if nv == "invalid" or (nv is not None and nv < 0):
@@ -308,6 +336,8 @@ def parse_workbook(data: bytes, keywords=None):
                 for df in (*_DICT_FIELDS, "json"):
                     _validate_dict_field(df, vals.get(df), err)
                 _validate_check_expected(vals, err)
+                for _f, _m in validate_sql_pair(vals):
+                    err(_f, _m)
                 uid = str(vals["id"]).strip() if vals["id"] is not None else ""
                 if uid and uid in seen_api:
                     err("id", f"编号重复: {uid}")
@@ -319,6 +349,11 @@ def parse_workbook(data: bytes, keywords=None):
                 result["api_cases"].append({"case_uid": uid, "sheet": st.title, "row_order": ri,
                     "fields": vals, "raw": {"cells": cells, "header_row": header_row}})
             else:
+                by_val = vals.get("by")
+                if by_val is not None and str(by_val).strip() \
+                        and str(by_val).strip() not in LOCATORS:
+                    err("by", f"定位方式只能是 {'/'.join(LOCATOR_ORDER)}，"
+                              f"实际为 {by_val!r}")
                 kw = vals.get("keyword")
                 if not kw or not str(kw).strip():
                     err("keyword", "keyword 必填，不能为空")
@@ -422,7 +457,11 @@ def build_workbook(kind, cases, extra_sheets=None, sheet_order=None):
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
 
 def template_workbook(kind):
-    """带表头+示例行+填写说明页签；接口另带断言模版页签（原框架格式）。"""
+    """下载模板：Sheet1 表头+示例行；接口第二 sheet 框架「断言模版」原版
+    6 条、第三 sheet 填写说明；UI 第二 sheet 填写说明。
+    断言模版与填写说明均与 field_guide 单一数据源同源。"""
+    from .field_guide import (API_FIELDS_GUIDE, ASSERTION_TEMPLATES,
+                              UI_FIELDS_GUIDE)
     fields, headers = (API_FIELDS, API_HEADERS) if kind == "api" else (UI_FIELDS, UI_HEADERS)
     wb = Workbook(); ws = wb.active; ws.title = "Sheet1"
     ws.append(headers); ws.append(fields)
@@ -433,10 +472,10 @@ def template_workbook(kind):
                    None, "code", 200, None, None,
                    '{"token":"token"}', None, None, 0, False, True])
         ws2 = wb.create_sheet("断言模版")
-        ws2.append(["断言方式", "check 填法", "expected 填法", "举例"])
-        ws2.append(["单字段", "响应字段名，如 code", "预期值", "code / 200"])
-        ws2.append(["多重断言", "字典组合 status_code/code/time/str/type",
-                    "留空", "{'status_code':200,'code':200}"])
+        ws2.append(["断言", "check（校验字段）填法",
+                    "expected（预期结果）填法", "说明"])
+        for t in ASSERTION_TEMPLATES:
+            ws2.append([t["name"], t["check"], t["expected"], t["note"]])
     else:
         ws.append(["warehouse_0001", "仓库", "新增仓库", "创建仓库成功",
                    1, "登录系统", "login", None, None,
@@ -444,15 +483,13 @@ def template_workbook(kind):
                    None, True])
         ws.append([None, None, None, None, 2, "点击仓库菜单", "click",
                    "xpath", "//span[.='仓库/库区']", None, None, None])
+    guide_rows = {g["field"]: g for g in
+                  (API_FIELDS_GUIDE if kind == "api" else UI_FIELDS_GUIDE)}
     guide = wb.create_sheet("填写说明")
-    guide.append(["字段", "中文名", "必填", "格式与举例"])
+    guide.append(["字段", "中文名", "必填", "填写规则", "框架示例"])
     required = {"feature", "title", "method", "path"} if kind == "api" else {"feature", "title", "keyword"}
-    examples = {"id": "可空，空按模块自动生成；填了不能重复，如 login_0001",
-                "method": "get/post/put/delete/patch", "path": "如 /auth/login",
-                "is_true": "是/否或 TRUE/FALSE", "is_mock": "是/否或 TRUE/FALSE",
-                "keyword": "34 个关键字之一，如 click/input/extract_text/login",
-                "order": "整数，如 1", "reruns": "整数，如 0"}
     for f, h in zip(fields, headers):
+        g = guide_rows.get(f) or {}
         guide.append([f, h, "必填" if f in required else "选填",
-                      examples.get(f, "见平台填写说明页")])
+                      g.get("description", ""), g.get("example", "")])
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()

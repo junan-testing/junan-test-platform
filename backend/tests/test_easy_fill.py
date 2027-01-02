@@ -315,7 +315,8 @@ def test_dashboard_module_dist_and_assertion_split(client):
         "fields": {"feature": "登录", "story": "登录", "title": "登录",
                    "method": "post", "path": "/auth/login", "is_true": True,
                    "check": "{'code': 200}",
-                   "sql_check": "('select name from store',)"}})
+                   "sql_check": "('select name from store',)",
+                   "sql_expected": "('测试仓库',)"}})  # 两列同填同空（#122）
     _ui_case(client, keyword="assert_text")
     # 触发预置（关键字/断言模板）
     client.get(f"/api/assertion-templates?project_id={pid}")

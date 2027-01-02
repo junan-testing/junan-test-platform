@@ -29,8 +29,10 @@ from django.http import HttpResponse, JsonResponse
 from django.utils import timezone as dj_timezone
 from django.views.decorators.csrf import csrf_exempt
 
-from app.excel_io import (API_FIELDS, KEYWORD_INFO, UI_FIELDS, build_workbook,
-                          parse_workbook, template_workbook)
+from app.excel_io import (API_FIELDS, KEYWORD_INFO, LOCATOR_ORDER, LOCATORS,
+                          METHOD_ORDER, METHODS, UI_FIELDS, build_workbook,
+                          parse_workbook, template_workbook,
+                          validate_sql_pair)
 from app.allure_report import (allure_cli, allure_results_zip,
                                generate_allure_report, redact_text,
                                write_allure_results)
@@ -249,6 +251,15 @@ def _validate_api_case_fields(fields, changed=None):
                     "也不要填完整网址（域名在环境 base_url 里配），"
                     "请只填路径如 /auth/login，引用变量可写 /login/{{tenant}}",
                     422, field="path")
+    if want("method"):
+        method = fields.get("method")
+        if method not in (None, "") and str(method).strip().lower() not in METHODS:
+            return err(f"请求方式（method）只能是 {'/'.join(METHOD_ORDER)}，"
+                       f"实际为 {method!r}", 422, field="method")
+    if changed is None or {"sql_check", "sql_expected"} & changed:
+        sql_errors = validate_sql_pair(fields)
+        if sql_errors:
+            return err(sql_errors[0][1], 422, field=sql_errors[0][0])
     if want("json"):
         value = fields.get("json")
         if value not in (None, "") and not isinstance(value, (dict, list)):
@@ -310,8 +321,8 @@ def _validate_easy_rows(easy):
             return err(f"第 {i + 1} 条 SQL 断言期望值不能为空，"
                        "请填期望包含的文字，或删掉这条断言",
                        422, field="sql_assertions")
-    for key, label in (("headers", "请求头"), ("params", "网址参数"),
-                       ("data", "表单参数")):
+    for key, label in (("headers", "请求头"), ("params", "url参数"),
+                       ("data", "data参数")):
         for i, row in enumerate(easy.get(key) or []):
             if isinstance(row, dict) and row.get("type") == "number":
                 value = row.get("value")
@@ -1117,8 +1128,7 @@ def create_api_case(request):
     uid = allocate_case_id(p, fields_in.get("feature"), data.get("module_en"))
     fields = {f: fields_in.get(f) for f in API_FIELDS}
     fields["id"] = uid
-    if fields.get("order") in (None, ""):
-        fields["order"] = ApiCase.objects.filter(project=p).count() + 1
+    # 新增无默认值：未填的业务字段保持空（开关 is_true/is_mock 按传入语义）
     c = ApiCase.objects.create(
         project=p, case_uid=uid, sheet="Sheet1",
         row_order=10000 + ApiCase.objects.filter(project=p).count(),
@@ -1147,7 +1157,8 @@ def update_api_case(request, case_id):
     fields_in = assemble_easy({**(c.fields or {}), **(_data.get("fields") or {})},
                               _data.get("easy"))
     fields_in["id"] = c.case_uid  # 编辑保留原编号
-    changed = {k for k in ("path", "json")
+    changed = {k for k in ("path", "json", "method", "sql_check",
+                           "sql_expected")
                if k in (_data.get("fields") or {})
                and fields_in.get(k) != (c.fields or {}).get(k)}
     bad = _validate_api_case_fields(fields_in, changed=changed)
@@ -1305,9 +1316,9 @@ def sheet_save_cases(request, kind):
             if merged.get(req) is None or not str(merged[req]).strip():
                 rerr(req, f"{req} 必填，不能为空")
         if kind == "api":
-            if merged.get("method") and str(merged["method"]).strip().lower() not in (
-                    "get", "post", "put", "delete", "patch", "head", "options"):
-                rerr("method", f"请求方式不合法：{merged['method']!r}")
+            if merged.get("method") and str(merged["method"]).strip().lower() not in METHODS:
+                rerr("method", f"请求方式只能是 {'/'.join(METHOD_ORDER)}，"
+                               f"实际为 {merged['method']!r}")
             for nf in ("order", "reruns"):
                 v = merged.get(nf)
                 if v not in (None, ""):
@@ -1318,7 +1329,8 @@ def sheet_save_cases(request, kind):
                     except (TypeError, ValueError):
                         rerr(nf, f"{nf} 必须是大于等于 0 的整数")
             # 改过的地址/JSON 请求体同向导保存口径拦截（D-1/D-2）
-            changed = {k for k in ("path", "json") if k in fields_in
+            changed = {k for k in ("path", "json", "method", "sql_check",
+                                   "sql_expected") if k in fields_in
                        and fields_in[k] != (c.fields or {}).get(k)}
             bad = _validate_api_case_fields(merged, changed=changed)
             if bad:
@@ -1337,6 +1349,11 @@ def sheet_save_cases(request, kind):
                 kw = (st.get("fields") or {}).get("keyword")
                 if kw is not None and kw not in kw_set:
                     rerr("keyword", f"未知关键字：{kw}（只能下拉选已有关键字）")
+                by_val = (st.get("fields") or {}).get("by")
+                if by_val is not None and str(by_val).strip() \
+                        and str(by_val).strip() not in LOCATORS:
+                    rerr("by", f"定位方式只能是 {'/'.join(LOCATOR_ORDER)}，"
+                               f"实际为 {by_val!r}")
         if row_errs:
             errors.extend(row_errs)
             continue
